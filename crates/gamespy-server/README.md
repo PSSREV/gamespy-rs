@@ -16,7 +16,8 @@ rather than handled inside `gamespy-server`; see
 
 Copy [server.example.toml](https://github.com/fakeshadow/gamespy-rs/blob/main/crates/gamespy-server/server.example.toml) to private storage and run
 `gamespy-server --config <private-server.toml>`. Certificate, private-key,
-authority and readiness paths resolve relative to that configuration file.
+authority, optional bootstrap-response and readiness paths resolve relative to
+that configuration file.
 All sockets and the private QUIC TLS configuration must initialize before
 readiness. The top-level `bind` selects the IPv4 or IPv6 address for direct
 public GameSpy listeners: Availability/QR2 uses UDP 27900, NAT negotiation uses
@@ -51,6 +52,24 @@ and `server_data_hex` (exactly 128 opaque signed
 bytes encoded as 256 hex digits). There are no guessed title-specific defaults.
 An omitted policy keeps RemoteAuth disabled. The supplied authority remains in
 the daemon; matching client trust is a separate prerequisite.
+
+An optional `[stock_client_bootstrap]` table (`title_ids` allowlist plus
+`response_file`, requiring `[remote_auth]`) enables title-gated stock-client
+bootstrap staging: for a matching title (which must also have its `game_id`
+enabled in `[remote_auth]`), the first authenticated `LoginRemoteAuth` for an
+account after a session/daemon reset returns the operator-supplied,
+title-specific bootstrap response body (opaque bytes, at most 64 KiB, not
+required to be UTF-8) instead of generating/retaining a normal signed
+credential. After the client retries from `LoginPs3Cert`, the next
+`LoginRemoteAuth` receives normal operator-signed issuance.
+A normal issuance not followed by GP login is treated as a restarted/unpatched
+client and receives the bootstrap body again on the next attempt. GP login marks
+the account patched; GP logout/disconnect/timeout/revocation resets it
+immediately (intended for GP-connected titles rather than detached-session
+titles). State is per-account, in-memory and bounded; bodies are never logged.
+One table shares a single `response_file` across its `title_ids`; the bootstrap
+file is operator-supplied and title/build-specific, and this generic daemon
+feature does not make one title's bootstrap payload valid for another title.
 
 Ps3Cert returns the frontend's account and an `auth_token` / `partnerChallenge`
 pair stored in an unbounded in-memory table with a **24-hour sliding inactivity

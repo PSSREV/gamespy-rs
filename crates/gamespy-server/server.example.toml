@@ -42,3 +42,17 @@ private_key_pem = "frontend-service-key.pem"
 # version = 1
 # # Exactly 128 opaque bytes encoded as 256 hex characters.
 # server_data_hex = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+# Optional title-gated stock-client bootstrap staging. Disabled when omitted;
+# requires [remote_auth]. For listed title_ids, the first LoginRemoteAuth
+# issuance for an account/session returns response_file verbatim (title-specific
+# bootstrap body) instead of normal signed issuance; after retrying LoginPs3Cert,
+# the following LoginRemoteAuth gets normal signed issuance. The file is
+# operator-supplied, opaque bytes (not required to be UTF-8), and at most 64 KiB;
+# relative paths resolve against this configuration file. Raw bodies are never
+# logged. Note: one table shares a single response_file across its title_ids,
+# and GP session end resets staging immediately (intended for GP-connected
+# titles rather than detached-session titles).
+# [stock_client_bootstrap]
+# title_ids = ["fear2-ps3-blus30251"]
+# response_file = "stock-client-bootstrap.xml"

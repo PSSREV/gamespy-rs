@@ -8,6 +8,7 @@ use crate::{
         VerifyCredentialResponse, WireError, active_accounts_response, active_hosts_response,
         profile_peer_response, ticket_response, verify_credential_response,
     },
+    bootstrap,
     credentials::{Credentials, ParsedRemoteAuthPolicy},
     rpc::{self, Failure, Peer},
 };
@@ -254,13 +255,19 @@ pub struct Title {
     enabled: AtomicBool,
     pub tokens: session::TokenAuthority<Player, Random>,
     pub(crate) credentials: Option<Credentials>,
+    pub(crate) bootstrap: Option<bootstrap::State>,
     hosts: Mutex<registry::SessionRegistry<Policy>>,
     owner: lifecycle::ScopeOwner,
     pub peer: Peer,
 }
 
 impl Title {
-    pub(crate) fn new(config: TitleConfig, peer: Peer, credentials: Option<Credentials>) -> Self {
+    pub(crate) fn new(
+        config: TitleConfig,
+        peer: Peer,
+        credentials: Option<Credentials>,
+        bootstrap: Option<bootstrap::State>,
+    ) -> Self {
         let owner = lifecycle::ScopeOwner::new();
         let tokens =
             session::TokenAuthority::new_scoped(Random, session::AUTH_TOKEN_TTL, owner.handle());
@@ -268,6 +275,7 @@ impl Title {
             config,
             tokens,
             credentials,
+            bootstrap,
             peer,
             owner,
             enabled: AtomicBool::new(true),
@@ -626,12 +634,15 @@ pub struct TitleTicket<'a> {
     title: &'a Title,
     ticket: session::LoginTicket<'a, Player, Random>,
     auth_token: Option<String>,
+    profile_id: u32,
 }
 
 pub struct ActiveTitleTicket<'a> {
     title: &'a Title,
     ticket: Option<session::DeliveredTicket<'a, Player, Random>>,
     auth_token: Option<String>,
+    profile_id: u32,
+    bootstrap_session: Option<u64>,
 }
 
 impl<'a> gp::Ticket for TitleTicket<'a> {
@@ -665,10 +676,17 @@ impl<'a> gp::Ticket for TitleTicket<'a> {
                     .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
             );
         }
+        let bootstrap_session = self
+            .title
+            .bootstrap
+            .as_ref()
+            .and_then(|bootstrap| bootstrap.gp_login(self.profile_id));
         ActiveTitleTicket {
             title: self.title,
             ticket: Some(active),
             auth_token: self.auth_token,
+            profile_id: self.profile_id,
+            bootstrap_session,
         }
     }
 }
@@ -684,6 +702,16 @@ impl ActiveTitleTicket<'_> {
         } else {
             reason
         };
+        // Note: on titles that also configure `detached_session_ttl_seconds > 0`,
+        // GP session end still resets bootstrap staging immediately even if
+        // `finish_with_policy` detaches the ticket below. Only GP-connected
+        // titles (such as F.E.A.R. 2) are currently intended to opt in.
+        if effective_reason != gp::SessionEndReason::Superseded
+            && let Some(bootstrap) = &self.title.bootstrap
+            && let Some(session_id) = self.bootstrap_session
+        {
+            bootstrap.gp_session_end(self.profile_id, session_id);
+        }
         if matches!(
             effective_reason,
             gp::SessionEndReason::Logout
@@ -746,11 +774,13 @@ impl Title {
         &'a self,
         ticket: session::LoginTicket<'a, Player, Random>,
         auth_token: Option<String>,
+        profile_id: u32,
     ) -> TitleTicket<'a> {
         TitleTicket {
             title: self,
             ticket,
             auth_token,
+            profile_id,
         }
     }
 }
@@ -787,11 +817,12 @@ impl gp::Backend for Title {
         record: Self::Record,
         peer: IpAddr,
     ) -> Result<Self::Ticket<'_>, String> {
+        let profile_id = record.account.0.profile_id;
         let ticket = self
             .tokens
             .issue_login_ticket_for_peer(record, canonical_ip(peer))
             .map_err(|_| "ticket authority closed".to_owned())?;
-        Ok(self.new_ticket(ticket, None))
+        Ok(self.new_ticket(ticket, None, profile_id))
     }
 
     fn issue_login_ticket_for_preauth(
@@ -801,6 +832,7 @@ impl gp::Backend for Title {
         auth_token: &str,
     ) -> Result<Self::Ticket<'_>, String> {
         let peer = canonical_ip(peer);
+        let profile_id = record.account.0.profile_id;
         let ticket = self
             .tokens
             .issue_login_ticket_for_preauth(record, peer, auth_token)
@@ -808,7 +840,7 @@ impl gp::Backend for Title {
         if let Some(credentials) = &self.credentials {
             credentials.touch_token(auth_token);
         }
-        Ok(self.new_ticket(ticket, Some(auth_token.to_owned())))
+        Ok(self.new_ticket(ticket, Some(auth_token.to_owned()), profile_id))
     }
 
     fn account_for_profile(&self, _: u32) -> Option<gp::Profile> {
@@ -970,6 +1002,7 @@ impl discovery::Backend for Title {
 pub struct Registry {
     titles: Mutex<HashMap<String, Arc<Title>>>,
     remote_auth: Option<(Verifier, ParsedRemoteAuthPolicy)>,
+    bootstrap: Option<bootstrap::Policy>,
 }
 
 impl Registry {
@@ -977,7 +1010,13 @@ impl Registry {
         Self {
             titles: Mutex::default(),
             remote_auth,
+            bootstrap: None,
         }
+    }
+
+    pub(crate) fn with_bootstrap(mut self, bootstrap: Option<bootstrap::Policy>) -> Self {
+        self.bootstrap = bootstrap;
+        self
     }
 
     pub fn snapshot(&self) -> Vec<Arc<Title>> {
@@ -1065,7 +1104,21 @@ impl Registry {
                 Credentials::new(verifier.clone(), policy.clone())
             })
             .transpose()?;
-        let title = Arc::new(Title::new(config, peer, credentials));
+        let bootstrap = match (&self.bootstrap, &credentials) {
+            (Some(policy), Some(_)) if policy.allows_title(&config.title_id) => {
+                Some(policy.state())
+            }
+            (Some(policy), None) if policy.allows_title(&config.title_id) => {
+                tracing::warn!(
+                    service = "frontend",
+                    title = %config.title_id,
+                    event = "stock_client_bootstrap_ignored_without_remote_auth",
+                );
+                None
+            }
+            _ => None,
+        };
+        let title = Arc::new(Title::new(config, peer, credentials, bootstrap));
         titles.insert(title.config.title_id.clone(), title.clone());
         tracing::info!(service = "frontend", title = %title.config.title_id, event = "registered");
         Ok(title)

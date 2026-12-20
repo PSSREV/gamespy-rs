@@ -5,6 +5,7 @@ use rootcause::prelude::*;
 use std::process::ExitCode;
 use tracing_subscriber::{filter::Targets, fmt::format::FmtSpan, prelude::*};
 
+mod bootstrap;
 mod credentials;
 mod daemon;
 mod frontend_service;

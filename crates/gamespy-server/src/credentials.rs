@@ -305,13 +305,14 @@ impl Credentials {
         false
     }
 
-    pub fn prepare(
-        &self,
-        config: &TitleConfig,
-        token: &str,
-        account: Account,
-        peer: IpAddr,
-    ) -> Result<Prepared, auth::Refusal> {
+    #[cfg(test)]
+    pub(crate) fn retained_len(&self) -> usize {
+        self.state.lock().unwrap().retained.len()
+    }
+
+    /// Validate and consume the one-use pending RemoteAuth marker for `token`
+    /// from `peer`, returning the canonicalized peer IP.
+    pub(crate) fn claim_pending(&self, token: &str, peer: IpAddr) -> Result<IpAddr, auth::Refusal> {
         let peer = crate::state::canonical_ip(peer);
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
@@ -328,8 +329,18 @@ impl Credentials {
         }
         pending.expires = pending.expires.max(now + AUTH_TOKEN_TTL);
         pending.remote_started = true;
-        drop(state);
+        Ok(peer)
+    }
 
+    /// Generate a fresh per-login RSA peer key and build an issuance request
+    /// for a pending token already claimed via [`Self::claim_pending`].
+    pub(crate) fn prepare_claimed(
+        &self,
+        config: &TitleConfig,
+        token: &str,
+        account: Account,
+        peer: IpAddr,
+    ) -> Result<Prepared, auth::Refusal> {
         let mut rng = getrandom::SysRng;
         let peer_key =
             authority::PeerKey::generate(&mut rng).map_err(|_| auth::Refusal::Persistence)?;
@@ -360,6 +371,18 @@ impl Credentials {
             peer,
             token: token.to_owned(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn prepare(
+        &self,
+        config: &TitleConfig,
+        token: &str,
+        account: Account,
+        peer: IpAddr,
+    ) -> Result<Prepared, auth::Refusal> {
+        let peer = self.claim_pending(token, peer)?;
+        self.prepare_claimed(config, token, account, peer)
     }
 
     pub fn retain(

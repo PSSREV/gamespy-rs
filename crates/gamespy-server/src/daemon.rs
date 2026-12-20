@@ -1,5 +1,6 @@
 use crate::{
     api::ALPN,
+    bootstrap,
     frontend_service,
     rate_limit::IpRateLimiter,
     state::{Player, Registry, Title, canonical_socket_addr, exactly_one, strip_host_port},
@@ -64,6 +65,9 @@ pub struct Config {
     pub natneg: NatNegConfig,
     #[serde(default)]
     pub remote_auth: Option<RemoteAuthPolicy>,
+    /// Optional title-gated first-login bootstrap response for stock clients.
+    #[serde(default)]
+    pub stock_client_bootstrap: Option<bootstrap::Config>,
     #[serde(default)]
     pub ready_file: Option<PathBuf>,
 }
@@ -89,6 +93,15 @@ impl Config {
         }
         if let Some(policy) = &config.remote_auth {
             policy.validate()?;
+        }
+        if let Some(bootstrap) = &mut config.stock_client_bootstrap {
+            bootstrap.validate()?;
+            if bootstrap.response_file.is_relative() {
+                bootstrap.response_file = base.join(&bootstrap.response_file);
+            }
+        }
+        if config.stock_client_bootstrap.is_some() && config.remote_auth.is_none() {
+            bail!("stock_client_bootstrap requires remote_auth");
         }
         if config.natneg.max_negotiations == Some(0) {
             bail!("invalid natneg max_negotiations");
@@ -180,6 +193,12 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
         .map(RemoteAuthPolicy::parse)
         .transpose()
         .context("parse remote_auth policy")?;
+    let stock_client_bootstrap = config
+        .stock_client_bootstrap
+        .as_ref()
+        .map(bootstrap::Policy::load)
+        .transpose()
+        .context("load stock_client_bootstrap policy")?;
     let frontend_tls = config
         .frontend_service
         .server_config()
@@ -232,7 +251,7 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
     let registry =
         Arc::new(Registry::new(remote_auth_policy.map(|policy| {
             (authority.authority().verifier().clone(), policy)
-        })));
+        })).with_bootstrap(stock_client_bootstrap));
     let relay = browser::Relay::from_qr2_socket(&available).context("create browser relay")?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -703,7 +722,7 @@ async fn handle_auth_http(
             let title_id = title.config.title_id.clone();
             scope
                 .run(async {
-                    let (handled, auth_error) = handle_auth_with_title(
+                    let outcome = handle_auth_with_title(
                         authority,
                         registry,
                         Some(title),
@@ -714,7 +733,7 @@ async fn handle_auth_http(
                         peer,
                     )
                     .await;
-                    write_auth_outcome(stream, handled, auth_error).await
+                    write_auth_outcome(stream, outcome).await
                 })
                 .await
                 .map_err(|_| {
@@ -724,7 +743,7 @@ async fn handle_auth_http(
                         .into_dynamic()
                 })?
         } else {
-            let (handled, auth_error) = handle_auth_with_title(
+            let outcome = handle_auth_with_title(
                 authority,
                 registry,
                 None,
@@ -735,22 +754,44 @@ async fn handle_auth_http(
                 peer,
             )
             .await;
-            write_auth_outcome(stream, handled, auth_error).await
+            write_auth_outcome(stream, outcome).await
         }
     }
     .instrument(span)
     .await
 }
 
+pub(crate) enum AuthReply {
+    Handled(auth::Handled),
+    /// Raw HTTP body override used by stock-client bootstrap staging; it may not
+    /// be valid UTF-8 (legacy clients accept overlong encodings).
+    RawXml(Vec<u8>),
+}
+
+struct AuthOutcome {
+    reply: AuthReply,
+    auth_error: Option<Report>,
+}
+
+fn auth_xml_http_response(body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut reply = Vec::with_capacity(head.len() + body.len());
+    reply.extend_from_slice(head.as_bytes());
+    reply.extend_from_slice(body);
+    reply
+}
+
 async fn write_auth_outcome(
     stream: &mut gamespy_runtime::tcp::Connection,
-    handled: auth::Handled,
-    auth_error: Option<Report>,
+    outcome: AuthOutcome,
 ) -> rootcause::Result<()> {
-    let write_result = match handled.outcome {
-        auth::Outcome::Reply { body, .. } => {
-            let body = zeroize::Zeroizing::new(body);
-            let reply = zeroize::Zeroizing::new(gamespy_proto::http::soap_response(&body, false));
+    let AuthOutcome { reply, auth_error } = outcome;
+    let write_result = match reply {
+        AuthReply::RawXml(body) => {
+            let reply = auth_xml_http_response(&body);
             match write_http_response(stream, &reply).await {
                 Ok(()) => {
                     tracing::Span::current().record("outcome", "reply_sent");
@@ -758,14 +799,31 @@ async fn write_auth_outcome(
                 }
                 Err(error) => {
                     tracing::Span::current().record("outcome", "write_failed");
-                    Err(error.context("write auth SOAP response").into_dynamic())
+                    Err(error.context("write auth bootstrap response").into_dynamic())
                 }
             }
         }
-        auth::Outcome::Drop => {
-            tracing::Span::current().record("outcome", "no_reply");
-            Err(report!("auth SOAP request dropped").into_dynamic())
-        }
+        AuthReply::Handled(handled) => match handled.outcome {
+            auth::Outcome::Reply { body, .. } => {
+                let body = zeroize::Zeroizing::new(body);
+                let reply =
+                    zeroize::Zeroizing::new(gamespy_proto::http::soap_response(&body, false));
+                match write_http_response(stream, &reply).await {
+                    Ok(()) => {
+                        tracing::Span::current().record("outcome", "reply_sent");
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tracing::Span::current().record("outcome", "write_failed");
+                        Err(error.context("write auth SOAP response").into_dynamic())
+                    }
+                }
+            }
+            auth::Outcome::Drop => {
+                tracing::Span::current().record("outcome", "no_reply");
+                Err(report!("auth SOAP request dropped").into_dynamic())
+            }
+        },
     };
     crate::report::combine_reports(auth_error.map_or(Ok(()), Err), write_result)
 }
@@ -777,7 +835,7 @@ pub(crate) async fn handle_auth(
     request: gamespy_proto::http::Request,
     bytes: usize,
     peer: SocketAddr,
-) -> auth::Handled {
+) -> AuthReply {
     let parsed = authservice::parse_request_strict(&request.body);
     let title = parsed
         .as_ref()
@@ -794,7 +852,7 @@ pub(crate) async fn handle_auth(
         peer,
     )
     .await
-    .0
+    .reply
 }
 
 fn refuse_auth(
@@ -821,7 +879,7 @@ async fn handle_auth_with_title(
     parsed: Result<authservice::AuthRequest, authservice::AuthError>,
     bytes: usize,
     peer: SocketAddr,
-) -> (auth::Handled, Option<Report>) {
+) -> AuthOutcome {
     match parsed {
         Ok(ref auth_req @ authservice::AuthRequest::CertLogin(ref cert_login)) => {
             let result = match title.as_deref() {
@@ -844,29 +902,36 @@ async fn handle_auth_with_title(
                 |_| Err(auth::Refusal::Policy),
                 |_| Err(auth::Refusal::Policy),
             );
-            (handled, auth_error)
+            AuthOutcome {
+                reply: AuthReply::Handled(handled),
+                auth_error,
+            }
         }
         Ok(auth_req @ authservice::AuthRequest::RemoteAuth(_)) => {
             // Avoid spawning a blocking thread when no title owns the token.
             let Some(title) = title else {
-                return (
-                    refuse_auth(authority, Ok(&auth_req), keep_alive),
-                    Some(report!("unknown auth title for remote auth").into_dynamic()),
-                );
+                return AuthOutcome {
+                    reply: AuthReply::Handled(refuse_auth(authority, Ok(&auth_req), keep_alive)),
+                    auth_error: Some(report!("unknown auth title for remote auth").into_dynamic()),
+                };
             };
             // Keep a scope lease inside the blocking RSA worker so registration teardown
             // waits until credential preparation/retention finishes.
             let lease = match title.scope().admit() {
                 Ok(lease) => lease,
                 Err(_) => {
-                    return (
-                        refuse_auth(authority, Ok(&auth_req), keep_alive),
-                        Some(
+                    return AuthOutcome {
+                        reply: AuthReply::Handled(refuse_auth(
+                            authority,
+                            Ok(&auth_req),
+                            keep_alive,
+                        )),
+                        auth_error: Some(
                             report!("title scope closed before remote auth")
                                 .attach(format!("title={}", title.config.title_id))
                                 .into_dynamic(),
                         ),
-                    );
+                    };
                 }
             };
             let authority = authority.clone();
@@ -888,21 +953,86 @@ async fn handle_auth_with_title(
             .await
             {
                 Ok(outcome) => outcome,
-                Err(join_error) => (
-                    auth::Handled {
+                Err(join_error) => AuthOutcome {
+                    reply: AuthReply::Handled(auth::Handled {
                         outcome: auth::Outcome::Drop,
                         summary: "AuthService: remote auth worker failed".into(),
-                    },
-                    Some(
+                    }),
+                    auth_error: Some(
                         report!(join_error)
                             .context("remote auth worker join error")
                             .into_dynamic(),
                     ),
-                ),
+                },
             }
         }
-        Err(error) => (refuse_auth(authority, Err(error), keep_alive), None),
+        Err(error) => AuthOutcome {
+            reply: AuthReply::Handled(refuse_auth(authority, Err(error), keep_alive)),
+            auth_error: None,
+        },
     }
+}
+
+struct ClaimedRemoteAuth<'a> {
+    credentials: &'a crate::credentials::Credentials,
+    token: &'a str,
+    account: crate::api::Account,
+    peer: IpAddr,
+}
+
+fn claim_remote_auth<'a>(
+    registry: &Registry,
+    title: &'a Title,
+    remote: &'a authservice::RemoteAuthRequest,
+    host: Option<&str>,
+    bytes: usize,
+    peer: SocketAddr,
+) -> Result<ClaimedRemoteAuth<'a>, Report> {
+    let fail = |msg: &'static str| {
+        report!(msg)
+            .attach(format!("title={}", title.config.title_id))
+            .into_dynamic()
+    };
+    if bytes > title.config.max_request_bytes
+        || !title.active()
+        || !registry.host_agrees(title, host)
+        || remote.partner_code != Some(title.config.partner_code)
+        || remote.namespace_id != Some(title.config.namespace_id)
+    {
+        return Err(fail("remote auth policy rejected"));
+    }
+    let Some(token) = remote.auth_token.as_deref() else {
+        return Err(fail("remote auth missing token"));
+    };
+    let Some(challenge) = remote.challenge.as_deref() else {
+        return Err(fail("remote auth missing challenge"));
+    };
+    let Ok(record) = title.tokens.resolve(token, title.config.game_id) else {
+        return Err(fail("remote auth token rejected"));
+    };
+    if challenge.len() != record.partner_challenge.len()
+        || !bool::from(subtle::ConstantTimeEq::ct_eq(
+            challenge.as_bytes(),
+            record.partner_challenge.as_bytes(),
+        ))
+    {
+        return Err(fail("remote auth challenge mismatch"));
+    }
+    let Some(credentials) = title.credentials.as_ref() else {
+        return Err(fail("remote auth disabled for title"));
+    };
+    let claimed_peer = credentials.claim_pending(token, peer.ip()).map_err(|refusal| {
+        report!("prepare remote auth credential failed")
+            .attach(format!("title={}", title.config.title_id))
+            .attach(format!("refusal={refusal:?}"))
+            .into_dynamic()
+    })?;
+    Ok(ClaimedRemoteAuth {
+        credentials,
+        token,
+        account: record.account.0,
+        peer: claimed_peer,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,7 +1045,48 @@ fn handle_remote_auth_blocking(
     keep_alive: bool,
     bytes: usize,
     peer: SocketAddr,
-) -> (auth::Handled, Option<Report>) {
+) -> AuthOutcome {
+    let authservice::AuthRequest::RemoteAuth(remote) = auth_req else {
+        return AuthOutcome {
+            reply: AuthReply::Handled(refuse_auth(authority, Ok(auth_req), keep_alive)),
+            auth_error: Some(
+                report!("unexpected non-remote auth request")
+                    .attach(format!("title={}", title.config.title_id))
+                    .into_dynamic(),
+            ),
+        };
+    };
+    let claimed = match claim_remote_auth(registry, title, remote, host, bytes, peer) {
+        Ok(claimed) => claimed,
+        Err(report) => {
+            return AuthOutcome {
+                reply: AuthReply::Handled(refuse_auth(authority, Ok(auth_req), keep_alive)),
+                auth_error: Some(report),
+            };
+        }
+    };
+    // Optional title-gated stock-client bootstrap: short-circuit after full
+    // token/challenge/IP validation and before RSA peer-key generation,
+    // signing, or credential retention. The user/client retries from
+    // LoginPs3Cert after the bootstrap response, so the consumed pending
+    // token is purged immediately.
+    if let Some(bootstrap) = &title.bootstrap
+        && let Some(response) = bootstrap.take_bootstrap_response(claimed.account.profile_id)
+    {
+        claimed.credentials.revoke_token(claimed.token);
+        tracing::info!(
+            service = "auth",
+            title = %title.config.title_id,
+            event = "stock_client_bootstrap_served",
+            bytes = response.len(),
+        );
+        return AuthOutcome {
+            reply: AuthReply::RawXml(response.to_vec()),
+            auth_error: None,
+        };
+    }
+
+    let claimed = RefCell::new(Some(claimed));
     let prepared = RefCell::new(None);
     let failure: RefCell<Option<Report>> = RefCell::new(None);
     let fail = |msg: &'static str, refusal: auth::Refusal| {
@@ -930,46 +1101,13 @@ fn handle_remote_auth_blocking(
         Ok(auth_req),
         keep_alive,
         |_| Err(auth::Refusal::Policy),
-        |remote| {
-            if bytes > title.config.max_request_bytes
-                || !title.active()
-                || !registry.host_agrees(title, host)
-                || remote.partner_code != Some(title.config.partner_code)
-                || remote.namespace_id != Some(title.config.namespace_id)
-            {
-                return Err(fail("remote auth policy rejected", auth::Refusal::Policy));
-            }
-            let Some(token) = remote.auth_token.as_deref() else {
-                return Err(fail("remote auth missing token", auth::Refusal::Authentication));
+        |_| {
+            let Some(claimed) = claimed.borrow_mut().take() else {
+                return Err(fail("missing claimed remote auth", auth::Refusal::Persistence));
             };
-            let Some(challenge) = remote.challenge.as_deref() else {
-                return Err(fail(
-                    "remote auth missing challenge",
-                    auth::Refusal::Authentication,
-                ));
-            };
-            let Ok(record) = title.tokens.resolve(token, title.config.game_id) else {
-                return Err(fail(
-                    "remote auth token rejected",
-                    auth::Refusal::Authentication,
-                ));
-            };
-            if challenge.len() != record.partner_challenge.len()
-                || !bool::from(subtle::ConstantTimeEq::ct_eq(
-                    challenge.as_bytes(),
-                    record.partner_challenge.as_bytes(),
-                ))
-            {
-                return Err(fail(
-                    "remote auth challenge mismatch",
-                    auth::Refusal::Authentication,
-                ));
-            }
-            let Some(credentials) = title.credentials.as_ref() else {
-                return Err(fail("remote auth disabled for title", auth::Refusal::Policy));
-            };
-            let prepared_login = credentials
-                .prepare(&title.config, token, record.account.0, peer.ip())
+            let prepared_login = claimed
+                .credentials
+                .prepare_claimed(&title.config, claimed.token, claimed.account, claimed.peer)
                 .inspect_err(|&refusal| {
                     *failure.borrow_mut() = Some(
                         report!("prepare remote auth credential failed")
@@ -998,6 +1136,7 @@ fn handle_remote_auth_blocking(
                     auth::Refusal::Persistence,
                 ));
             };
+            let profile_id = account.profile_id;
             let Some(credentials) = title.credentials.as_ref() else {
                 return Err(fail(
                     "remote auth disabled during retain",
@@ -1013,10 +1152,17 @@ fn handle_remote_auth_blocking(
                             .attach(format!("refusal={refusal:?}"))
                             .into_dynamic(),
                     );
-                })
+                })?;
+            if let Some(bootstrap) = &title.bootstrap {
+                bootstrap.record_normal_issued(profile_id);
+            }
+            Ok(())
         },
     );
-    (handled, failure.into_inner())
+    AuthOutcome {
+        reply: AuthReply::Handled(handled),
+        auth_error: failure.into_inner(),
+    }
 }
 
 async fn until_stopped<T>(stop: &StopSignal, work: impl Future<Output = T>) -> Option<T> {
@@ -1725,6 +1871,54 @@ mod tests {
     }
 
     #[test]
+    fn config_load_parses_stock_client_bootstrap_and_requires_remote_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let base = "authority_pem = \"authority.pem\"\nbind = \"127.0.0.1\"\n\
+                    [http]\nbind = \"127.0.0.1:8080\"\n\
+                    [frontend_service]\nbind = \"127.0.0.1:31000\"\n\
+                    [frontend_service.tls]\ncertificate_chain_pem = \"cert.pem\"\n\
+                    private_key_pem = \"key.pem\"\n";
+        let remote = format!(
+            "[remote_auth]\ngame_ids = [1]\nlength = 0\nversion = 1\nserver_data_hex = \"{}\"\n",
+            "00".repeat(128)
+        );
+        let bootstrap = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"fixture.xml\"\n";
+        std::fs::write(&path, format!("{base}{remote}{bootstrap}")).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let config = loaded.stock_client_bootstrap.unwrap();
+        assert_eq!(config.title_ids, vec!["alpha".to_owned()]);
+        assert_eq!(config.response_file, dir.path().join("fixture.xml"));
+        std::fs::write(dir.path().join("fixture.xml"), b"<fixture/>\xE0\x80\x80").unwrap();
+        let policy = bootstrap::Policy::load(&config).unwrap();
+        assert!(policy.allows_title("alpha"));
+        assert!(!policy.allows_title("beta"));
+
+        // Bootstrap without remote_auth, with duplicate title IDs, or with an
+        // empty response_file path is invalid.
+        std::fs::write(&path, format!("{base}{bootstrap}")).unwrap();
+        assert!(Config::load(&path).is_err());
+        let duplicate = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\", \"alpha\"]\nresponse_file = \"fixture.xml\"\n";
+        std::fs::write(&path, format!("{base}{remote}{duplicate}")).unwrap();
+        assert!(Config::load(&path).is_err());
+        let empty_file = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"\"\n";
+        std::fs::write(&path, format!("{base}{remote}{empty_file}")).unwrap();
+        assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn auth_xml_http_response_preserves_non_utf8_raw_bytes() {
+        let body = b"<fixture/>\xE0\x80\x80";
+        let response = auth_xml_http_response(body);
+        let expected_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        assert!(response.starts_with(expected_head.as_bytes()));
+        assert_eq!(&response[expected_head.len()..], body);
+    }
+
+    #[test]
     fn forwarded_client_parses_valid_headers_and_rejects_unbalanced_delimiters() {
         for (raw, expected) in [
             (
@@ -1781,6 +1975,7 @@ mod tests {
             authority_pem: authority_path,
             natneg: NatNegConfig::default(),
             remote_auth: None,
+            stock_client_bootstrap: None,
             ready_file: None,
         };
         let report = run(config).expect_err("invalid TLS config must fail daemon::run");
