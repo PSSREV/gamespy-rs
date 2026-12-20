@@ -10,7 +10,9 @@ fn a_send_message_request_keeps_its_payload_verbatim() {
     bytes.extend_from_slice(&7777u16.to_be_bytes());
     bytes.extend_from_slice(&message);
 
-    let (parsed, consumed) = parse_follow_up(&bytes).expect("parses");
+    let (parsed, consumed) = parse_follow_up(&bytes)
+        .expect("valid length")
+        .expect("parses");
     assert_eq!(consumed, bytes.len());
     assert_eq!(
         parsed,
@@ -30,6 +32,6 @@ fn a_send_message_without_a_payload_is_not_treated_as_one() {
     bytes.push(REQUEST_TYPE_SEND_MESSAGE);
     bytes.extend_from_slice(&[10, 0, 0, 220]);
     bytes.extend_from_slice(&7777u16.to_be_bytes());
-    let (parsed, _) = parse_follow_up(&bytes).unwrap();
+    let (parsed, _) = parse_follow_up(&bytes).unwrap().unwrap();
     assert!(matches!(parsed, FollowUp::Other { .. }));
 }

@@ -1,0 +1,138 @@
+syntax = "proto3";
+package gamespy.frontend.v1;
+
+// One protobuf per QUIC stream direction, delimited by FIN. The request has
+// a four-byte big-endian method prefix; response type is defined by that method.
+enum Method {
+  METHOD_UNSPECIFIED = 0;
+  METHOD_AUTHENTICATE = 1;
+  METHOD_REGISTER = 2;
+  METHOD_DEREGISTER = 3;
+  METHOD_TICKET = 4;
+  METHOD_ACTIVE_ACCOUNTS = 5;
+  METHOD_PROFILE_PEER = 6;
+  METHOD_ACTIVE_HOSTS = 7;
+  METHOD_VERIFY_CREDENTIAL = 8;
+  METHOD_CREDENTIAL_ACTIVE = 9;
+  METHOD_LOGIN = 101;
+  METHOD_PROFILE = 102;
+  METHOD_HTTP = 103;
+}
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_LOGIN = 1;
+  CAPABILITY_PROFILE = 2;
+  CAPABILITY_HTTP = 3;
+}
+enum Assurance {
+  ASSURANCE_UNSPECIFIED = 0;
+  ASSURANCE_CLAIMED_UNVERIFIED = 1;
+}
+enum RefusalCode {
+  REFUSAL_CODE_UNSPECIFIED = 0;
+  REFUSAL_CODE_REJECTED = 1;
+  REFUSAL_CODE_NOT_FOUND = 2;
+  REFUSAL_CODE_INVALID_STATE = 3;
+  REFUSAL_CODE_INVALID_REGISTRATION = 4;
+  REFUSAL_CODE_CONFLICT = 5;
+  REFUSAL_CODE_CAPACITY = 6;
+}
+message Refusal { RefusalCode code = 1; }
+message Accepted {}
+message Outcome {
+  oneof result { Accepted accepted = 1; Refusal refused = 2; }
+}
+message AuthenticateRequest { string access_key = 1; }
+message AuthenticateResponse { Outcome outcome = 1; }
+message Registration {
+  string title_id = 1;
+  string game_name = 2;
+  int64 game_id = 3;
+  int64 product_id = 4;
+  int64 partner_code = 5;
+  int64 namespace_id = 6;
+  string secret_key = 7;
+  uint32 query_port = 8;
+  // Legacy field accepted on the wire. The daemon controls unfinished login timeouts.
+  uint64 token_ttl_seconds = 9;
+  uint32 max_tokens = 10;
+  uint32 max_request_bytes = 11;
+  repeated string boolean_fields = 12;
+  repeated string deferred_fields = 13;
+  repeated string http_hosts = 14;
+  repeated Capability capabilities = 15;
+  // Optional post-disconnect sliding idle TTL in seconds for GP login tickets
+  // and RemoteAuth credentials (0 = GP-connection-bound; max 86400, hard total
+  // detached lifetime capped at 86400s).
+  uint64 detached_session_ttl_seconds = 16;
+  // Optional custom QR2 keys (qr2_register_key) accepted in heartbeats for
+  // this title alongside standard baseline QR2 keys. Keys in boolean_fields
+  // and deferred_fields are also implicitly registered.
+  repeated string registered_keys = 17;
+}
+message RegisterRequest { Registration registration = 1; }
+message RegisterResponse { Outcome outcome = 1; }
+message DeregisterRequest {}
+message DeregisterResponse { Outcome outcome = 1; }
+message Account {
+  string subject = 1;
+  uint32 profile_id = 2;
+  uint32 user_id = 3;
+  string nick = 4;
+  Assurance assurance = 5;
+}
+// Explicit address bytes, never a JSON string or number. Ports are range checked.
+message IpAddress { oneof address { bytes v4 = 1; bytes v6 = 2; } }
+message SocketAddress {
+  IpAddress ip = 1;
+  uint32 port = 2;
+  uint32 flowinfo = 3;
+  uint32 scope_id = 4;
+}
+message TicketRequest { string ticket = 1; IpAddress peer = 2; }
+message TicketResponse { oneof result { Account account = 1; Refusal refused = 2; } }
+message ActiveAccountsRequest {}
+message Accounts { repeated Account accounts = 1; }
+message ActiveAccountsResponse { oneof result { Accounts accounts = 1; Refusal refused = 2; } }
+message ProfilePeerRequest { uint32 profile_id = 1; IpAddress peer = 2; }
+message ProfilePeerResponse { oneof result { Account account = 1; Refusal refused = 2; } }
+message ActiveHostsRequest {}
+// Standard baseline and registered custom QR2 key/value pairs for an active host.
+message HostKey { string name = 1; string value = 2; }
+message Host {
+  SocketAddress peer = 1;
+  bytes instance = 2;
+  repeated HostKey keys = 3;
+}
+message Hosts { repeated Host hosts = 1; }
+message ActiveHostsResponse { oneof result { Hosts hosts = 1; Refusal refused = 2; } }
+message LoginRequest { string ticket = 1; }
+message LoginResponse { oneof result { Account account = 1; Refusal refused = 2; } }
+message ProfileRequest { uint32 profile_id = 1; }
+message ProfileResponse { oneof result { Account account = 1; Refusal refused = 2; } }
+message HttpRequest { bytes raw = 1; SocketAddress peer = 2; }
+message HttpResponse { oneof result { bytes raw = 1; Refusal refused = 2; } }
+
+// Full original Competition SOAP/DIME body. No private authority key crosses RPC.
+message VerifyCredentialRequest {
+  bytes request_body = 1;
+  optional string content_type = 2;
+  SocketAddress peer = 3;
+}
+// A cryptographically verified peer credential; account claims retain their assurance.
+message CredentialPrincipal {
+  Account account = 1;
+  int64 game_id = 2;
+  int64 partner_code = 3;
+  int64 namespace_id = 4;
+  uint64 expires_unix_seconds = 5;
+  bytes credential_id = 6;
+  bytes issuer_fingerprint = 7;
+  bytes peer_key_fingerprint = 8;
+  bytes registration_id = 9;
+}
+message VerifyCredentialResponse {
+  oneof result { CredentialPrincipal principal = 1; Refusal refused = 2; }
+}
+message CredentialActiveRequest { bytes credential_id = 1; }
+message CredentialActiveResponse { Outcome outcome = 1; }

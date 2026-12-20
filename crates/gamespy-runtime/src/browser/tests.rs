@@ -5,6 +5,321 @@ use crate::registry::{Availability, KeepaliveOutcome, SessionData, SessionId};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[tokio::test]
+async fn relay_retries_require_caller_polling_and_last_owner_releases_queue() {
+    let host = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay = Relay::from_qr2_socket(&qr2).unwrap();
+    let registry: SharedRegistry = holding(host.local_addr().unwrap(), false);
+    let context = FollowUpContext {
+        registry: &registry,
+        declared: &[],
+        relay: &relay,
+    };
+    relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie");
+    let mut bytes = [0; 128];
+    let first = host.recv_from(&mut bytes).await.unwrap();
+    tokio::time::sleep(RELAY_RETRY + Duration::from_millis(20)).await;
+    assert_eq!(
+        host.try_recv_from(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    tokio::select! {
+        result = relay.run() => panic!("unexpected relay exit: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), host.recv_from(&mut bytes)) => {
+            assert_eq!(result.unwrap().unwrap(), first);
+        }
+    }
+    // Cancelling run did not schedule hidden cleanup or discard the queued work.
+    assert_eq!(relay.shared.pending.lock().unwrap().len(), 1);
+    let table = relay.shared.outstanding.clone();
+    drop(relay);
+    assert!(table.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_a_relay_clone_leaves_other_owners_and_socket_alive() {
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = qr2.local_addr().unwrap();
+    let relay = Relay::from_qr2_socket(&qr2).unwrap();
+    let remaining = relay.clone();
+    drop(qr2);
+    drop(relay);
+    let host = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    remaining
+        .send_to(b"alive", host.local_addr().unwrap())
+        .unwrap();
+    let mut bytes = [0; 5];
+    let (len, source) = tokio::time::timeout(Duration::from_secs(2), host.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, address);
+    assert_eq!(&bytes[..len], b"alive");
+    drop(remaining);
+    UdpSocket::bind(address).unwrap();
+}
+
+fn connection_pair() -> (crate::tcp::Connection, tokio::net::TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    client.set_nonblocking(true).unwrap();
+    (
+        crate::tcp::Connection::from_stream(server).unwrap(),
+        tokio::net::TcpStream::from_std(client).unwrap(),
+    )
+}
+
+fn scoped_browser_request(title: &str) -> Vec<u8> {
+    let mut request = vec![0, 0, 0, 1, 1, 0, 0, 0, 1];
+    request.extend_from_slice(title.as_bytes());
+    request.push(0);
+    request.extend_from_slice(title.as_bytes());
+    request.push(0);
+    request.extend_from_slice(b"12345678\0\0");
+    request.extend_from_slice(&browser::options::NO_SERVER_LIST.to_be_bytes());
+    let len = request.len() as u16;
+    request[..2].copy_from_slice(&len.to_be_bytes());
+    request
+}
+
+#[tokio::test]
+async fn accepted_browser_session_runs_after_listener_drop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry: SharedRegistry = holding("127.0.0.1:7777".parse().unwrap(), false);
+        let socket = SessionSocket::new(
+            Config {
+                game_name: "title".into(),
+                secret_key: Some("ABC123".into()),
+            },
+            registry.clone(),
+            listener,
+            None,
+        )
+        .unwrap();
+        let address = socket.local_addr().unwrap();
+        let (client, session) =
+            tokio::join!(tokio::net::TcpStream::connect(address), socket.accept());
+        let mut client = client.unwrap();
+        let mut session = session.unwrap();
+        drop(socket);
+        let replacement = TcpListener::bind(address).unwrap();
+        let bytes = scoped_browser_request("title");
+        let request = ListRequest::parse(&bytes).unwrap();
+        let reply_len = build_list_reply(&request, "ABC123", CLIENT.ip(), &registry)
+            .unwrap()
+            .0
+            .len();
+        let (result, ()) = tokio::join!(session.run(), async {
+            client.write_all(&bytes).await.unwrap();
+            client.read_exact(&mut vec![0; reply_len]).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        result.unwrap();
+        drop(session);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        drop(replacement);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_queue_has_no_hidden_capacity_limit() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay = Relay::from_qr2_socket(&qr2).unwrap();
+    let owner = crate::lifecycle::ScopeOwner::new();
+    let mut scoped = relay.clone();
+    scoped.scope = Some(owner.handle());
+    let registry: SharedRegistry = holding(host.local_addr().unwrap(), false);
+    let context = FollowUpContext {
+        registry: &registry,
+        declared: &[],
+        relay: &scoped,
+    };
+    for _ in 0..257 {
+        relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie");
+    }
+    let waiter = owner.waiter();
+    assert_eq!(waiter.remaining(), 257);
+    drop(scoped);
+    assert_eq!(waiter.remaining(), 257);
+    drop(relay);
+    drop(owner);
+    assert!(waiter.is_complete());
+}
+
+#[tokio::test]
+async fn revoking_browser_title_a_closes_a_while_b_still_answers_followups() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let a = crate::lifecycle::ScopeOwner::new();
+        let b = crate::lifecycle::ScopeOwner::new();
+        let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay = Relay::from_qr2_socket(&qr2).unwrap();
+        let registry: SharedRegistry = holding("127.0.0.1:7777".parse().unwrap(), false);
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for title in ["a", "b"] {
+            let routes = vec![
+                Route {
+                    config: Config {
+                        game_name: "a".into(),
+                        secret_key: Some("ABC123".into()),
+                    },
+                    registry: registry.clone(),
+                    scope: Some(a.handle()),
+                },
+                Route {
+                    config: Config {
+                        game_name: "b".into(),
+                        secret_key: Some("ABC123".into()),
+                    },
+                    registry: registry.clone(),
+                    scope: Some(b.handle()),
+                },
+            ];
+            let (server, mut client) = connection_pair();
+            let mut session = Session::new(server, routes, relay.clone());
+            tasks.push(tokio::spawn(async move {
+                let result = session.run().await;
+                session.close().await.unwrap();
+                result
+            }));
+            let bytes = scoped_browser_request(title);
+            let request = ListRequest::parse(&bytes).unwrap();
+            let reply_len = build_list_reply(&request, "ABC123", CLIENT.ip(), &registry)
+                .unwrap()
+                .0
+                .len();
+            client.write_all(&bytes).await.unwrap();
+            client.read_exact(&mut vec![0; reply_len]).await.unwrap();
+            clients.push(client);
+        }
+        let waiter = a.waiter();
+        drop(a);
+        waiter.wait().await;
+        assert_eq!(clients[0].read(&mut [0; 1]).await.unwrap(), 0);
+        assert!(!tasks[1].is_finished());
+        clients[1]
+            .write_all(&[0, 9, 1, 127, 0, 0, 1, 0x1e, 0x61])
+            .await
+            .unwrap();
+        assert!(clients[1].read(&mut [0; 128]).await.unwrap() > 0);
+        drop(b);
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), Err(crate::lifecycle::Revoked));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_relay_revocation_releases_queued_retry_when_driven() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut relay = Relay::from_qr2_socket(&qr2).unwrap();
+    let owner = crate::lifecycle::ScopeOwner::new();
+    relay.scope = Some(owner.handle());
+    let registry: SharedRegistry = holding(host.local_addr().unwrap(), false);
+    let context = FollowUpContext {
+        registry: &registry,
+        declared: &[],
+        relay: &relay,
+    };
+    relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie");
+    assert_eq!(relay.lock().len(), 1);
+    // The retry is queued; only the application can drive its cleanup.
+    let waiter = owner.waiter();
+    drop(owner);
+    tokio::select! {
+        result = relay.run() => panic!("retry loop ended unexpectedly: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), waiter.wait()) => result.unwrap(),
+    }
+    assert!(relay.lock().is_empty());
+    relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"later");
+    assert!(relay.lock().is_empty());
+}
+
+#[tokio::test]
+async fn identical_wire_relay_ids_remain_isolated_between_generations() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let a = crate::lifecycle::ScopeOwner::new();
+    let b = crate::lifecycle::ScopeOwner::new();
+    let mut relay_a = Relay::from_qr2_socket(&qr2).unwrap();
+    let mut relay_b = relay_a.clone();
+    relay_a.scope = Some(a.handle());
+    relay_b.scope = Some(b.handle());
+    let registry: SharedRegistry = holding(host.local_addr().unwrap(), false);
+    for relay in [&relay_a, &relay_b] {
+        let context = FollowUpContext {
+            registry: &registry,
+            declared: &[],
+            relay,
+        };
+        relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie");
+    }
+    assert_eq!(relay_a.lock().len(), 2);
+    let waiter = a.waiter();
+    drop(a);
+    tokio::select! {
+        result = relay_a.run() => panic!("retry loop ended unexpectedly: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), waiter.wait()) => result.unwrap(),
+    }
+    assert_eq!(relay_b.lock().len(), 1);
+    let waiter = b.waiter();
+    drop(b);
+    tokio::select! {
+        result = relay_b.run() => panic!("retry loop ended unexpectedly: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), waiter.wait()) => result.unwrap(),
+    }
+    assert!(relay_b.lock().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_last_external_relay_cancels_retries_without_owner_cycle() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay = Relay::from_qr2_socket(&qr2).unwrap();
+    let table = relay.shared.outstanding.clone();
+    let registry: SharedRegistry = holding(host.local_addr().unwrap(), false);
+    let context = FollowUpContext {
+        registry: &registry,
+        declared: &[],
+        relay: &relay,
+    };
+    relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie");
+    drop(relay);
+    assert!(table.lock().unwrap().is_empty());
+}
+
+#[test]
+fn old_retry_guard_cannot_remove_same_key_replacement() {
+    let table = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let owner = crate::lifecycle::ScopeOwner::new();
+    let key = (Some(owner.handle().id()), (CLIENT, [1; 4], [2; 4]));
+    let old = Arc::new(());
+    table.lock().unwrap().insert(key, old.clone());
+    let guard = OutstandingRelay {
+        table: table.clone(),
+        key,
+        identity: old,
+    };
+    let replacement = Arc::new(());
+    table.lock().unwrap().insert(key, replacement.clone());
+    drop(guard);
+    assert!(Arc::ptr_eq(
+        table.lock().unwrap().get(&key).unwrap(),
+        &replacement
+    ));
+}
+
 /// One session, with a count of how often the whole registry was asked for.
 #[derive(Default)]
 struct Registry {
@@ -75,7 +390,7 @@ impl Backend for Registry {
             // Exercise the trait's own default, which is what an application
             // that writes no index gets.
             return self.listable(now).into_iter().find(|(id, data)| {
-                peer_octets(id.peer_ip) == Some(address)
+                ipv4_octets(id.peer_ip) == Some(address)
                     && port.is_none_or(|port| {
                         port == data.advertised_port || port == self.query_port()
                     })
@@ -83,7 +398,7 @@ impl Backend for Registry {
         }
         self.entries
             .iter()
-            .find(|(id, _)| peer_octets(id.peer_ip) == Some(address))
+            .find(|(id, _)| ipv4_octets(id.peer_ip) == Some(address))
             .cloned()
     }
     fn select(
@@ -101,19 +416,90 @@ impl Backend for Registry {
     }
 }
 
+struct RelayFx {
+    host: UdpSocket,
+    qr2: UdpSocket,
+    relay: Relay,
+    backend: Arc<Registry>,
+    registry: SharedRegistry,
+}
+
+impl RelayFx {
+    fn new(indexed: bool) -> Self {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay = Relay::from_qr2_socket(&qr2).unwrap();
+        let backend = holding(host.local_addr().unwrap(), indexed);
+        Self {
+            host,
+            qr2,
+            relay,
+            registry: backend.clone(),
+            backend,
+        }
+    }
+
+    fn send(&self, addr: [u8; 4], port: u16, payload: &[u8]) {
+        let context = FollowUpContext {
+            registry: &self.registry,
+            declared: &[],
+            relay: &self.relay,
+        };
+        relay_to_host(CLIENT, &context, addr, port, payload);
+    }
+}
+
+fn make_session(
+    source: SocketAddr,
+    advertised_port: u16,
+    local_port: Option<u16>,
+    keys: &[(&str, &str)],
+) -> SessionData {
+    let mut baseline = qr2::BaselineKeys::default();
+    let mut custom = std::collections::HashMap::new();
+    for &(k, v) in keys {
+        if !baseline.set_if_absent(k, v) {
+            custom
+                .entry(Arc::<str>::from(k))
+                .or_insert_with(|| qr2::FieldValue::parse(v));
+        }
+    }
+    SessionData {
+        preferences: (),
+        source,
+        advertised_port,
+        local_port,
+        natneg: true,
+        baseline,
+        custom,
+    }
+}
+
+fn list_request(game: &'static str, options: u32, max_servers: Option<u32>) -> ListRequest<'static> {
+    ListRequest {
+        request_type: 0,
+        protocol_version: 1,
+        encoding_version: 3,
+        game_version: 0,
+        from_game: game,
+        for_game: game,
+        challenge: *b"abcdefgh",
+        filter: "",
+        fields: "\\hostname",
+        options,
+        source_ip: None,
+        max_servers,
+        trailing: &[],
+    }
+}
+
 /// A registry holding one host that heartbeats from `source`.
 fn holding(source: SocketAddr, indexed: bool) -> Arc<Registry> {
     Arc::new(Registry {
         entries: vec![(
             SessionId::new(source, INSTANCE_KEY),
-            SessionData {
-                preferences: (),
-                source,
-                advertised_port: 7777,
-                local_port: Some(7777),
-                natneg: true,
-                keys: vec![("hostname".into(), "a".into())],
-            },
+            make_session(source, 7777, Some(7777), &[("hostname", "a")]),
         )],
         listings: AtomicUsize::new(0),
         indexed,
@@ -128,21 +514,7 @@ const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALH
 fn no_server_list_sends_only_the_fixed_header_and_preserves_the_cipher() {
     let backend = holding("127.0.0.1:7777".parse().unwrap(), false);
     let registry: SharedRegistry = backend.clone();
-    let request = ListRequest {
-        request_type: 0,
-        protocol_version: 1,
-        encoding_version: 3,
-        game_version: 0,
-        from_game: "samplegamex",
-        for_game: "samplegamex",
-        challenge: *b"abcdefgh",
-        filter: "",
-        fields: "\\hostname",
-        options: browser::options::NO_SERVER_LIST,
-        source_ip: None,
-        max_servers: None,
-        trailing: &[],
-    };
+    let request = list_request("samplegamex", browser::options::NO_SERVER_LIST, None);
     let (reply, mut encoder, declared, listed) =
         build_list_reply(&request, "ABC123", CLIENT.ip(), &registry).unwrap();
     assert_eq!(listed, 0);
@@ -156,7 +528,6 @@ fn no_server_list_sends_only_the_fixed_header_and_preserves_the_cipher() {
     let mut decoder = browser_crypt::Cipher::new(&key).unwrap();
     let mut payload = reply[len1 + len2..].to_vec();
     decoder.apply_decrypt(&mut payload);
-    // The SDK leaves its fixed-header parser after these six bytes.
     assert_eq!(payload, [127, 0, 0, 1, 0x19, 0x64]);
     let push = [0, 8, 4, 1, 2, 3, 4, 5];
     let mut encrypted = push;
@@ -165,169 +536,53 @@ fn no_server_list_sends_only_the_fixed_header_and_preserves_the_cipher() {
     assert_eq!(encrypted, push);
 }
 
-/// The relay has to leave from the QR2 socket. A host's NAT mapping was made
-/// by its own heartbeats to that address, so a relay from any other source
-/// port is dropped by a NAT that restricts by port — and that is the only case
-/// this path exists for. Sending from a freshly bound ephemeral socket also
-/// reported success for a packet nothing would accept.
 #[tokio::test]
 async fn a_relay_leaves_from_the_qr2_socket_the_host_heartbeats_to() {
-    // Stands in for the host: where its heartbeats came from, and so where a
-    // relay must arrive.
-    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let host_address = host.local_addr().unwrap();
-
-    // Stands in for the QR2 socket the application owns.
-    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let qr2_address = qr2.local_addr().unwrap();
-    let relay = Relay::from_qr2_socket(&qr2).unwrap();
-    assert!(relay.origin().contains(&qr2_address.to_string()));
-
-    let registry: SharedRegistry = holding(host_address, false);
-    let declared: Vec<String> = Vec::new();
-    let context = FollowUpContext {
-        registry: &registry,
-        declared: &declared,
-        relay: &relay,
-    };
-
-    relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie").await;
+    let fx = RelayFx::new(false);
+    let qr2_address = fx.qr2.local_addr().unwrap();
+    assert!(fx.relay.origin().contains(&qr2_address.to_string()));
+    fx.send([127, 0, 0, 1], 7777, b"cookie");
 
     let mut buffer = [0u8; 64];
-    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let (read, from) = host.recv_from(&mut buffer).unwrap();
-
-    assert_eq!(
-        from, qr2_address,
-        "the host must see the relay coming from the QR2 socket"
-    );
-    // The id is generated per relay, so the packet is checked field by field
-    // rather than against a fixed one.
+    let (read, from) = fx.host.recv_from(&mut buffer).unwrap();
+    assert_eq!(from, qr2_address);
     let relayed = &buffer[..read];
-    assert_eq!(
-        &relayed[..3],
-        &[0xFE, 0xFD, 0x06],
-        "fe fd then a client message"
-    );
-    assert_eq!(&relayed[3..7], &INSTANCE_KEY, "or the host drops it");
-    assert_eq!(
-        &relayed[11..],
-        b"cookie",
-        "the payload is carried through untouched, after the four-byte message id \
-         the host strips before its game sees it"
-    );
+    assert_eq!(&relayed[..3], &[0xFE, 0xFD, 0x06]);
+    assert_eq!(&relayed[3..7], &INSTANCE_KEY);
+    assert_eq!(&relayed[11..], b"cookie");
 }
 
-/// Every relayed message used to bind and close a socket of its own, which a
-/// client could drive. One socket serves the listener's whole life, so a
-/// second relay leaves from the same port as the first.
 #[tokio::test]
 async fn relays_share_one_socket_rather_than_one_each() {
-    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let host_address = host.local_addr().unwrap();
-    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let relay = Relay::from_qr2_socket(&qr2).unwrap();
-
-    let registry: SharedRegistry = holding(host_address, false);
-    let declared: Vec<String> = Vec::new();
-    let context = FollowUpContext {
-        registry: &registry,
-        declared: &declared,
-        relay: &relay,
-    };
-
-    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let fx = RelayFx::new(false);
     let mut sources = Vec::new();
     for _ in 0..3 {
-        relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"x").await;
+        fx.send([127, 0, 0, 1], 7777, b"x");
         let mut buffer = [0u8; 64];
-        let (_, from) = host.recv_from(&mut buffer).unwrap();
+        let (_, from) = fx.host.recv_from(&mut buffer).unwrap();
         sources.push(from);
     }
-    assert_eq!(sources[0], sources[1]);
-    assert_eq!(sources[1], sources[2]);
-    assert_eq!(sources[0], qr2.local_addr().unwrap());
+    assert_eq!(sources, [fx.qr2.local_addr().unwrap(); 3]);
 }
 
-/// A host the registry does not know is never relayed to, whatever address the
-/// client names: forwarding to an address a client chose would make this a
-/// reflector.
 #[tokio::test]
 async fn an_unknown_host_is_not_relayed_to() {
-    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let relay = Relay::from_qr2_socket(&qr2).unwrap();
-    let backend = holding(host.local_addr().unwrap(), false);
-    let registry: SharedRegistry = backend.clone();
-    let declared: Vec<String> = Vec::new();
-    let context = FollowUpContext {
-        registry: &registry,
-        declared: &declared,
-        relay: &relay,
-    };
-
-    // The registered host is 127.0.0.1; this names a different address.
-    relay_to_host(CLIENT, &context, [192, 0, 2, 222], 7777, b"cookie").await;
-
-    // Asserted on the decision, not on reachability: a packet sent to an
-    // address no socket here owns would go unnoticed, which is exactly the
-    // reflection this refusal exists to prevent.
-    assert!(
-        backend.said("relay refused"),
-        "an unregistered host must be refused and recorded, got {:?}",
-        backend.events.lock().unwrap()
-    );
-    assert!(
-        !backend.said("relay sent"),
-        "nothing may be sent for a host that is not registered"
-    );
-
-    host.set_read_timeout(Some(Duration::from_millis(250)))
+    let fx = RelayFx::new(false);
+    fx.send([192, 0, 2, 222], 7777, b"cookie");
+    assert!(fx.backend.said("relay refused"));
+    assert!(!fx.backend.said("relay sent"));
+    fx.host
+        .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
-    let mut buffer = [0u8; 64];
-    assert!(
-        host.recv_from(&mut buffer).is_err(),
-        "and the registered host must not be sent a stranger's message"
-    );
+    assert!(fx.host.recv_from(&mut [0u8; 64]).is_err());
 }
 
-/// The follow-up paths ask for the one session they need, not for the whole
-/// registry. Both used to clone every session, with its entire advertised key
-/// block, to pick a single one — once per follow-up, on a connection where a
-/// client may send follow-ups in a loop.
-///
-/// Proven by a backend whose `listable` answers nothing while its `locate`
-/// answers from an index: a caller that still went through `listable` would
-/// find no host at all.
 #[tokio::test]
 async fn a_follow_up_asks_for_one_session_not_the_whole_registry() {
-    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let host_address = host.local_addr().unwrap();
-    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let relay = Relay::from_qr2_socket(&qr2).unwrap();
-
-    let backend = holding(host_address, true);
-    let registry: SharedRegistry = backend.clone();
-    let declared: Vec<String> = Vec::new();
-    let context = FollowUpContext {
-        registry: &registry,
-        declared: &declared,
-        relay: &relay,
-    };
-
-    relay_to_host(CLIENT, &context, [127, 0, 0, 1], 7777, b"cookie").await;
-
-    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut buffer = [0u8; 64];
-    assert!(
-        host.recv_from(&mut buffer).is_ok(),
-        "the relay must use locate, so an indexed backend still resolves the host"
-    );
-    assert_eq!(
-        backend.listings.load(Ordering::Relaxed),
-        0,
-        "the whole registry must not be listed to answer one follow-up"
-    );
+    let fx = RelayFx::new(true);
+    fx.send([127, 0, 0, 1], 7777, b"cookie");
+    assert!(fx.host.recv_from(&mut [0u8; 64]).is_ok());
+    assert_eq!(fx.backend.listings.load(Ordering::Relaxed), 0);
 }
 
 /// The default `locate` keeps the port rule the browser used to apply inline:
@@ -439,55 +694,31 @@ fn a_listener_without_a_qr2_socket_says_where_relays_come_from() {
     );
 }
 
-/// The reply a client silently ignores has to be reconstructable from a
-/// capture: the entry's flags, its address and port, and the plaintext
-/// payload bytes.
 #[test]
 fn a_list_reply_records_each_entry_and_its_composed_payload() {
     let source = SocketAddr::from(([10, 0, 0, 220], 6500));
-    // A session shaped like the real one: a game port distinct from the QR2
-    // source port, and the two negotiation fields a host actually advertises.
     let registry = Arc::new(Registry {
         entries: vec![(
             SessionId::new(source, INSTANCE_KEY),
-            SessionData {
-                preferences: (),
+            make_session(
                 source,
-                advertised_port: 5476,
-                local_port: Some(6500),
-                natneg: true,
-                keys: vec![
-                    ("hostname".into(), "fakesha0w".into()),
-                    ("hostport".into(), "5476".into()),
-                    ("natneg".into(), "1".into()),
-                    ("localip0".into(), "10.0.0.220".into()),
-                    ("localport".into(), "6500".into()),
+                5476,
+                Some(6500),
+                &[
+                    ("hostname", "fakesha0w"),
+                    ("hostport", "5476"),
+                    ("natneg", "1"),
+                    ("localip0", "10.0.0.220"),
+                    ("localport", "6500"),
                 ],
-            },
+            ),
         )],
         listings: AtomicUsize::new(0),
         indexed: false,
         events: Mutex::new(Vec::new()),
     });
     let shared: SharedRegistry = registry.clone();
-    let request = ListRequest {
-        request_type: 0,
-        protocol_version: 1,
-        encoding_version: 3,
-        game_version: 0,
-        from_game: "kaosmpr",
-        for_game: "kaosmpr",
-        challenge: *b"abcdefgh",
-        filter: "",
-        fields: "\\hostname",
-        options: 0x80,
-        // LIMIT_RESULT_COUNT, so the count the client appends is present too:
-        // the bit and the field cannot occur apart on the wire.
-        source_ip: None,
-        max_servers: Some(8),
-        trailing: &[],
-    };
-
+    let request = list_request("kaosmpr", 0x80, Some(8));
     let (reply, _, declared, listed) =
         build_list_reply(&request, "secret", IpAddr::from([10, 0, 0, 100]), &shared)
             .expect("a reply must be composed");
@@ -495,32 +726,20 @@ fn a_list_reply_records_each_entry_and_its_composed_payload() {
     assert_eq!(declared, vec!["hostname".to_string()]);
     assert!(!reply.is_empty());
 
-    assert!(
-        registry.said("entry trace: address=10.0.0.220"),
-        "the entry's own address is recorded: {:#?}",
-        registry.events.lock().unwrap()
-    );
-    // The flags byte decides how the client parses the rest of the entry, so
-    // it is recorded as a number and spelled out bit by bit.
-    assert!(
-        registry.said("flags=0x50"),
-        "{:#?}",
-        registry.events.lock().unwrap()
-    );
-    assert!(registry.said("has_port=true"));
-    // The two flags this build never sets, named so their absence is on the
-    // record rather than being inferred from silence.
-    assert!(registry.said("has_full_rules=false"));
-    assert!(registry.said("connect_negotiate=false"));
-    // The host advertised negotiation and a private address; no flag carries
-    // either, so the entry trace is where that shows up.
-    assert!(registry.said("advertised_natneg=1"));
-    assert!(registry.said("advertised_localip0=10.0.0.220"));
-    assert!(
-        registry.said("composed list payload (plaintext;"),
-        "the plaintext payload is dumped for byte-for-byte comparison"
-    );
-    assert!(registry.said("payload trace:"));
+    for needle in [
+        "entry trace: address=10.0.0.220",
+        "flags=0x76",
+        "has_port=true",
+        "has_full_rules=false",
+        "connect_negotiate=true",
+        "private_ip=true",
+        "advertised_natneg=1",
+        "advertised_localip0=10.0.0.220",
+        "composed list payload (plaintext;",
+        "payload trace:",
+    ] {
+        assert!(registry.said(needle), "missing {needle:?}");
+    }
 }
 
 /// A query for a title this listener does not serve is the likeliest
@@ -537,7 +756,14 @@ async fn a_query_for_an_unserved_title_says_so() {
         game_name: "samplegamex".into(),
         secret_key: Some("secret".into()),
     };
-    let _served = spawn_multi_with_listener(vec![(config, shared)], listener, None).unwrap();
+    let socket = SessionSocket::multi(vec![(config, shared)], listener, None).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let mut session = socket.accept().await.unwrap();
+        drop(socket);
+        session.run().await.unwrap();
+        session.close().await.unwrap();
+    });
 
     // A syntactically valid list request for another game.
     let mut body = vec![0u8, 1, 3];
@@ -588,7 +814,7 @@ fn duplicate_titles_are_refused_when_the_listener_starts() {
             registry.clone(),
         )
     };
-    let error = spawn_multi_with_listener(
+    let error = SessionSocket::multi(
         vec![route("samplegamex"), route("SampleGameX")],
         listener,
         None,
@@ -596,4 +822,305 @@ fn duplicate_titles_are_refused_when_the_listener_starts() {
     .map(|_| ())
     .expect_err("two routes for one title cannot be served");
     assert!(error.contains("more than one route"), "{error}");
+}
+
+#[test]
+fn default_locate_matches_hostport_and_source_port_when_publicport_differs() {
+    struct DefaultLocateRegistry(Vec<(SessionId, SessionData)>);
+    impl Observer for DefaultLocateRegistry {}
+    impl Backend for DefaultLocateRegistry {
+        fn heartbeat(&self, _: SessionId, _: SessionData, _: Instant) {}
+        fn keepalive(&self, _: SessionId, _: Instant) -> KeepaliveOutcome {
+            KeepaliveOutcome::UnknownInstance
+        }
+        fn exit(&self, _: &SessionId) -> bool {
+            false
+        }
+        fn sweep(&self, _: Instant) -> Vec<SessionId> {
+            Vec::new()
+        }
+        fn availability(&self, _: &SessionId, _: Instant) -> Availability {
+            Availability::Gone
+        }
+        fn listable(&self, _: Instant) -> Vec<(SessionId, SessionData)> {
+            self.0.clone()
+        }
+        fn select(
+            &self,
+            _: &str,
+            sessions: Vec<(SessionId, SessionData)>,
+        ) -> Vec<(SessionId, SessionData)> {
+            sessions
+        }
+        fn fill_random(&self, _: &mut [u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn query_port(&self) -> u16 {
+            6500
+        }
+    }
+
+    let source: SocketAddr = "203.0.113.5:51234".parse().unwrap();
+    let backend = DefaultLocateRegistry(vec![(
+        SessionId::new(source, INSTANCE_KEY),
+        make_session(
+            source,
+            51234,
+            Some(7777),
+            &[("publicport", "51234"), ("hostport", "7777")],
+        ),
+    )]);
+    let now = Instant::now();
+    assert!(backend.locate([203, 0, 113, 5], Some(7777), now).is_some());
+    assert!(backend.locate([203, 0, 113, 5], Some(51234), now).is_some());
+    assert!(backend.locate([203, 0, 113, 5], Some(6500), now).is_some());
+    assert!(backend.locate([203, 0, 113, 5], Some(9999), now).is_none());
+
+    // Two consoles behind the same NAT: Host A's ephemeral source port (7777) must not
+    // shadow Host B's explicit advertised/host port (7777), and Host A's explicit 7778
+    // must not shadow Host B's fallback query port 6500.
+    let host_a = SocketAddr::from(([203, 0, 113, 5], 7777));
+    let host_b = SocketAddr::from(([203, 0, 113, 5], 50002));
+    let id_a = SessionId::new(host_a, [0, 0, 0, 1]);
+    let id_b = SessionId::new(host_b, [0, 0, 0, 2]);
+    let shared_nat = DefaultLocateRegistry(vec![
+        (id_a, make_session(host_a, 7778, Some(7778), &[("hostport", "7778")])),
+        (id_b, make_session(host_b, 0, None, &[])),
+    ]);
+    assert_eq!(shared_nat.locate([203, 0, 113, 5], Some(6500), now).unwrap().0, id_b);
+    assert_eq!(shared_nat.locate([203, 0, 113, 5], Some(7778), now).unwrap().0, id_a);
+
+    let explicit_vs_source = DefaultLocateRegistry(vec![
+        (id_a, make_session(host_a, 7778, Some(7778), &[("hostport", "7778")])),
+        (id_b, make_session(host_b, 7777, Some(7777), &[("hostport", "7777")])),
+    ]);
+    assert_eq!(
+        explicit_vs_source
+            .locate([203, 0, 113, 5], Some(7777), now)
+            .unwrap()
+            .0,
+        id_b
+    );
+    assert_eq!(
+        ipv4_octets("::ffff:203.0.113.5".parse().unwrap()),
+        Some([203, 0, 113, 5])
+    );
+}
+
+#[tokio::test]
+async fn oversized_or_undersized_followup_frame_closes_connection_without_misframing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for bad_len in [2u16, 0x1001] {
+        let host = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay = Relay::from_qr2_socket(&qr2).unwrap();
+        let backend = holding(host_addr, false);
+        let registry: SharedRegistry = backend.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = SessionSocket::new(
+            Config {
+                game_name: "title".into(),
+                secret_key: Some("ABC123".into()),
+            },
+            registry.clone(),
+            listener,
+            Some(relay),
+        )
+        .unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (client, session) = tokio::join!(tokio::net::TcpStream::connect(addr), socket.accept());
+        let mut client = client.unwrap();
+        let mut session = session.unwrap();
+        let req_bytes = scoped_browser_request("title");
+        let req = ListRequest::parse(&req_bytes).unwrap();
+        let reply_len = build_list_reply(&req, "ABC123", CLIENT.ip(), &registry)
+            .unwrap()
+            .0
+            .len();
+
+        // Pad > 512 bytes and embed a valid SendMessage frame inside the payload to
+        // verify interior bytes are never parsed as new frames on subsequent reads.
+        let mut payload = vec![0u8; 600];
+        let mut forged_relay = Vec::new();
+        forged_relay.extend_from_slice(&15u16.to_be_bytes());
+        forged_relay.push(browser::REQUEST_TYPE_SEND_MESSAGE);
+        forged_relay.extend_from_slice(&[127, 0, 0, 1]);
+        forged_relay.extend_from_slice(&host_addr.port().to_be_bytes());
+        forged_relay.extend_from_slice(b"forged");
+        payload[520..520 + forged_relay.len()].copy_from_slice(&forged_relay);
+
+        let mut bad_frame = bad_len.to_be_bytes().to_vec();
+        bad_frame.extend_from_slice(&payload);
+
+        let (run_res, ()) = tokio::join!(
+            async {
+                let res = session.run().await;
+                session.close().await.unwrap();
+                res
+            },
+            async {
+                client.write_all(&req_bytes).await.unwrap();
+                client.read_exact(&mut vec![0; reply_len]).await.unwrap();
+                let _ = client.write_all(&bad_frame).await;
+                let mut eof = [0u8; 16];
+                assert_eq!(client.read(&mut eof).await.unwrap(), 0);
+            }
+        );
+        run_res.unwrap();
+        assert!(
+            backend.said("invalid follow-up frame"),
+            "expected framing error event, got {:?}",
+            backend.events.lock().unwrap()
+        );
+        assert!(
+            !backend.said("relay sent"),
+            "interior bytes of invalid frame must never trigger a relay"
+        );
+    }
+}
+
+#[test]
+fn list_reply_and_server_info_emit_advertised_port_without_hostport_key() {
+    let host_a = SocketAddr::from(([203, 0, 113, 9], 51001));
+    let host_b = SocketAddr::from(([203, 0, 113, 9], 51002));
+    let registry = Arc::new(Registry {
+        entries: vec![
+            (
+                SessionId::new(host_a, [0, 0, 0, 1]),
+                make_session(
+                    host_a,
+                    51001,
+                    Some(7777),
+                    &[("hostname", "alpha-a"), ("publicport", "51001")],
+                ),
+            ),
+            (
+                SessionId::new(host_b, [0, 0, 0, 2]),
+                make_session(
+                    host_b,
+                    51002,
+                    Some(7777),
+                    &[("hostname", "alpha-b"), ("publicport", "51002")],
+                ),
+            ),
+        ],
+        listings: AtomicUsize::new(0),
+        indexed: false,
+        events: Mutex::new(Vec::new()),
+    });
+    let shared: SharedRegistry = registry.clone();
+    let request = list_request("kaosmpr", 0, None);
+    let (_, _, _, listed) =
+        build_list_reply(&request, "secret", IpAddr::from([198, 51, 100, 2]), &shared).unwrap();
+    assert_eq!(listed, 2);
+    assert!(registry.said("address=203.0.113.9 port=51001"));
+    assert!(registry.said("address=203.0.113.9 port=51002"));
+}
+
+#[tokio::test]
+async fn browser_ip_limiter_closes_connection_on_denied_follow_up() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let registry: SharedRegistry = holding("127.0.0.1:7777".parse().unwrap(), false);
+    let socket = SessionSocket::new(
+        Config {
+            game_name: "title".into(),
+            secret_key: Some("ABC123".into()),
+        },
+        registry,
+        listener,
+        None,
+    )
+    .unwrap()
+    .with_ip_limiter(Arc::new(|_| false));
+
+    let server_task = tokio::spawn(async move {
+        let mut session = socket.accept().await.unwrap();
+        assert!(session.peer_addr().is_ok());
+        session.run().await.unwrap();
+        session.close().await.unwrap();
+    });
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(&scoped_browser_request("title"))
+        .await
+        .unwrap();
+    let mut header = [0u8; 64];
+    let _ = tokio::time::timeout(Duration::from_secs(2), client.read(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Follow-up ServerInfo frame (len=9, type=1, ip=127.0.0.1, port=7777).
+    let mut follow_up = vec![0, 9, 1, 127, 0, 0, 1];
+    follow_up.extend_from_slice(&7777u16.to_be_bytes());
+    client.write_all(&follow_up).await.unwrap();
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest))
+        .await
+        .expect("rate-limited browser follow-up must close connection")
+        .unwrap();
+    assert!(rest.is_empty());
+    server_task.await.unwrap();
+}
+
+#[test]
+fn list_reply_encodes_typed_baseline_and_custom_keys_directly() {
+    let source = SocketAddr::from(([10, 0, 0, 220], 6500));
+    let registry = Arc::new(Registry {
+        entries: vec![(
+            SessionId::new(source, INSTANCE_KEY),
+            make_session(
+                source,
+                7777,
+                Some(6500),
+                &[
+                    ("hostname", "Arena"),
+                    ("hostport", "7777"),
+                    ("numplayers", "3"),
+                    ("maxplayers", "8"),
+                    ("s11", "1"),
+                    ("PROPERTY_OPTION_1", "ranked"),
+                ],
+            ),
+        )],
+        listings: AtomicUsize::new(0),
+        indexed: false,
+        events: Mutex::new(Vec::new()),
+    });
+    let shared: SharedRegistry = registry.clone();
+    let mut request = list_request("kaosmpr", 0, None);
+    request.fields = "\\hostname\\numplayers\\s11\\PROPERTY_OPTION_1\\absent_key";
+    let (reply, _, declared, listed) =
+        build_list_reply(&request, "secret", IpAddr::from([10, 0, 0, 100]), &shared)
+            .expect("a reply must be composed");
+    assert_eq!(listed, 1);
+    assert_eq!(
+        declared,
+        vec![
+            "hostname".to_string(),
+            "numplayers".to_string(),
+            "s11".to_string(),
+            "PROPERTY_OPTION_1".to_string(),
+        ]
+    );
+
+    // Decrypt the composed reply and verify the exact wire values for both
+    // typed baseline fields and registered custom fields.
+    let len1 = (reply[0] ^ browser_crypt::LEN1_XOR).wrapping_add(2) as usize;
+    let len2 = (reply[len1 - 1] ^ browser_crypt::LEN2_XOR) as usize;
+    let key =
+        browser_crypt::derive_key(request.challenge, b"secret", &reply[len1..len1 + len2]).unwrap();
+    let mut decoder = browser_crypt::Cipher::new(&key).unwrap();
+    let mut payload = reply[len1 + len2..].to_vec();
+    decoder.apply_decrypt(&mut payload);
+    assert!(payload.windows(7).any(|w| w == b"\xffArena\0"));
+    assert!(payload.windows(3).any(|w| w == b"\xff3\0"));
+    assert!(payload.windows(3).any(|w| w == b"\xff1\0"));
+    assert!(payload.windows(8).any(|w| w == b"\xffranked\0"));
 }

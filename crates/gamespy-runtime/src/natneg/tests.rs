@@ -1,4 +1,40 @@
 use super::*;
+use crate::test_support::start;
+
+#[test]
+fn unpolled_multi_socket_server_releases_every_port_without_a_runtime() {
+    let sockets: Vec<_> = (0..3)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut server = Server::with_sockets(sockets, crate::observe::Noop).unwrap();
+    let addresses = server.local_addrs().unwrap();
+    drop(server.run());
+    drop(server);
+    for address in addresses {
+        UdpSocket::bind(address).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_run_retains_sockets_until_owner_drop() {
+    let sockets: Vec<_> = (0..3)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut server = Server::with_sockets(sockets, crate::observe::Noop).unwrap();
+    let addresses = server.local_addrs().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), server.run())
+            .await
+            .is_err()
+    );
+    for address in &addresses {
+        assert!(UdpSocket::bind(address).is_err());
+    }
+    drop(server);
+    for address in addresses {
+        UdpSocket::bind(address).unwrap();
+    }
+}
 
 #[test]
 fn pinned_index_cannot_be_claimed_by_another_host() {
@@ -122,6 +158,67 @@ fn side(last: u8, index: u8) -> Side {
         first_seen: now,
         inits: 1,
         connect: None,
+        completed: false,
+    }
+}
+
+fn bind_udp() -> UdpSocket {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+}
+
+fn peer_pair() -> (UdpSocket, UdpSocket) {
+    (bind_udp(), bind_udp())
+}
+
+fn init_packet(
+    version: u8,
+    cookie: u32,
+    port_type: u8,
+    index: u8,
+    use_game_port: u8,
+    local: Option<([u8; 4], u16)>,
+    title: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut packet = natneg::MAGIC.to_vec();
+    packet.extend_from_slice(&[version, natneg::packet_type::INIT]);
+    packet.extend_from_slice(&cookie.to_be_bytes());
+    packet.extend_from_slice(&[port_type, index, use_game_port]);
+    if let Some((ip, port)) = local {
+        packet.extend_from_slice(&ip);
+        packet.extend_from_slice(&port.to_be_bytes());
+    }
+    if let Some(name) = title {
+        packet.extend_from_slice(name);
+        packet.push(0);
+    }
+    packet
+}
+
+fn report_packet(version: u8, cookie: u32, port_type: u8, index: u8, result: u8, name: Option<&str>) -> Vec<u8> {
+    let mut report = natneg::MAGIC.to_vec();
+    report.extend_from_slice(&[version, natneg::packet_type::REPORT]);
+    report.extend_from_slice(&cookie.to_be_bytes());
+    report.extend_from_slice(&[port_type, index, result]);
+    if let Some(title) = name {
+        report.resize(natneg::REPORT_LEN, 0);
+        report[23..23 + title.len()].copy_from_slice(title.as_bytes());
+    }
+    report
+}
+
+fn wait_connect_resends_stop(peer: &UdpSocket) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    peer.set_read_timeout(Some(CONNECT_RETRY * 3)).unwrap();
+    let mut buffer = [0u8; 256];
+    while peer.recv_from(&mut buffer).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "connects kept being resent after the acknowledgement"
+        );
     }
 }
 
@@ -298,9 +395,12 @@ fn a_peer_at_the_ttl_boundary_is_still_available() {
     assert_eq!(pending.record(0x1234, second).unwrap().client_index, 0);
 }
 
-#[test]
-fn an_ipv4_mapped_partner_is_encoded_as_ipv4() {
+#[tokio::test]
+async fn an_ipv4_mapped_partner_is_encoded_as_ipv4() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server.local_addr().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let async_sockets = vec![tokio::net::UdpSocket::from_std(server.try_clone().unwrap()).unwrap()];
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let other = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = other.local_addr().unwrap().port();
@@ -311,13 +411,17 @@ fn an_ipv4_mapped_partner_is_encoded_as_ipv4() {
     one.address = peer.local_addr().unwrap();
     let mut two = side(0, 1);
     two.address = partner;
+    let shared = harness(vec![server], crate::observe::Noop);
     introduce(
-        &harness(vec![server], crate::observe::Noop),
+        &shared,
+        &async_sockets,
+        &[server_addr],
         "",
         123,
-        &one,
-        &two,
-    );
+        (&one, &two),
+        None,
+    )
+    .await;
 
     let mut buffer = [0; 64];
     let (length, _) = peer.recv_from(&mut buffer).expect("a connect must arrive");
@@ -331,91 +435,57 @@ fn an_ipv4_mapped_partner_is_encoded_as_ipv4() {
 /// both must receive a CONNECT naming the other.
 #[test]
 fn two_peers_are_introduced_to_each_other() {
-    let server = UdpSocket::bind("127.0.0.1:0").expect("bind server");
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
-    let _listener = spawn_with_socket(server, crate::observe::Noop).unwrap();
-
-    let one = UdpSocket::bind("127.0.0.1:0").expect("bind peer one");
-    let two = UdpSocket::bind("127.0.0.1:0").expect("bind peer two");
-    for peer in [&one, &two] {
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    }
+    let _listener = start(Server::new(server, crate::observe::Noop)).unwrap();
+    let (one, two) = peer_pair();
 
     let cookie = 0x6E8A73CDu32;
-    let mut init = Vec::new();
-    init.extend_from_slice(&natneg::MAGIC);
-    init.push(natneg::VERSION);
-    init.push(natneg::packet_type::INIT);
-    init.extend_from_slice(&cookie.to_be_bytes());
-    init.extend_from_slice(&[0, 0, 1]);
-
-    one.send_to(&init, bind).expect("peer one init");
-    // Second peer, different client index.
-    let mut other = init.clone();
-    other[13] = 1;
-    two.send_to(&other, bind).expect("peer two init");
+    let init = init_packet(natneg::VERSION, cookie, 0, 0, 1, None, None);
+    let other = init_packet(natneg::VERSION, cookie, 0, 1, 1, None, None);
+    one.send_to(&init, bind).unwrap();
+    two.send_to(&other, bind).unwrap();
 
     for (peer, partner, sent) in [(&one, &two, &init), (&two, &one, &other)] {
-        // Acknowledged first, then introduced: an init that is never
-        // acknowledged ends the negotiation on the peer's own retry budget
-        // however correct the connect that follows it.
         recv_init_ack(peer, sent);
         let packet = recv_connect(peer);
-        let packet = packet.as_slice();
         assert_eq!(packet.len(), natneg::CONNECT_LEN);
-        assert_eq!(natneg::cookie_of(packet), Some(cookie));
+        assert_eq!(natneg::cookie_of(&packet), Some(cookie));
         let port = u16::from_be_bytes(packet[16..18].try_into().unwrap());
-        assert_eq!(
-            port,
-            partner.local_addr().unwrap().port(),
-            "each peer is told the other's port"
-        );
+        assert_eq!(port, partner.local_addr().unwrap().port());
     }
 }
 
 #[test]
 fn shutdown_and_drop_release_the_socket_for_restart() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = bind_udp();
     let address = socket.local_addr().unwrap();
-    let listener = spawn_with_socket(socket, crate::observe::Noop).unwrap();
+    let listener = start(Server::new(socket, crate::observe::Noop)).unwrap();
     listener.shutdown().unwrap();
     let socket = UdpSocket::bind(address).expect("explicit shutdown releases port");
-    let listener = spawn_with_socket(socket, crate::observe::Noop).unwrap();
+    let listener = start(Server::new(socket, crate::observe::Noop)).unwrap();
     drop(listener);
     UdpSocket::bind(address).expect("drop releases port");
 }
 
 #[test]
 fn separate_listeners_do_not_share_cookies_and_restart_forgets_them() {
-    fn init(index: u8) -> Vec<u8> {
-        let mut bytes = natneg::MAGIC.to_vec();
-        bytes.extend_from_slice(&[natneg::VERSION, natneg::packet_type::INIT]);
-        bytes.extend_from_slice(&123u32.to_be_bytes());
-        bytes.extend_from_slice(&[0, index, 1]);
-        bytes
-    }
-    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr_a = a.local_addr().unwrap();
-    let addr_b = b.local_addr().unwrap();
-    let first = spawn_with_socket(a, crate::observe::Noop).unwrap();
-    let second = spawn_with_socket(b, crate::observe::Noop).unwrap();
-    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let init = |index: u8| init_packet(natneg::VERSION, 123, 0, index, 1, None, None);
+    let (a, b) = peer_pair();
+    let (addr_a, addr_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+    let first = start(Server::new(a, crate::observe::Noop)).unwrap();
+    let second = start(Server::new(b, crate::observe::Noop)).unwrap();
+    let (one, two) = peer_pair();
     two.set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
     one.send_to(&init(0), addr_a).unwrap();
     two.send_to(&init(1), addr_b).unwrap();
-    // Each listener acknowledges its own peer, which is what keeps that peer
-    // waiting instead of timing out — but neither can introduce anyone,
-    // because the other side announced its cookie to a different registry.
     recv_init_ack(&two, &init(1));
     expect_silence(
         &two,
         Duration::from_millis(250),
         "a cookie held by another listener cannot be introduced",
     );
-    // The second listener is live and pairs only its own participants.
     one.send_to(b"malformed", addr_b).unwrap();
     one.send_to(&init(0), addr_b).unwrap();
     two.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -424,11 +494,12 @@ fn separate_listeners_do_not_share_cookies_and_restart_forgets_them() {
         natneg::connect(123, [127, 0, 0, 1], one.local_addr().unwrap().port())
     );
     first.shutdown().unwrap();
-    let restarted =
-        spawn_with_socket(UdpSocket::bind(addr_a).unwrap(), crate::observe::Noop).unwrap();
+    let restarted = start(Server::new(
+        UdpSocket::bind(addr_a).unwrap(),
+        crate::observe::Noop,
+    ))
+    .unwrap();
     two.send_to(&init(1), addr_a).unwrap();
-    // A restart forgets the cookie, so this peer is acknowledged and then
-    // waits: there is no longer a first side to introduce it to.
     recv_init_ack(&two, &init(1));
     expect_silence(
         &two,
@@ -596,78 +667,36 @@ fn a_resend_carries_its_history_forward_for_the_log() {
     assert_eq!(recorded.inventory.len(), 1);
 }
 
-/// Over real sockets: the trace lines a failing crossplay attempt would be
-/// diagnosed from have to actually be emitted.
 #[test]
 fn a_negotiation_is_traced_field_by_field() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
+    let (one, two) = peer_pair();
 
-    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for peer in [&one, &two] {
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    }
-
-    let init = |index: u8, port_type: u8, use_game_port: u8| {
-        let mut packet = Vec::new();
-        packet.extend_from_slice(&natneg::MAGIC);
-        packet.push(natneg::VERSION);
-        packet.push(natneg::packet_type::INIT);
-        packet.extend_from_slice(&0x6E8A73CDu32.to_be_bytes());
-        packet.extend_from_slice(&[port_type, index, use_game_port]);
-        packet.extend_from_slice(&[192, 168, 1, 50]);
-        packet.extend_from_slice(&7777u16.to_be_bytes());
-        packet
-    };
-
-    let first = init(0, 0, 1);
-    let second = init(1, 3, 1);
+    let first = init_packet(natneg::VERSION, 0x6E8A73CD, 0, 0, 1, Some(([192, 168, 1, 50], 7777)), None);
+    let second = init_packet(natneg::VERSION, 0x6E8A73CD, 3, 1, 1, Some(([192, 168, 1, 50], 7777)), None);
     one.send_to(&first, bind).unwrap();
     two.send_to(&second, bind).unwrap();
-    // Both peers are on loopback, so they share a public address: the
-    // single-NAT case, where the address each must punch is the private one
-    // the other announced, not the shared public one.
     for (peer, sent) in [(&one, &first), (&two, &second)] {
         recv_init_ack(peer, sent);
         assert_eq!(
             recv_connect(peer),
-            natneg::connect(0x6E8A73CD, [192, 168, 1, 50], 7777),
-            "a connect between peers behind one NAT carries the private address"
+            natneg::connect(0x6E8A73CD, [192, 168, 1, 50], 7777)
         );
     }
     drop(listener);
 
-    let lines = capture.lines();
-    let trace = capture
-        .find("init trace:")
-        .unwrap_or_else(|| panic!("no init trace in {lines:#?}"));
-    assert!(trace.contains("port_type=0"), "{trace}");
-    assert!(trace.contains("use_game_port=true"), "{trace}");
-    assert!(
-        trace.contains("local=192.168.1.50:7777"),
-        "the announced local address is recorded: {trace}"
-    );
-    assert!(capture.find("pending trace:").is_some(), "{lines:#?}");
-    assert!(capture.find("connect trace:").is_some(), "{lines:#?}");
-    assert!(
-        capture.find("capability trace:").is_some(),
-        "a capture states what this build does not implement: {lines:#?}"
-    );
-    // The chosen address and the reason for it, so a peer that cannot reach
-    // what it was told to punch can be diagnosed from the capture alone.
-    let chosen = capture
-        .find("connect address for")
-        .unwrap_or_else(|| panic!("no connect address trace in {lines:#?}"));
-    assert!(chosen.contains("private 192.168.1.50:7777"), "{chosen}");
-    assert!(chosen.contains("behind one NAT"), "{chosen}");
-    // The per-port-type mappings are reported, which is what shows whether a
-    // peer's sockets were mapped separately.
+    let trace = capture.find("init trace:").unwrap();
+    assert!(trace.contains("port_type=0") && trace.contains("use_game_port=true"));
+    assert!(trace.contains("local=192.168.1.50:7777"));
+    assert!(capture.find("pending trace:").is_some());
+    assert!(capture.find("capability trace:").is_some());
+    let chosen = capture.find("connect address for").unwrap();
+    assert!(chosen.contains("private 192.168.1.50:7777") && chosen.contains("behind one NAT"));
     let pair = capture.find("connect trace:").unwrap();
-    assert!(pair.contains("mappings 0="), "{pair}");
-    assert!(pair.contains("mappings 3="), "{pair}");
+    assert!(pair.contains("mappings 0=") && pair.contains("mappings 3="));
 }
 
 #[test]
@@ -735,55 +764,43 @@ fn the_advertised_mapping_is_the_game_port_not_the_latest_init() {
 
 #[test]
 fn every_refused_named_init_says_which_check_refused_it() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener =
-        spawn_multi_with_socket(server, capture.clone(), vec!["ServedTitle".into()]).unwrap();
-
-    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let named = |name: &[u8], version: u8| {
-        let mut packet = Vec::new();
-        packet.extend_from_slice(&natneg::MAGIC);
-        packet.push(version);
-        packet.push(natneg::packet_type::INIT);
-        packet.extend_from_slice(&7u32.to_be_bytes());
-        packet.extend_from_slice(&[0, 0, 1]);
-        packet.extend_from_slice(&[192, 168, 1, 50]);
-        packet.extend_from_slice(&7777u16.to_be_bytes());
-        packet.extend_from_slice(name);
-        packet.push(0);
-        packet
+    let listener = start(Server::multi(
+        server,
+        capture.clone(),
+        vec!["ServedTitle".into()],
+    ))
+    .unwrap();
+    let peer = bind_udp();
+    let named = |name: &[u8]| {
+        init_packet(
+            natneg::VERSION,
+            7,
+            0,
+            0,
+            1,
+            Some(([192, 168, 1, 50], 7777)),
+            Some(name),
+        )
     };
-
-    // A name with a character no DNS label carries, a title this listener
-    // does not serve, and a body whose name is not the last field: three
-    // reasons an INIT vanishes, each of which used to be an unlogged
-    // `continue`.
-    peer.send_to(&named(b"bad name", natneg::VERSION), bind)
-        .unwrap();
-    peer.send_to(&named(b"OtherTitle", natneg::VERSION), bind)
-        .unwrap();
-    let mut padded = named(b"ServedTitle", natneg::VERSION);
+    peer.send_to(&named(b"bad name"), bind).unwrap();
+    peer.send_to(&named(b"OtherTitle"), bind).unwrap();
+    let mut padded = named(b"ServedTitle");
     padded.extend_from_slice(&[0, 0]);
     peer.send_to(&padded, bind).unwrap();
-    // Give the listener a moment to drain all three before shutdown.
     peer.set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
-    let mut sink = [0u8; 64];
-    let _ = peer.recv_from(&mut sink);
+    let _ = peer.recv_from(&mut [0u8; 64]);
     drop(listener);
 
-    let lines = capture.lines();
     for expected in [
         "which a routing name may not contain",
         "does not serve",
         "bytes after the title name's NUL",
     ] {
-        assert!(
-            capture.find(expected).is_some(),
-            "no drop trace for {expected:?} in {lines:#?}"
-        );
+        assert!(capture.find(expected).is_some(), "missing {expected:?}");
     }
 }
 
@@ -803,17 +820,26 @@ fn harness_with<O: crate::observe::Observer>(
         observer,
         policy,
         sockets,
+        title_provider: None,
+        scope_provider: None,
+        ip_limiter: None,
     }
 }
 
 /// A connect must leave from the socket the target's own init arrived on: to
 /// the peer's NAT a reply from another port is a different mapping.
-#[test]
-fn a_connect_leaves_from_the_socket_its_target_used() {
+#[tokio::test]
+async fn a_connect_leaves_from_the_socket_its_target_used() {
     let first = UdpSocket::bind("127.0.0.1:0").unwrap();
     let second = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let first_port = first.local_addr().unwrap().port();
-    let second_port = second.local_addr().unwrap().port();
+    let first_addr = first.local_addr().unwrap();
+    let second_addr = second.local_addr().unwrap();
+    first.set_nonblocking(true).unwrap();
+    second.set_nonblocking(true).unwrap();
+    let async_sockets = vec![
+        tokio::net::UdpSocket::from_std(first.try_clone().unwrap()).unwrap(),
+        tokio::net::UdpSocket::from_std(second.try_clone().unwrap()).unwrap(),
+    ];
 
     let one_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let two_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -829,86 +855,60 @@ fn a_connect_leaves_from_the_socket_its_target_used() {
     two.address = two_peer.local_addr().unwrap();
     two.socket = 1;
 
+    let shared = harness(vec![first, second], crate::observe::Noop);
     introduce(
-        &harness(vec![first, second], crate::observe::Noop),
+        &shared,
+        &async_sockets,
+        &[first_addr, second_addr],
         "",
         7,
-        &one,
-        &two,
-    );
+        (&one, &two),
+        None,
+    )
+    .await;
 
     let mut buffer = [0u8; 64];
     let (_, from) = one_peer.recv_from(&mut buffer).unwrap();
     assert_eq!(
         from.port(),
-        first_port,
+        first_addr.port(),
         "the side that used the first port must be answered from it"
     );
     let (_, from) = two_peer.recv_from(&mut buffer).unwrap();
-    assert_eq!(from.port(), second_port);
+    assert_eq!(from.port(), second_addr.port());
 }
 
-/// Both peers' inits land in one negotiation whichever of the three ports
-/// they arrive on, which is the whole point of a shared registry.
 #[test]
 fn three_ports_share_one_cookie_registry() {
-    let sockets: Vec<UdpSocket> = (0..3)
-        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
-        .collect();
+    let sockets: Vec<UdpSocket> = (0..3).map(|_| bind_udp()).collect();
     let binds: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     let capture = Capture::default();
-    let listeners = spawn_with_sockets(sockets, capture.clone()).unwrap();
-    assert_eq!(listeners.len(), 3, "one handle per socket");
+    let listeners = start(Server::with_sockets(sockets, capture.clone())).unwrap();
+    let (one, two) = peer_pair();
 
-    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for peer in [&one, &two] {
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    }
-
-    let init = |index: u8, port_type: u8| {
-        let mut packet = Vec::new();
-        packet.extend_from_slice(&natneg::MAGIC);
-        packet.push(natneg::VERSION);
-        packet.push(natneg::packet_type::INIT);
-        packet.extend_from_slice(&0x0BADF00Du32.to_be_bytes());
-        packet.extend_from_slice(&[port_type, index, 1]);
-        packet
-    };
-
-    // One peer probes port 1, the other port 3: different sockets, one cookie.
-    one.send_to(&init(0, 0), binds[0]).unwrap();
-    two.send_to(&init(1, 2), binds[2]).unwrap();
+    one.send_to(
+        &init_packet(natneg::VERSION, 0x0BADF00D, 0, 0, 1, None, None),
+        binds[0],
+    )
+    .unwrap();
+    two.send_to(
+        &init_packet(natneg::VERSION, 0x0BADF00D, 2, 1, 1, None, None),
+        binds[2],
+    )
+    .unwrap();
 
     for peer in [&one, &two] {
-        let mut buffer = [0u8; 64];
-        let (length, _) = peer
-            .recv_from(&mut buffer)
-            .expect("a peer that probed any port must be introduced");
-        assert_eq!(natneg::cookie_of(&buffer[..length]), Some(0x0BADF00D));
+        assert_eq!(
+            natneg::cookie_of(&recv(peer, "a peer that probed any port")),
+            Some(0x0BADF00D)
+        );
     }
     drop(listeners);
 
-    let lines = capture.lines();
     let capability = capture.find("capability trace:").unwrap();
-    assert!(
-        capability.contains("Serves 3 of the three ports"),
-        "{capability}"
-    );
-    // The arrival port is on the record for every init, which is what shows
-    // whether a peer's mapping changed between the three destinations.
-    assert!(
-        capture
-            .find(&format!("arrived_on={}", binds[0].port()))
-            .is_some(),
-        "{lines:#?}"
-    );
-    assert!(
-        capture
-            .find(&format!("arrived_on={}", binds[2].port()))
-            .is_some(),
-        "{lines:#?}"
-    );
+    assert!(capability.contains("Serves 3 of the three ports"));
+    assert!(capture.find(&format!("arrived_on={}", binds[0].port())).is_some());
+    assert!(capture.find(&format!("arrived_on={}", binds[2].port())).is_some());
 }
 
 /// A local address a partner could not reach is refused, so the connect falls
@@ -979,7 +979,7 @@ fn a_preinit_is_answered_so_a_version_4_peer_can_send_its_inits() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
 
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.send_to(&preinit(0x0BAD_F00D, 1, 0), bind).unwrap();
@@ -1017,14 +1017,14 @@ fn a_preinit_is_answered_so_a_version_4_peer_can_send_its_inits() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let off = spawn_with_policy(
+    let off = start(Server::with_policy(
         server,
         capture.clone(),
         Policy {
             serve_preinit: false,
             ..Policy::default()
         },
-    )
+    ))
     .unwrap();
     peer.send_to(&preinit(0x0BAD_F00D, 1, 0), bind).unwrap();
     expect_silence(
@@ -1042,34 +1042,35 @@ fn a_preinit_is_answered_so_a_version_4_peer_can_send_its_inits() {
 
 /// An init for a listener that routes titles.
 fn named_init(cookie: u32, index: u8, title: &str) -> Vec<u8> {
-    let mut packet = natneg::MAGIC.to_vec();
-    packet.extend_from_slice(&[natneg::VERSION, natneg::packet_type::INIT]);
-    packet.extend_from_slice(&cookie.to_be_bytes());
-    packet.extend_from_slice(&[0, index, 1]);
-    packet.extend_from_slice(&[192, 168, 1, 50 + index]);
-    packet.extend_from_slice(&7777u16.to_be_bytes());
-    packet.extend_from_slice(title.as_bytes());
-    packet.push(0);
-    packet
+    init_packet(
+        natneg::VERSION,
+        cookie,
+        0,
+        index,
+        1,
+        Some(([192, 168, 1, 50 + index], 7777)),
+        Some(title.as_bytes()),
+    )
 }
 
-/// Acknowledging the init is what stops the peer resending it, so it is owed
-/// to a peer whose partner has not arrived — which is every first peer.
 #[test]
 fn a_lone_init_is_acknowledged_before_any_partner_exists() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
-    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
+    let peer = bind_udp();
 
-    // One per port type, each acknowledged on its own: the peer tracks
-    // acknowledgement per port type and resends the ones it has not had back.
     for port_type in [0u8, 1, 2] {
-        let mut init = named_init(0x0BADF00D, 0, "ignored");
-        init.truncate(21);
-        init[12] = port_type;
+        let init = init_packet(
+            natneg::VERSION,
+            0x0BADF00D,
+            port_type,
+            0,
+            1,
+            Some(([192, 168, 1, 50], 7777)),
+            None,
+        );
         peer.send_to(&init, bind).unwrap();
         recv_init_ack(&peer, &init);
     }
@@ -1082,99 +1083,55 @@ fn a_lone_init_is_acknowledged_before_any_partner_exists() {
 
     let waiting = capture.find("waiting for the other side").unwrap();
     assert!(waiting.contains("this init is acknowledged"), "{waiting}");
-    assert!(
-        capture
-            .find("init_ack sent for 0x0badf00d: port_type 2")
-            .is_some(),
-        "{:#?}",
-        capture.lines()
-    );
+    assert!(capture.find("init_ack sent for 0x0badf00d: port_type 2").is_some());
 }
 
-/// Acknowledging the init removes what used to prompt a second connect: the
-/// peer stops resending its init. So a lost connect is now this service's to
-/// retry, until the peer's connect_ack says it arrived.
 #[test]
 fn a_connect_is_resent_until_the_peer_acknowledges_it() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
-    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for peer in [&one, &two] {
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    }
+    let listener = start(Server::new(server, capture.clone())).unwrap();
+    let (one, two) = peer_pair();
     let cookie = 0x6E8A73CDu32;
-    let first = {
-        let mut init = named_init(cookie, 0, "ignored");
-        init.truncate(21);
-        init
-    };
-    let second = {
-        let mut init = named_init(cookie, 1, "ignored");
-        init.truncate(21);
-        init
-    };
+    let first = init_packet(natneg::VERSION, cookie, 0, 0, 1, Some(([192, 168, 1, 50], 7777)), None);
+    let second = init_packet(natneg::VERSION, cookie, 0, 1, 1, Some(([192, 168, 1, 51], 7777)), None);
     one.send_to(&first, bind).unwrap();
     two.send_to(&second, bind).unwrap();
     recv_init_ack(&one, &first);
     recv_init_ack(&two, &second);
 
     let connect = recv_connect(&one);
-    assert_eq!(
-        recv_connect(&one),
-        connect,
-        "an unacknowledged connect is sent again, unchanged"
-    );
+    assert_eq!(recv_connect(&one), connect);
 
     one.send_to(&control(natneg::packet_type::CONNECT_ACK, cookie), bind)
         .unwrap();
-    // A resend already on the wire may still arrive; what must stop is the
-    // stream of them. A quiet window longer than the retry interval is the
-    // observable form of "stopped".
-    let deadline = Instant::now() + Duration::from_secs(3);
-    one.set_read_timeout(Some(CONNECT_RETRY * 3)).unwrap();
-    let mut buffer = [0u8; 256];
-    while one.recv_from(&mut buffer).is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "connects kept being resent after the acknowledgement"
-        );
-    }
+    wait_connect_resends_stop(&one);
     drop(listener);
 
     let lines = capture.lines();
-    let resend = capture
-        .find("connect unacknowledged")
-        .unwrap_or_else(|| panic!("no resend recorded in {lines:#?}"));
-    assert!(resend.contains("resending"), "{resend}");
-    let acked = capture
-        .find("connect_ack trace:")
-        .unwrap_or_else(|| panic!("no acknowledgement recorded in {lines:#?}"));
-    assert!(acked.contains("acknowledged the connect naming"), "{acked}");
+    assert!(capture.find("connect unacknowledged").unwrap().contains("resending"));
     assert!(
-        capture.find("attempt 2 of").is_some(),
-        "the attempt count is on the record: {lines:#?}"
+        capture
+            .find("connect_ack trace:")
+            .unwrap()
+            .contains("acknowledged the connect naming")
     );
+    assert!(capture.find("attempt 2 of").is_some(), "{lines:#?}");
 }
 
-/// A connect_ack carries a cookie and no name, so title routing cannot be
-/// applied to it: resolving it against the registry is the only way, and
-/// refusing it for lacking a name field would make every retry unstoppable
-/// on a title-routing listener.
 #[test]
 fn a_connect_ack_is_honoured_on_a_title_routing_listener() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener =
-        spawn_multi_with_socket(server, capture.clone(), vec!["SyntheticTitle".into()]).unwrap();
-    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for peer in [&one, &two] {
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    }
+    let listener = start(Server::multi(
+        server,
+        capture.clone(),
+        vec!["SyntheticTitle".into()],
+    ))
+    .unwrap();
+    let (one, two) = peer_pair();
     let cookie = 0x11223344u32;
     let first = named_init(cookie, 0, "SyntheticTitle");
     let second = named_init(cookie, 1, "SyntheticTitle");
@@ -1186,24 +1143,11 @@ fn a_connect_ack_is_honoured_on_a_title_routing_listener() {
 
     one.send_to(&control(natneg::packet_type::CONNECT_ACK, cookie), bind)
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    one.set_read_timeout(Some(CONNECT_RETRY * 3)).unwrap();
-    let mut buffer = [0u8; 256];
-    while one.recv_from(&mut buffer).is_ok() {
-        assert!(Instant::now() < deadline, "resends continued");
-    }
+    wait_connect_resends_stop(&one);
     drop(listener);
 
-    let lines = capture.lines();
-    let acked = capture
-        .find("connect_ack trace:")
-        .unwrap_or_else(|| panic!("no acknowledgement recorded in {lines:#?}"));
-    assert!(
-        // The cookie space, as the registry keys it: titles are matched
-        // case-insensitively, so the key is the folded name.
-        acked.contains("title=\"synthetictitle\""),
-        "the cookie space is resolved from the registry: {acked}"
-    );
+    let acked = capture.find("connect_ack trace:").unwrap();
+    assert!(acked.contains("title=\"synthetictitle\""), "{acked}");
 }
 
 /// An acknowledgement for a negotiation this listener is not delivering is
@@ -1213,7 +1157,7 @@ fn an_unmatched_connect_ack_is_reported() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.send_to(&control(natneg::packet_type::CONNECT_ACK, 0xDEADBEEF), bind)
         .unwrap();
@@ -1238,7 +1182,7 @@ fn defined_types_this_service_does_not_serve_are_not_called_malformed() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     for packet_type in [
         natneg::packet_type::INIT_ACK,
@@ -1380,7 +1324,7 @@ fn an_init_above_the_last_port_type_is_answered_and_reported() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
@@ -1399,86 +1343,40 @@ fn an_init_above_the_last_port_type_is_answered_and_reported() {
     assert!(anomaly.contains("keep resending"), "{anomaly}");
 }
 
-/// A peer sits in `ns_reportsent` and will not tell its game the negotiation
-/// finished until its report is acknowledged — or until five resends over
-/// five seconds have run out. So the acknowledgement has to be on the wire,
-/// and it has to be on the wire for a cookie this listener never paired,
-/// because a report can outlive the negotiation it describes.
 #[test]
 fn a_report_is_acknowledged_even_for_a_cookie_that_was_never_paired() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
+    let peer = bind_udp();
 
-    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-
-    let mut report = Vec::new();
-    report.extend_from_slice(&natneg::MAGIC);
-    report.push(natneg::VERSION);
-    report.push(natneg::packet_type::REPORT);
-    report.extend_from_slice(&0x6E8A73CDu32.to_be_bytes());
-    report.push(0xA5); // porttype: never assigned by the SDK
-    report.push(1); // clientindex
-    report.push(1); // negResult: a boolean
-    report.extend_from_slice(&[0; 8]); // natType, natMappingScheme
-    let mut name = [0u8; 50];
-    name[.."SyntheticTitle".len()].copy_from_slice(b"SyntheticTitle");
-    report.extend_from_slice(&name);
-
+    let report = report_packet(natneg::VERSION, 0x6E8A73CD, 0xA5, 1, 1, Some("SyntheticTitle"));
     peer.send_to(&report, bind).unwrap();
     let ack = recv(&peer, "a report_ack");
-    assert_eq!(
-        ack,
-        natneg::report_ack(&report).unwrap(),
-        "a report_ack echoes the report with only the type changed"
-    );
+    assert_eq!(ack, natneg::report_ack(&report).unwrap());
     assert_eq!(ack[7], natneg::packet_type::REPORT_ACK);
 
-    let trace = capture
-        .find_soon("report trace")
-        .expect("the one packet that says whether an introduction worked is recorded");
-    assert!(trace.contains("result=success"), "{trace}");
-    assert!(trace.contains("index=1"), "{trace}");
-    assert!(trace.contains("SyntheticTitle"), "{trace}");
-    assert!(
-        capture.find("not served").is_none(),
-        "a report is protocol traffic, not a malformed datagram"
-    );
+    let trace = capture.find_soon("report trace").expect("recorded");
+    assert!(trace.contains("result=success") && trace.contains("index=1") && trace.contains("SyntheticTitle"));
+    assert!(capture.find("not served").is_none());
     drop(listener);
 }
 
-/// A failure report is still a report: it must be acknowledged just the same,
-/// and its result must not be reported as a success.
 #[test]
 fn a_failure_report_is_acknowledged_and_recorded_as_a_failure() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = bind_udp();
     let bind = server.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_socket(server, capture.clone()).unwrap();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
+    let peer = bind_udp();
 
-    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-
-    // Short, and with no game name: a peer repeating a report this listener
-    // cannot fully read is still a peer waiting to be released.
-    let mut report = Vec::new();
-    report.extend_from_slice(&natneg::MAGIC);
-    report.push(natneg::VERSION);
-    report.push(natneg::packet_type::REPORT);
-    report.extend_from_slice(&1u32.to_be_bytes());
-    report.extend_from_slice(&[0, 2, 0]);
-
+    let report = report_packet(natneg::VERSION, 1, 0, 2, 0, None);
     peer.send_to(&report, bind).unwrap();
-    assert_eq!(
-        recv(&peer, "a report_ack")[7],
-        natneg::packet_type::REPORT_ACK
-    );
+    assert_eq!(recv(&peer, "a report_ack")[7], natneg::packet_type::REPORT_ACK);
 
     let trace = capture.find_soon("report trace").expect("recorded");
-    assert!(trace.contains("result=failure"), "{trace}");
-    assert!(trace.contains("game_name=absent"), "{trace}");
+    assert!(trace.contains("result=failure") && trace.contains("game_name=absent"));
     drop(listener);
 }
 
@@ -1595,13 +1493,27 @@ fn a_side_that_changes_version_mid_negotiation_is_refused() {
     );
 }
 
-/// Pending state is bounded. A new cookie is refused at the limit; a cookie
+#[test]
+fn default_and_v3_policies_do_not_limit_negotiation_capacity() {
+    for policy in [Policy::default(), Policy::v3_compatible()] {
+        assert_eq!(policy.max_negotiations, None);
+        let mut pending = Pending::new(policy);
+        let mut peer = side(10, 0);
+        peer.version = Version::V3;
+        for cookie in 0..4097 {
+            pending.accept_init("", cookie, &peer).unwrap();
+        }
+        assert_eq!(pending.negotiations.len(), 4097);
+    }
+}
+
+/// Capacity is explicitly selected. A new cookie is refused at the limit; a cookie
 /// already held is never disturbed by the bound, because evicting a
 /// negotiation in progress to admit an unknown one is strictly worse.
 #[test]
 fn a_full_registry_refuses_new_cookies_and_keeps_the_ones_it_holds() {
     let mut pending = Pending::new(Policy {
-        max_negotiations: 2,
+        max_negotiations: Some(2),
         ..Policy::default()
     });
     for cookie in 0..2u32 {
@@ -2086,7 +1998,6 @@ fn registrations_may_arrive_out_of_order_and_repeat() {
 
 // --- loopback transport -----------------------------------------------------
 
-/// An init in a chosen version and port type, with a title name appended.
 fn versioned_named_init(
     version: Version,
     cookie: u32,
@@ -2094,15 +2005,15 @@ fn versioned_named_init(
     port_type: u8,
     title: &str,
 ) -> Vec<u8> {
-    let mut packet = natneg::MAGIC.to_vec();
-    packet.extend_from_slice(&[version.as_byte(), natneg::packet_type::INIT]);
-    packet.extend_from_slice(&cookie.to_be_bytes());
-    packet.extend_from_slice(&[port_type, index, 1]);
-    packet.extend_from_slice(&[192, 168, 1, 50 + index]);
-    packet.extend_from_slice(&7777u16.to_be_bytes());
-    packet.extend_from_slice(title.as_bytes());
-    packet.push(0);
-    packet
+    init_packet(
+        version.as_byte(),
+        cookie,
+        port_type,
+        index,
+        1,
+        Some(([192, 168, 1, 50 + index], 7777)),
+        Some(title.as_bytes()),
+    )
 }
 
 /// Announce every port type from one socket and return the last init's bytes.
@@ -2133,14 +2044,14 @@ fn one_listener_serves_a_v3_and_a_v4_negotiation_side_by_side() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let service = socket.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_policy(
+    let listener = start(Server::with_policy(
         socket,
         capture.clone(),
         Policy::v3_compatible()
             .accepting(BOTH_VERSIONS)
             .with_titles(vec!["synthetictitle".into()])
             .with_partner_wait(None),
-    )
+    ))
     .unwrap();
 
     for (cookie, version) in [(0x3333u32, Version::V3), (0x4444, Version::V4)] {
@@ -2195,11 +2106,11 @@ fn an_unaccepted_version_is_refused_and_never_acknowledged() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let service = socket.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_policy(
+    let listener = start(Server::with_policy(
         socket,
         capture.clone(),
         Policy::v3_compatible().with_partner_wait(None),
-    )
+    ))
     .unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -2246,13 +2157,13 @@ fn a_v3_policy_emits_the_consumer_reply_shapes() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let service = socket.local_addr().unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_policy(
+    let listener = start(Server::with_policy(
         socket,
         capture.clone(),
         Policy::v3_compatible()
             .with_titles(vec!["synthetictitle".into()])
             .with_partner_wait(Some(Duration::from_millis(250))),
-    )
+    ))
     .unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -2295,20 +2206,13 @@ fn a_v3_policy_emits_the_consumer_reply_shapes() {
 
     // REPORT_ACK: the 21-byte init-body shape, in version 3.
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut report = natneg::MAGIC.to_vec();
-    report.extend_from_slice(&[3, natneg::packet_type::REPORT]);
-    report.extend_from_slice(&0x5678u32.to_be_bytes());
-    report.resize(natneg::REPORT_LEN, 0);
-    report[13] = 1; // client index
-    report[14] = 1; // negResult: success
+    let report = report_packet(3, 0x5678, 0, 1, 1, Some(""));
     peer.send_to(&report, service).unwrap();
     let report_ack = recv(&peer, "a report_ack");
     let mut expected = natneg::init_ack_fields(Version::V3, 0x5678, 0, 1);
     expected[7] = natneg::packet_type::REPORT_ACK;
     assert_eq!(report_ack, expected);
     assert_eq!(report_ack.len(), 21);
-    // Repeated reports are answered the same way, every time: the peer is in
-    // ns_reportsent until one of them lands.
     for _ in 0..2 {
         peer.send_to(&report, service).unwrap();
         assert_eq!(recv(&peer, "a repeated report_ack"), expected);
@@ -2316,34 +2220,23 @@ fn a_v3_policy_emits_the_consumer_reply_shapes() {
     listener.shutdown().unwrap();
 }
 
-/// The default policy's replies are unchanged, byte for byte: an existing
-/// version 4 embedder sees the same echoed shapes and no new packet type.
 #[test]
 fn the_default_policy_keeps_the_existing_v4_reply_shapes() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = bind_udp();
     let service = socket.local_addr().unwrap();
-    let listener = spawn_with_socket(socket, crate::observe::Noop).unwrap();
-    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let listener = start(Server::new(socket, crate::observe::Noop)).unwrap();
+    let peer = bind_udp();
 
     let init = versioned_named_init(Version::V4, 0x1234, 0, 1, "ignored");
     peer.send_to(&init, service).unwrap();
-    assert_eq!(
-        recv_init_ack(&peer, &init),
-        natneg::init_ack(&init).unwrap(),
-        "the echoed shape, as before"
-    );
+    assert_eq!(recv_init_ack(&peer, &init), natneg::init_ack(&init).unwrap());
 
-    let mut report = natneg::MAGIC.to_vec();
-    report.extend_from_slice(&[4, natneg::packet_type::REPORT]);
-    report.extend_from_slice(&0x1234u32.to_be_bytes());
-    report.resize(natneg::REPORT_LEN, 0);
+    let report = report_packet(4, 0x1234, 0, 0, 0, Some(""));
     peer.send_to(&report, service).unwrap();
     let ack = recv(&peer, "a report_ack");
     assert_eq!(ack, natneg::report_ack(&report).unwrap());
-    assert_eq!(ack.len(), natneg::REPORT_LEN, "73 bytes, as before");
+    assert_eq!(ack.len(), natneg::REPORT_LEN);
 
-    // And no partner-timeout packet arrives, because the default sends none.
     expect_silence(
         &peer,
         Duration::from_millis(400),
@@ -2363,7 +2256,7 @@ fn an_unservable_policy_is_refused_at_startup() {
         ),
         (
             Policy {
-                max_negotiations: 0,
+                max_negotiations: Some(0),
                 ..Policy::default()
             },
             "room for at least one negotiation",
@@ -2375,7 +2268,7 @@ fn an_unservable_policy_is_refused_at_startup() {
         ),
     ] {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let error = match spawn_with_policy(socket, crate::observe::Noop, policy) {
+        let error = match start(Server::with_policy(socket, crate::observe::Noop, policy)) {
             Ok(_) => panic!("an unservable policy must not start a listener"),
             Err(error) => error,
         };
@@ -2390,11 +2283,11 @@ fn an_unservable_policy_is_refused_at_startup() {
 fn the_capability_trace_states_the_versions_and_policies() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let capture = Capture::default();
-    let listener = spawn_with_policy(
+    let listener = start(Server::with_policy(
         socket,
         capture.clone(),
         Policy::v3_compatible().accepting(BOTH_VERSIONS),
-    )
+    ))
     .unwrap();
     let trace = capture
         .find("capability trace")
@@ -2408,7 +2301,7 @@ fn the_capability_trace_states_the_versions_and_policies() {
         "init_ack Fields",
         "report_ack InitBody",
         "partner wait 30000 ms",
-        "at most 1024 negotiations",
+        "negotiation capacity unlimited",
     ] {
         assert!(trace.contains(needle), "missing {needle:?} from {trace}");
     }
@@ -2543,4 +2436,979 @@ fn a_connect_still_being_delivered_is_not_restarted_by_a_resend() {
     let due = pending.due_connects(at + CONNECT_RETRY);
     assert_eq!(due.len(), 1, "one stream of connects, not two");
     assert_eq!(due[0].attempt, 5, "the original delivery simply continued");
+}
+
+#[test]
+fn ambiguous_connect_ack_does_not_touch_either_title() {
+    let mut pending = Pending::default();
+    let first = side(1, 0);
+    let seen = first.seen;
+    pending.record_scoped("alpha", 77, first.clone());
+    pending.record_scoped("beta", 77, first.clone());
+    let result = pending.acknowledge_connect(77, first.address, seen + Duration::from_secs(1));
+    assert!(result.is_empty());
+    for negotiation in pending.negotiations.values() {
+        assert!(negotiation.sides.values().all(|s| s.seen == seen));
+    }
+}
+
+#[tokio::test]
+async fn registration_replacement_never_inherits_cookie_state() {
+    let old = crate::lifecycle::ScopeOwner::new();
+    let other = crate::lifecycle::ScopeOwner::new();
+    let replacement = crate::lifecycle::ScopeOwner::new();
+    let mut pending = Pending::default();
+    let route = |title: &str, owner: &crate::lifecycle::ScopeOwner| ScopedRoute {
+        title: title.into(),
+        scope: owner.handle(),
+    };
+    pending.reconcile_scopes(&[route("alpha", &old), route("beta", &other)]);
+    pending.record_scoped("alpha", 7, side(1, 0));
+    pending.record_scoped("beta", 7, side(2, 0));
+    old.revoke();
+    let waiter = old.waiter();
+    let mut waiting = Box::pin(waiter.wait());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(
+            std::future::Future::poll(waiting.as_mut(), cx).is_pending()
+        ))
+        .await
+    );
+    pending.reconcile_scopes(&[route("alpha", &replacement), route("beta", &other)]);
+    waiting.await;
+    assert!(!pending.negotiations.contains_key(&("alpha".into(), 7)));
+    assert!(pending.negotiations.contains_key(&("beta".into(), 7)));
+    assert!(
+        pending
+            .record_scoped("alpha", 7, side(1, 0))
+            .partner
+            .is_none()
+    );
+    pending.purge_revoked();
+    assert!(pending.negotiations.contains_key(&("alpha".into(), 7)));
+    assert_eq!(pending.generations["alpha"].id(), replacement.handle().id());
+}
+
+#[test]
+fn revoked_generation_is_purged_even_if_provider_retains_its_route() {
+    let owner = crate::lifecycle::ScopeOwner::new();
+    let route = ScopedRoute {
+        title: "alpha".into(),
+        scope: owner.handle(),
+    };
+    let mut pending = Pending::default();
+    pending.reconcile_scopes(std::slice::from_ref(&route));
+    pending.record_scoped("alpha", 7, side(1, 0));
+    drop(owner);
+    assert!(pending.reconcile_scopes(&[route]).is_empty());
+    assert!(pending.negotiations.is_empty());
+    assert!(pending.generations.is_empty());
+}
+
+#[test]
+fn idle_scoped_worker_acknowledges_purge_before_shutdown_completes() {
+    let owner = crate::lifecycle::ScopeOwner::new();
+    let scope = owner.handle();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let listener = start(Server::scoped_dynamic(
+        socket,
+        Capture::default(),
+        move || {
+            vec![ScopedRoute {
+                title: "alpha".into(),
+                scope: scope.clone(),
+            }]
+        },
+    ))
+    .unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let init = named_init(7, 0, "alpha");
+    peer.send_to(&init, address).unwrap();
+    recv_init_ack(&peer, &init);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), owner.close())
+            .await
+            .unwrap();
+    });
+    // Scope completion purges its negotiation; the shared listener still owns
+    // its socket until the application explicitly drops the listener boundary.
+    assert!(UdpSocket::bind(address).is_err());
+    drop(listener);
+    assert!(UdpSocket::bind(address).is_ok());
+}
+
+/// In the official v4 SDK (`natneg.c:968-986`), receiving a duplicate
+/// `NN_PREINIT_ACK(READY)` after the peer has already moved into the INIT
+/// phase resets `neg->state` back to `ns_initsent` while every `initAckRecv[]`
+/// remains set, killing the negotiation with `nr_inittimeout`.
+#[test]
+fn duplicate_preinit_after_init_is_suppressed_to_avoid_v4_client_state_reset() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let bind = server.local_addr().unwrap();
+    let capture = Capture::default();
+    let listener = start(Server::new(server, capture.clone())).unwrap();
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // First PREINIT before any INIT is answered with READY.
+    peer.send_to(&preinit(0x7777, 0, 0), bind).unwrap();
+    let ack = recv(&peer, "initial preinit_ack");
+    assert_eq!(ack[7], natneg::packet_type::PREINIT_ACK);
+    assert_eq!(ack[13], natneg::preinit_state::READY);
+
+    // Peer enters the INIT phase.
+    let mut init = named_init(0x7777, 0, "ignored");
+    init.truncate(21);
+    peer.send_to(&init, bind).unwrap();
+    recv_init_ack(&peer, &init);
+
+    // A delayed duplicate PREINIT arriving now must NOT receive another READY.
+    peer.send_to(&preinit(0x7777, 0, 0), bind).unwrap();
+    expect_silence(
+        &peer,
+        Duration::from_millis(250),
+        "duplicate preinit while side is live in INIT phase must be suppressed",
+    );
+    assert!(
+        capture
+            .find_soon("suppressed duplicate preinit_ack")
+            .is_some(),
+        "expected suppression trace in {:?}",
+        capture.lines()
+    );
+    listener.shutdown().unwrap();
+}
+
+#[test]
+fn symmetric_nat_port_prediction_handles_global_per_socket_mixed_and_cone() {
+    let sockets = [
+        SocketAddr::from(([198, 51, 100, 1], 27901)),
+        SocketAddr::from(([198, 51, 100, 2], 27901)),
+        SocketAddr::from(([198, 51, 100, 3], 27901)),
+    ];
+    let target = side(10, 0);
+    let ip: IpAddr = [203, 0, 113, 50].into();
+    let mapped_side = |game_port: Option<u16>, nn_ports: [u16; 3], local: Option<u16>| {
+        let mut s = side(50, 1);
+        s.address = SocketAddr::new(ip, nn_ports[2]);
+        s.use_game_port = game_port.is_some();
+        s.local_address = local.map(|p| SocketAddrV4::new([192, 168, 1, 50].into(), p));
+        if let Some(gp) = game_port {
+            s.mappings.insert(
+                natneg::port_type::GAME,
+                Mapping {
+                    socket: 0,
+                    address: SocketAddr::new(ip, gp),
+                },
+            );
+        }
+        for (idx, (pt, port)) in [
+            (natneg::port_type::NEGOTIATION_1, nn_ports[0]),
+            (natneg::port_type::NEGOTIATION_2, nn_ports[1]),
+            (natneg::port_type::NEGOTIATION_3, nn_ports[2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.mappings.insert(
+                pt,
+                Mapping {
+                    socket: idx,
+                    address: SocketAddr::new(ip, port),
+                },
+            );
+        }
+        s
+    };
+
+    // 1. Cone NAT -> no adjustment.
+    let cone = mapped_side(Some(3658), [40000, 40000, 40000], None);
+    assert_eq!(predict_symmetric_port(&cone, &sockets), None);
+    assert_eq!(
+        connect_address_with_sockets(&target, &cone, &sockets).0,
+        ConnectAddress::Public(SocketAddr::new(ip, 3658))
+    );
+
+    // 2. Global sequential (+1 across GP, NN1..NN3) -> p3 + 1; single-endpoint stays None.
+    let global_sym = mapped_side(Some(50000), [50001, 50002, 50003], None);
+    assert_eq!(
+        connect_address_with_sockets(&target, &global_sym, &sockets).0,
+        ConnectAddress::Public(SocketAddr::new(ip, 50004))
+    );
+    assert_eq!(predict_symmetric_port(&global_sym, &[sockets[0]; 3]), None);
+
+    // 3. Per-socket sequential (+2 stride on NN1..NN3, separate GP) -> p0 + 2.
+    let per_socket_sym = mapped_side(Some(30000), [50000, 50002, 50004], None);
+    assert_eq!(
+        connect_address_with_sockets(&target, &per_socket_sym, &sockets).0,
+        ConnectAddress::Public(SocketAddr::new(ip, 30002))
+    );
+
+    // 4. Mixed scheme (no game port: NN1 preserves private port, NN2/NN3 +1) -> p3 + 1.
+    let mixed = mapped_side(None, [7777, 45000, 45001], Some(7777));
+    assert_eq!(
+        connect_address_with_sockets(&target, &mixed, &sockets).0,
+        ConnectAddress::Public(SocketAddr::new(ip, 45002))
+    );
+}
+
+/// NATify `NN_ADDRESS_CHECK` returns the observed public IP:port, and
+/// `NN_NATIFY_REQUEST` replies from the receiving socket for NN1 and from a
+/// distinct port for NN3 while refusing to falsify NN2 on a single-IP bind.
+#[test]
+fn natify_address_check_and_ert_requests_follow_sdk_rules() {
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr1 = s1.local_addr().unwrap();
+    let addr2 = s2.local_addr().unwrap();
+    let capture = Capture::default();
+    let listener = start(Server::with_sockets(vec![s1, s2], capture.clone())).unwrap();
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+
+    // ADDRESS_CHECK -> ADDRESS_REPLY carrying observed 127.0.0.1:<peer_port>.
+    let mut check = vec![0u8; natneg::REPORT_LEN];
+    check[..natneg::MAGIC.len()].copy_from_slice(&natneg::MAGIC);
+    check[6] = Version::V4.as_byte();
+    check[7] = natneg::packet_type::ADDRESS_CHECK;
+    check[8..12].copy_from_slice(&2u32.to_be_bytes());
+    check[12] = natneg::port_type::NEGOTIATION_3;
+    peer.send_to(&check, addr1).unwrap();
+    let mut buf = [0u8; 64];
+    let (len, from) = peer.recv_from(&mut buf).unwrap();
+    assert_eq!(from, addr1);
+    assert_eq!(len, natneg::INIT_WITH_ADDRESS_LEN);
+    assert_eq!(buf[7], natneg::packet_type::ADDRESS_REPLY);
+    assert_eq!(natneg::cookie_of(&buf[..len]), Some(2));
+    assert_eq!(
+        natneg::local_address_of(&buf[..len]),
+        Some(SocketAddrV4::new([127, 0, 0, 1].into(), peer_addr.port()))
+    );
+
+    // NATIFY_REQUEST port_type 1 (solicited) -> ERT_TEST from addr1.
+    let mut ert = vec![0u8; natneg::REPORT_LEN];
+    ert[..natneg::MAGIC.len()].copy_from_slice(&natneg::MAGIC);
+    ert[6] = Version::V4.as_byte();
+    ert[7] = natneg::packet_type::NATIFY_REQUEST;
+    ert[8..12].copy_from_slice(&777u32.to_be_bytes());
+    ert[12] = natneg::port_type::NEGOTIATION_1;
+    peer.send_to(&ert, addr1).unwrap();
+    let (len, from) = peer.recv_from(&mut buf).unwrap();
+    assert_eq!(from, addr1);
+    assert_eq!(len, natneg::INIT_WITH_ADDRESS_LEN);
+    assert_eq!(buf[7], natneg::packet_type::ERT_TEST);
+    assert_eq!(buf[12], natneg::port_type::NEGOTIATION_1);
+
+    // NATIFY_REQUEST port_type 3 (different port) -> ERT_TEST from addr2.
+    ert[12] = natneg::port_type::NEGOTIATION_3;
+    peer.send_to(&ert, addr1).unwrap();
+    let (len, from) = peer.recv_from(&mut buf).unwrap();
+    assert_eq!(
+        from, addr2,
+        "port-restricted ERT must leave from a different port"
+    );
+    assert_eq!(len, natneg::INIT_WITH_ADDRESS_LEN);
+    assert_eq!(buf[7], natneg::packet_type::ERT_TEST);
+    assert_eq!(buf[12], natneg::port_type::NEGOTIATION_3);
+
+    // NATIFY_REQUEST port_type 2 (different IP): both sockets are on 127.0.0.1,
+    // so replying would falsely clear `ipRestricted`; must stay silent.
+    ert[12] = natneg::port_type::NEGOTIATION_2;
+    peer.send_to(&ert, addr1).unwrap();
+    expect_silence(
+        &peer,
+        Duration::from_millis(250),
+        "NN_PT_NN2 ERT must not lie from the same IP",
+    );
+    listener.shutdown().unwrap();
+}
+
+/// Receiving `NN_REPORT` retires that side's active CONNECT so a peer restarting
+/// on the same cookie against the same stable partner is re-introduced right away,
+/// while preserving `Negotiation::introduced` so the remaining side never receives
+/// a spurious `DEADBEAT_PARTNER`.
+#[test]
+fn report_clears_armed_connect_so_same_cookie_restart_is_reintroduced() {
+    let wait = Duration::from_secs(30);
+    let mut pending = Pending::new(Policy {
+        partner_wait: Some(wait),
+        ..Policy::default()
+    });
+    let one = side(10, 0);
+    let two = side(20, 1);
+    let start = one.seen;
+    pending.accept_init("alpha", 0xCAFE, &one).unwrap();
+    pending.accept_init("alpha", 0xCAFE, &two).unwrap();
+    let partner = SocketAddrV4::new([10, 0, 0, 20].into(), 7777);
+    assert!(pending.arm_connect("alpha", 0xCAFE, SideKey::of(&one), partner, start));
+    assert_eq!(
+        pending
+            .acknowledge_connect(0xCAFE, one.address, start)
+            .len(),
+        1
+    );
+    assert!(
+        !pending.arm_connect("alpha", 0xCAFE, SideKey::of(&one), partner, start),
+        "still suppressed before report"
+    );
+
+    // Peer 0 finishes and reports; its active CONNECT is cleared.
+    assert!(pending.complete_side(0xCAFE, 0, one.address, start + Duration::from_secs(1)));
+    assert!(
+        pending.arm_connect(
+            "alpha",
+            0xCAFE,
+            SideKey::of(&one),
+            partner,
+            start + Duration::from_secs(2)
+        ),
+        "restarted negotiation on same cookie against unchanged partner must re-arm"
+    );
+
+    // Even if peer 1 later vanishes leaving peer 0 with connect == None after another report,
+    // `Negotiation::introduced` prevents sending a spurious DEADBEAT_PARTNER.
+    assert!(pending.complete_side(0xCAFE, 0, one.address, start + Duration::from_secs(3)));
+    pending
+        .negotiations
+        .get_mut(&("alpha".into(), 0xCAFE))
+        .unwrap()
+        .sides
+        .remove(&SideKey::of(&two));
+    assert!(
+        pending
+            .expired_partners(start + wait + Duration::from_secs(5))
+            .is_empty()
+    );
+}
+
+/// If a negotiation's sides expired before the periodic sweep ran, reusing that
+/// cookie must reset `created` and `abandoned` so the fresh peer is neither
+/// refused as abandoned nor immediately killed with `DEADBEAT_PARTNER`.
+#[test]
+fn expired_cookie_resets_created_and_abandoned_before_sweep() {
+    let wait = Duration::from_secs(30);
+    let mut pending = Pending::new(Policy {
+        partner_wait: Some(wait),
+        ..Policy::default()
+    });
+    let old = side(10, 0);
+    let start = old.seen;
+    pending.accept_init("alpha", 42, &old).unwrap();
+    assert_eq!(pending.expired_partners(start + wait).len(), 1);
+    assert_eq!(
+        pending.accept_init("alpha", 42, &old).err(),
+        Some(InitRefusal::Abandoned)
+    );
+
+    // Past PENDING_TTL, before `sweep()` has run.
+    let later = start + PENDING_TTL + Duration::from_secs(1);
+    let mut fresh = side(11, 0);
+    fresh.seen = later;
+    fresh.first_seen = later;
+    pending
+        .accept_init("alpha", 42, &fresh)
+        .expect("expired abandoned cookie must accept a fresh peer before sweep");
+    assert!(
+        pending
+            .expired_partners(later + Duration::from_secs(1))
+            .is_empty(),
+        "fresh peer must not inherit the old cookie's creation timestamp"
+    );
+    assert_eq!(pending.expired_partners(later + wait).len(), 1);
+}
+
+/// Mixed-version sides that cannot pair under `pair_across_versions = false`
+/// receive `DEADBEAT_PARTNER` at `partner_wait` instead of stalling 60 seconds.
+#[test]
+fn mixed_version_pair_fails_with_deadbeat_partner_at_partner_wait() {
+    let wait = Duration::from_secs(30);
+    let mut pending = Pending::new(Policy {
+        partner_wait: Some(wait),
+        ..Policy::default()
+    });
+    let v3 = versioned_side(10, 0, Version::V3);
+    let v4 = versioned_side(20, 1, Version::V4);
+    let start = v3.seen;
+    pending.accept_init("alpha", 99, &v3).unwrap();
+    pending.accept_init("alpha", 99, &v4).unwrap();
+    let failed = pending.expired_partners(start + wait);
+    assert_eq!(failed.len(), 2);
+}
+
+/// An interleaved probe on another port type must not hide a genuine rebind on
+/// an earlier port type.
+#[test]
+fn interleaved_port_type_does_not_hide_rebind_anomaly() {
+    let mut pending = Pending::default();
+    let mut gp = side(220, 0);
+    gp.port_type = natneg::port_type::GAME;
+    gp.address = SocketAddr::from(([10, 0, 0, 220], 7777));
+    pending.record_scoped("", 1, gp);
+
+    let mut nn1 = side(220, 0);
+    nn1.port_type = natneg::port_type::NEGOTIATION_1;
+    nn1.address = SocketAddr::from(([10, 0, 0, 220], 50000));
+    let after_nn1 = pending.record_scoped("", 1, nn1);
+    assert_eq!(
+        anomalies(after_nn1.replaced.as_ref().unwrap(), &after_nn1.current),
+        vec![Anomaly::MappingVariesByPortType {
+            previous: (natneg::port_type::GAME, 7777),
+            current: (natneg::port_type::NEGOTIATION_1, 50000),
+        }]
+    );
+
+    // Now GP rebinds to 7778 after NN1 intervened: must classify as Rebound!
+    let mut gp_rebound = side(220, 0);
+    gp_rebound.port_type = natneg::port_type::GAME;
+    gp_rebound.address = SocketAddr::from(([10, 0, 0, 220], 7778));
+    let after_rebind = pending.record_scoped("", 1, gp_rebound);
+    assert_eq!(
+        anomalies(
+            after_rebind.replaced.as_ref().unwrap(),
+            &after_rebind.current
+        ),
+        vec![Anomaly::Rebound {
+            port_type: natneg::port_type::GAME,
+            previous: 7777,
+            current: 7778,
+        }]
+    );
+}
+
+/// Simulates real SDK `SendInitPackets` behavior (localport = 0 on GP and NN1,
+/// real private port only on NN2 and NN3) for two consoles behind the same NAT
+/// under `scoped_dynamic_with_policy` + `Readiness::AllRegistrations` +
+/// `ControlEndpoint::NegotiationMapping`: both peers must receive each other's
+/// real private address on their negotiation socket, never the public address.
+#[test]
+fn scoped_dynamic_with_policy_handles_real_sdk_same_nat_localport_zero_on_gp_and_nn1() {
+    let owner = crate::lifecycle::ScopeOwner::new();
+    let scope = owner.handle();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let service = socket.local_addr().unwrap();
+    let policy = Policy {
+        readiness: Readiness::AllRegistrations,
+        control_endpoint: ControlEndpoint::NegotiationMapping,
+        ..Policy::default()
+    };
+    let listener = start(Server::scoped_dynamic_with_policy(
+        vec![socket],
+        Capture::default(),
+        policy,
+        move || {
+            vec![ScopedRoute {
+                title: "alpha".into(),
+                scope: scope.clone(),
+            }]
+        },
+    ))
+    .unwrap();
+
+    let send_sdk_burst =
+        |game: &UdpSocket, neg: &UdpSocket, index: u8, local_ip: [u8; 4], local_port: u16| {
+            for (port_type, sock, port_field) in [
+                (natneg::port_type::GAME, game, 0u16),
+                (natneg::port_type::NEGOTIATION_1, neg, 0u16),
+                (natneg::port_type::NEGOTIATION_2, neg, local_port),
+                (natneg::port_type::NEGOTIATION_3, neg, local_port),
+            ] {
+                let packet = init_packet(
+                    Version::V4.as_byte(),
+                    0x5555,
+                    port_type,
+                    index,
+                    1,
+                    Some((local_ip, port_field)),
+                    Some(b"alpha"),
+                );
+                sock.send_to(&packet, service).unwrap();
+                let ack = recv(sock, "init_ack");
+                assert_eq!(ack[7], natneg::packet_type::INIT_ACK);
+                assert_eq!(ack[12], port_type);
+            }
+        };
+
+    let p0_game = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p0_neg = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1_game = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let p1_neg = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for s in [&p0_game, &p0_neg, &p1_game, &p1_neg] {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
+    send_sdk_burst(&p0_game, &p0_neg, 0, [192, 168, 1, 10], 7777);
+    send_sdk_burst(&p1_game, &p1_neg, 1, [192, 168, 1, 11], 7778);
+
+    // CONNECT arrives on each peer's negotiateSock (NN1 mapping), carrying the
+    // partner's real private LAN address learned from NN2/NN3.
+    assert_eq!(
+        recv_connect(&p0_neg),
+        natneg::connect(0x5555, [192, 168, 1, 11], 7778)
+    );
+    assert_eq!(
+        recv_connect(&p1_neg),
+        natneg::connect(0x5555, [192, 168, 1, 10], 7777)
+    );
+    listener.shutdown().unwrap();
+}
+
+#[test]
+fn natify_reply_socket_selection_preserves_address_restricted_and_rejects_wildcard_or_family_mismatch()
+ {
+    let peer_v4: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+
+    // Primary layout: NN1..NN3 on distinct concrete IPs + alternate port on primary IP
+    // (plus another alternate port on IP2 listed earlier to verify same-IP preference).
+    let sockets: Vec<SocketAddr> = vec![
+        "192.0.2.1:27901".parse().unwrap(),
+        "192.0.2.2:27902".parse().unwrap(),
+        "192.0.2.2:27901".parse().unwrap(),
+        "192.0.2.1:27902".parse().unwrap(),
+    ];
+    assert_eq!(
+        select_natify_reply_socket(&sockets, 0, peer_v4, natneg::port_type::NEGOTIATION_1),
+        Some(0),
+        "NN1 must reply from the receiving socket"
+    );
+    assert_eq!(
+        select_natify_reply_socket(&sockets, 0, peer_v4, natneg::port_type::NEGOTIATION_2),
+        Some(2),
+        "NN2 must pick a distinct concrete IP and prefer the same port"
+    );
+    assert_eq!(
+        select_natify_reply_socket(&sockets, 0, peer_v4, natneg::port_type::NEGOTIATION_3),
+        Some(3),
+        "NN3 must prefer same IP + different port so Address-Restricted Cone NAT passes"
+    );
+
+    // Fallback when only different-IP alternate-port is bound.
+    let fallback_only: Vec<SocketAddr> = vec![
+        "192.0.2.1:27901".parse().unwrap(),
+        "192.0.2.2:27902".parse().unwrap(),
+    ];
+    assert_eq!(
+        select_natify_reply_socket(&fallback_only, 0, peer_v4, natneg::port_type::NEGOTIATION_3),
+        Some(1)
+    );
+
+    // Wildcard bind (0.0.0.0) cannot prove a distinct IP for NN2, but same-IP
+    // alternate port on wildcard still satisfies NN3.
+    let wildcard_ip: Vec<SocketAddr> = vec![
+        "0.0.0.0:27901".parse().unwrap(),
+        "192.0.2.1:27901".parse().unwrap(),
+    ];
+    assert_eq!(
+        select_natify_reply_socket(&wildcard_ip, 0, peer_v4, natneg::port_type::NEGOTIATION_2),
+        None,
+        "unspecified receiving bind must not lie for NN2"
+    );
+    assert_eq!(
+        select_natify_reply_socket(&wildcard_ip, 1, peer_v4, natneg::port_type::NEGOTIATION_2),
+        None,
+        "unspecified candidate bind must not lie for NN2"
+    );
+    let wildcard_ports: Vec<SocketAddr> = vec![
+        "0.0.0.0:27901".parse().unwrap(),
+        "0.0.0.0:27902".parse().unwrap(),
+    ];
+    assert_eq!(
+        select_natify_reply_socket(
+            &wildcard_ports,
+            0,
+            peer_v4,
+            natneg::port_type::NEGOTIATION_3
+        ),
+        Some(1)
+    );
+
+    // Address-family mismatch: IPv4 peer must never be answered from an IPv6 socket.
+    let mixed_family: Vec<SocketAddr> = vec![
+        "192.0.2.1:27901".parse().unwrap(),
+        "[2001:db8::2]:27901".parse().unwrap(),
+        "[2001:db8::1]:27902".parse().unwrap(),
+    ];
+    assert_eq!(
+        select_natify_reply_socket(&mixed_family, 0, peer_v4, natneg::port_type::NEGOTIATION_2),
+        None
+    );
+    assert_eq!(
+        select_natify_reply_socket(&mixed_family, 0, peer_v4, natneg::port_type::NEGOTIATION_3),
+        None
+    );
+}
+
+#[test]
+fn report_unblocks_v4_preinit_resets_stale_mappings_and_does_not_pair_with_completed_partner() {
+    let wait = Duration::from_secs(30);
+    let mut pending = Pending::new(Policy {
+        readiness: Readiness::AllRegistrations,
+        rebinding: Rebinding::Pin,
+        partner_wait: Some(wait),
+        ..Policy::default()
+    });
+    let start = Instant::now();
+    let cookie = 0xBEEF;
+
+    let make_side = |ip: u8, index: u8, port: u16, port_type: u8, seen: Instant| {
+        let mut s = side(ip, index);
+        s.address = SocketAddr::from(([10, 0, 0, ip], port));
+        s.port_type = port_type;
+        s.seen = seen;
+        s.first_seen = seen;
+        s
+    };
+
+    for pt in natneg::port_type::NEGOTIATION_1..=natneg::port_type::NEGOTIATION_3 {
+        pending
+            .accept_init("alpha", cookie, &make_side(10, 0, 50001, pt, start))
+            .unwrap();
+        pending
+            .accept_init("alpha", cookie, &make_side(20, 1, 50002, pt, start))
+            .unwrap();
+    }
+    assert!(pending.has_live_side(cookie, 0, SocketAddr::from(([10, 0, 0, 10], 50001)), start));
+    assert!(
+        !pending.has_live_side(cookie, 0, SocketAddr::from(([10, 0, 0, 10], 61000)), start),
+        "a different port behind the same NAT must not have its v4 PREINIT_ACK suppressed"
+    );
+
+    // Peer 0 reports from its known port; Peer 1 reports after NAT port rebind.
+    let report_at = start + Duration::from_secs(2);
+    assert!(pending.complete_side_with_title(
+        cookie,
+        0,
+        SocketAddr::from(([10, 0, 0, 10], 50001)),
+        Some("alpha"),
+        report_at,
+    ));
+    assert!(pending.complete_side_with_title(
+        cookie,
+        1,
+        SocketAddr::from(([10, 0, 0, 20], 59999)),
+        Some("alpha"),
+        report_at,
+    ));
+    assert!(
+        !pending.has_live_side(cookie, 0, SocketAddr::from(([10, 0, 0, 10], 50001)), report_at),
+        "completed side must not suppress v4 PREINIT_ACK on same-cookie restart"
+    );
+
+    // Peer 0 restarts on the same cookie with a brand-new negotiateSock port.
+    let restart_at = report_at + Duration::from_secs(1);
+    let restarted = pending
+        .accept_init(
+            "alpha",
+            cookie,
+            &make_side(10, 0, 61000, natneg::port_type::NEGOTIATION_1, restart_at),
+        )
+        .expect("restarted peer after NN_REPORT must not hit SourcePinned");
+    assert!(
+        restarted.partner.is_none(),
+        "restarted peer must not pair with a completed partner from the previous round"
+    );
+    assert!(
+        !is_ready(&restarted.current, Readiness::AllRegistrations),
+        "restarted peer must not inherit stale mappings from its closed socket"
+    );
+
+    // Fresh round gets a fresh partner_wait deadline.
+    assert!(
+        pending
+            .expired_partners(restart_at + Duration::from_secs(5))
+            .is_empty()
+    );
+    assert_eq!(pending.expired_partners(restart_at + wait).len(), 1);
+}
+
+#[test]
+fn connect_ack_respects_pending_ttl_and_client_index() {
+    let mut pending = Pending::default();
+    let mut alpha_side = side(10, 0);
+    let start = alpha_side.seen;
+    let partner = SocketAddrV4::new([203, 0, 113, 40].into(), 7777);
+
+    // Title "alpha" holds an expired side on cookie 77; "beta" holds a fresh side
+    // on the same cookie and address.
+    pending.accept_init("alpha", 77, &alpha_side).unwrap();
+    pending.arm_connect("alpha", 77, SideKey::of(&alpha_side), partner, start);
+
+    let later = start + PENDING_TTL + Duration::from_secs(5);
+    alpha_side.seen = later;
+    alpha_side.first_seen = later;
+    pending.accept_init("beta", 77, &alpha_side).unwrap();
+    pending.arm_connect("beta", 77, SideKey::of(&alpha_side), partner, later);
+
+    // Wrong client_index in 21-byte SDK CONNECT_ACK must not acknowledge index 0.
+    assert!(
+        pending
+            .acknowledge_connect_indexed(77, Some(1), alpha_side.address, later)
+            .is_empty()
+    );
+
+    // Expired "alpha" entry must not block or collide with live "beta" entry.
+    let acked = pending.acknowledge_connect_indexed(77, Some(0), alpha_side.address, later);
+    assert_eq!(acked.len(), 1);
+    assert_eq!(acked[0].title, "beta");
+    assert_eq!(acked[0].client_index, 0);
+}
+
+#[test]
+fn accept_init_sweeps_expired_cookies_before_capacity_refusal() {
+    let mut pending = Pending::new(Policy {
+        max_negotiations: Some(1),
+        ..Policy::default()
+    });
+    let old = side(10, 0);
+    let start = old.seen;
+    pending.accept_init("alpha", 1, &old).unwrap();
+
+    // Still live -> capacity refused.
+    let mut second = side(20, 0);
+    second.seen = start + Duration::from_secs(1);
+    second.first_seen = second.seen;
+    assert!(matches!(
+        pending.accept_init("alpha", 2, &second),
+        Err(InitRefusal::Capacity { held: 1, limit: 1 })
+    ));
+
+    // Past PENDING_TTL (before periodic sweep) -> swept and accepted.
+    second.seen = start + PENDING_TTL + Duration::from_secs(1);
+    second.first_seen = second.seen;
+    pending
+        .accept_init("alpha", 2, &second)
+        .expect("expired cookie must be swept before refusing capacity");
+}
+
+#[test]
+fn scoped_dynamic_hot_reload_skips_revoked_route_before_active_replacement() {
+    let old_owner = crate::lifecycle::ScopeOwner::new();
+    let old_scope = old_owner.handle();
+    old_owner.revoke();
+    let new_owner = crate::lifecycle::ScopeOwner::new();
+    let new_scope = new_owner.handle();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let service = socket.local_addr().unwrap();
+    let listener = start(Server::scoped_dynamic_with_policy(
+        vec![socket],
+        Capture::default(),
+        Policy::default(),
+        move || {
+            vec![
+                ScopedRoute {
+                    title: "alpha".into(),
+                    scope: old_scope.clone(),
+                },
+                ScopedRoute {
+                    title: "alpha".into(),
+                    scope: new_scope.clone(),
+                },
+            ]
+        },
+    ))
+    .unwrap();
+
+    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    one.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    two.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let first = named_init(0x7777, 0, "alpha");
+    let second = named_init(0x7777, 1, "alpha");
+    one.send_to(&first, service).unwrap();
+    recv_init_ack(&one, &first);
+    two.send_to(&second, service).unwrap();
+    recv_init_ack(&two, &second);
+    let _ = recv_connect(&one);
+    let _ = recv_connect(&two);
+    listener.shutdown().unwrap();
+}
+
+#[test]
+fn arm_connect_existing_refuses_purged_scoped_negotiation() {
+    let owner = crate::lifecycle::ScopeOwner::new();
+    let scope = owner.handle();
+    let mut pending = Pending::default();
+    pending.reconcile_scopes(&[ScopedRoute {
+        title: "alpha".into(),
+        scope,
+    }]);
+    let peer = side(10, 0);
+    let now = peer.seen;
+    pending.accept_init("alpha", 0xABCD, &peer).unwrap();
+
+    owner.revoke();
+    pending.purge_revoked();
+    let partner = SocketAddrV4::new([203, 0, 113, 50].into(), 7777);
+    assert!(
+        !pending.arm_connect_existing("alpha", 0xABCD, SideKey::of(&peer), partner, now),
+        "scoped arm_connect_existing must refuse to send CONNECT after scope revocation purged the negotiation"
+    );
+}
+
+#[test]
+fn completed_negotiation_frees_capacity_and_tolerates_uninitialized_report_gamename() {
+    let mut pending = Pending::new(Policy {
+        max_negotiations: Some(1),
+        ..Policy::default()
+    });
+    let one = side(10, 0);
+    let two = side(20, 1);
+    let now = one.seen;
+    pending.accept_init("alpha", 0x1111, &one).unwrap();
+    pending.accept_init("alpha", 0x1111, &two).unwrap();
+
+    // Uninitialized stack bytes in NN_REPORT's gamename[50] happen to decode
+    // as an unrelated ASCII string: completion must still find the unique side by exact socket,
+    // while a mismatched gamename from a different port behind the same NAT must NOT complete it.
+    let other_port_same_nat = SocketAddr::new(one.address.ip(), one.address.port().wrapping_add(1));
+    assert!(!pending.complete_side_with_title(
+        0x1111,
+        0,
+        other_port_same_nat,
+        Some("unrelated"),
+        now + Duration::from_secs(1),
+    ));
+    assert!(pending.complete_side_with_title(
+        0x1111,
+        0,
+        one.address,
+        Some("natneg1.gamespy.com"),
+        now + Duration::from_secs(1),
+    ));
+    assert!(pending.complete_side_with_title(
+        0x1111,
+        1,
+        two.address,
+        Some("garbage"),
+        now + Duration::from_secs(1),
+    ));
+
+    // All sides completed: slot must be reclaimed immediately for a new cookie.
+    let mut next = side(30, 0);
+    next.seen = now + Duration::from_secs(2);
+    next.first_seen = next.seen;
+    pending
+        .accept_init("alpha", 0x2222, &next)
+        .expect("completed negotiation must not occupy max_negotiations until PENDING_TTL");
+    assert!(
+        pending
+            .sweep(now + PENDING_TTL + Duration::from_secs(1))
+            .iter()
+            .all(|&cookie| cookie != 0x1111),
+        "completed negotiation must not be reported as expired"
+    );
+}
+
+#[test]
+fn abandoned_negotiation_does_not_suppress_preinit_and_completed_title_does_not_block_sibling_report()
+ {
+    let wait = Duration::from_secs(30);
+    let mut pending = Pending::new(Policy {
+        partner_wait: Some(wait),
+        ..Policy::default()
+    });
+    let lone = side(10, 0);
+    let start = lone.seen;
+    pending.accept_init("alpha", 0x4444, &lone).unwrap();
+    assert!(pending.has_live_side(0x4444, 0, lone.address, start));
+
+    // Lone side times out at partner_wait without sending NN_REPORT.
+    let abandoned_at = start + wait;
+    assert_eq!(pending.expired_partners(abandoned_at).len(), 1);
+    assert!(
+        !pending.has_live_side(0x4444, 0, lone.address, abandoned_at),
+        "abandoned negotiation must not suppress PREINIT_ACK for fresh v4 attempts"
+    );
+
+    // Multi-title NN_REPORT disambiguation when Title A already completed side 0
+    // (while waiting on side 1) and Title B now reports for side 0 on the same NAT IP.
+    let a0 = side(20, 0);
+    let a1 = side(21, 1);
+    let b0 = side(20, 0);
+    let b1 = side(22, 1);
+    pending.accept_init("alpha", 0x5555, &a0).unwrap();
+    pending.accept_init("alpha", 0x5555, &a1).unwrap();
+    pending.accept_init("beta", 0x5555, &b0).unwrap();
+    pending.accept_init("beta", 0x5555, &b1).unwrap();
+
+    // Complete alpha's side 0 explicitly by title.
+    assert!(pending.complete_side_with_title(
+        0x5555,
+        0,
+        a0.address,
+        Some("alpha"),
+        start + Duration::from_secs(1),
+    ));
+    // Now beta's side 0 sends an unnamed NN_REPORT: alpha's already-completed side 0
+    // must not make beta's active side 0 ambiguous.
+    assert!(pending.complete_side_with_title(
+        0x5555,
+        0,
+        b0.address,
+        None,
+        start + Duration::from_secs(2),
+    ));
+    assert!(
+        !pending.has_live_side(0x5555, 0, b0.address, start + Duration::from_secs(2)),
+        "both alpha and beta side 0 are now completed"
+    );
+}
+
+#[test]
+fn connect_ack_does_not_refresh_unconnected_or_abandoned_side() {
+    let mut pending = Pending::default();
+    let peer = side(10, 0);
+    let start = peer.seen;
+    pending.accept_init("alpha", 0xABCD, &peer).unwrap();
+
+    // No CONNECT has been armed yet -> CONNECT_ACK must not extend `seen`.
+    let later = start + Duration::from_secs(10);
+    assert!(
+        pending
+            .acknowledge_connect_indexed(0xABCD, Some(0), peer.address, later)
+            .is_empty()
+    );
+    assert_eq!(
+        pending.negotiations[&("alpha".into(), 0xABCD)].sides[&SideKey::of(&peer)].seen,
+        start
+    );
+}
+
+#[tokio::test]
+async fn natneg_ip_limiter_drops_over_limit_datagrams() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut server = Server::new(socket, crate::observe::Noop)
+        .unwrap()
+        .with_ip_limiter(std::sync::Arc::new(|_| false));
+    let address = server.local_addrs().unwrap()[0];
+    let stop = server.stop_signal();
+    let task = tokio::spawn(async move { server.run().await.unwrap() });
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut init = natneg::MAGIC.to_vec();
+    init.extend_from_slice(&[4, natneg::packet_type::INIT]);
+    init.extend_from_slice(&77u32.to_be_bytes());
+    init.extend_from_slice(&[0, 0, 1, 192, 168, 1, 50]);
+    init.extend_from_slice(&7777u16.to_be_bytes());
+    client.send_to(&init, address).await.unwrap();
+
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "rate-limited NATNeg packet must be dropped without reply"
+    );
+    stop.stop();
+    task.await.unwrap();
 }

@@ -3,8 +3,10 @@
 //! All public types and methods here are in-memory state/policy interfaces,
 //! without DNS endpoints. Stored socket addresses refer to game hosts, not
 //! backend domain overrides. See the [crate endpoint table](crate).
+use gamespy_proto::{browser_filter::FieldLookup, qr2};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub const DEFAULT_TTL: Duration = Duration::from_secs(90);
 pub type InstanceKey = [u8; 4];
@@ -19,7 +21,7 @@ pub struct SessionId {
 impl SessionId {
     pub fn new(peer: SocketAddr, instance_key: InstanceKey) -> Self {
         Self {
-            peer_ip: peer.ip(),
+            peer_ip: crate::net::canonical_ip(peer.ip()),
             instance_key,
         }
     }
@@ -27,10 +29,10 @@ impl SessionId {
 
 /// The session data a heartbeat carries, as far as the browser needs it.
 ///
-/// Routing metadata is typed; the complete advertised key block is retained
-/// verbatim for search predicates and full room-detail replies. Real console
-/// heartbeats and discovery are verified; see `docs/TRAFFIC.md` and the
-/// matchmaking parameter inventory for the recovered setting names.
+/// Standard GameSpy QR2 baseline keys (`qr2regkeys.h` and heartbeat network
+/// keys) are stored in the typed [`qr2::BaselineKeys`] struct; per-title custom
+/// keys registered via `qr2_register_key` live in [`Self::custom`]. Unregistered
+/// non-baseline keys are never retained.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SessionData<P = ()> {
     /// Parsed host settings, refreshed from keys whenever a heartbeat enters
@@ -50,17 +52,80 @@ pub struct SessionData<P = ()> {
     /// `publicport` and no `publicip` at all — only `hostport` and
     /// `localport`, both of which were 7777 — so reading `publicport` alone
     /// left this zero and made a server-info request for the right port fail
-    /// to match its own session. See `qr2_handler::session_data_from` for the
-    /// order this is taken in.
+    /// to match its own session. See `qr2::session_data_from` for the order
+    /// this is taken in.
     pub advertised_port: u16,
     /// `localport`.
     pub local_port: Option<u16>,
     /// Whether the host asked for NAT negotiation (`natneg`).
     pub natneg: bool,
-    /// Remaining `\key\value\` pairs exactly as received, so a list reply can
-    /// answer the fields a browser request asks for without this type having
-    /// to know them all in advance.
-    pub keys: Vec<(String, String)>,
+    /// Typed standard GameSpy QR2 baseline keys.
+    pub baseline: qr2::BaselineKeys,
+    /// Per-title wildcard custom keys (`qr2_register_key`). Only keys allowed
+    /// by the title's registration are stored here.
+    pub custom: HashMap<Arc<str>, qr2::FieldValue>,
+}
+
+impl<P> SessionData<P> {
+    /// Look up any present baseline or registered custom key as a [`qr2::FieldValue`].
+    pub fn get(&self, key: &str) -> Option<qr2::FieldValue> {
+        self.with_field(key, Clone::clone)
+    }
+
+    /// Inspect any present baseline or registered custom key without cloning
+    /// heap text.
+    pub fn with_field<R>(&self, key: &str, f: impl FnOnce(&qr2::FieldValue) -> R) -> Option<R> {
+        if qr2::BaselineKeys::is_baseline_key(key) {
+            self.baseline.with_value(key, f)
+        } else {
+            self.custom.get(key).map(f)
+        }
+    }
+
+    /// Whether `key` is present in either [`Self::baseline`] or [`Self::custom`].
+    pub fn contains_key(&self, key: &str) -> bool {
+        if qr2::BaselineKeys::is_baseline_key(key) {
+            self.baseline.contains_key(key)
+        } else {
+            self.custom.contains_key(key)
+        }
+    }
+
+    /// Total count of present baseline fields plus stored registered custom keys.
+    pub fn key_count(&self) -> usize {
+        self.baseline.len() + self.custom.len()
+    }
+
+    /// Visit every present baseline field followed by registered custom keys in
+    /// deterministic key order.
+    pub fn for_each_field(&self, mut f: impl FnMut(&str, &qr2::FieldValue)) {
+        self.baseline.for_each_present(|key, value| f(key, value));
+        match self.custom.len() {
+            0 => {}
+            1 => {
+                if let Some((key, value)) = self.custom.iter().next() {
+                    f(key, value);
+                }
+            }
+            _ => {
+                let mut entries: Vec<(&str, &qr2::FieldValue)> = self
+                    .custom
+                    .iter()
+                    .map(|(key, value)| (key.as_ref(), value))
+                    .collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                for (key, value) in entries {
+                    f(key, value);
+                }
+            }
+        }
+    }
+}
+
+impl<P> FieldLookup for SessionData<P> {
+    fn with_field<R>(&self, key: &str, f: impl FnOnce(&qr2::FieldValue) -> R) -> Option<R> {
+        SessionData::with_field(self, key, f)
+    }
 }
 
 /// Why a session is or is not offered to a browser request.
@@ -172,13 +237,11 @@ impl<P: Policy> SessionRegistry<P> {
         now: Instant,
     ) {
         self.policy.heartbeat(id, &mut data, now);
-        self.entries.insert(
-            id,
-            Entry {
-                data,
-                last_seen: now,
-            },
-        );
+        let last_seen = self
+            .entries
+            .get(&id)
+            .map_or(now, |existing| existing.last_seen.max(now));
+        self.entries.insert(id, Entry { data, last_seen });
     }
     /// Move a known session's deadline, if it still has one to move.
     ///
@@ -239,9 +302,9 @@ impl<P: Policy> SessionRegistry<P> {
         let ttl = self.ttl;
         match self.entries.get_mut(&id) {
             Some(entry) => {
-                let expired = now.duration_since(entry.last_seen) > ttl;
+                let expired = now.saturating_duration_since(entry.last_seen) > ttl;
                 if !expired {
-                    entry.last_seen = now;
+                    entry.last_seen = entry.last_seen.max(now);
                 }
                 match kind {
                     Touch::Keepalive => self.policy.keepalive(id, &entry.data, now),
@@ -269,7 +332,7 @@ impl<P: Policy> SessionRegistry<P> {
         let ttl = self.ttl;
         let mut expired = Vec::new();
         self.entries.retain(|id, entry| {
-            let live = now.duration_since(entry.last_seen) <= ttl;
+            let live = now.saturating_duration_since(entry.last_seen) <= ttl;
             if !live {
                 expired.push(*id);
             }
@@ -281,11 +344,41 @@ impl<P: Policy> SessionRegistry<P> {
     /// Whether this session would be offered to a browser request now.
     pub fn availability(&self, id: &SessionId, now: Instant) -> Availability {
         match self.entries.get(id) {
-            Some(entry) if now.duration_since(entry.last_seen) <= self.ttl => {
+            Some(entry) if now.saturating_duration_since(entry.last_seen) <= self.ttl => {
                 Availability::Listable
             }
             _ => Availability::Gone,
         }
+    }
+
+    /// Live session data for `id`, without cloning or sorting the whole table.
+    pub fn live_entry(&self, id: &SessionId, now: Instant) -> Option<&SessionData<P::Preferences>> {
+        self.entries
+            .get(id)
+            .filter(|entry| now.saturating_duration_since(entry.last_seen) <= self.ttl)
+            .map(|entry| &entry.data)
+    }
+
+    /// Locate one live session matching a browser follow-up without cloning
+    /// unrelated entries.
+    pub fn locate_ref(
+        &self,
+        address: [u8; 4],
+        port: Option<u16>,
+        query_port: u16,
+        now: Instant,
+    ) -> Option<(SessionId, &SessionData<P::Preferences>)> {
+        let mut same_host: Vec<(SessionId, &SessionData<P::Preferences>)> = self
+            .entries
+            .iter()
+            .filter(|(id, entry)| {
+                now.saturating_duration_since(entry.last_seen) <= self.ttl
+                    && crate::net::ipv4_octets(id.peer_ip) == Some(address)
+            })
+            .map(|(id, entry)| (*id, &entry.data))
+            .collect();
+        same_host.sort_by_key(|(id, _)| (id.peer_ip, id.instance_key));
+        crate::discovery::select_located(&same_host, port, query_port)
     }
 
     /// Every session a list reply may contain, without mutating anything.
@@ -296,7 +389,7 @@ impl<P: Policy> SessionRegistry<P> {
         let mut live: Vec<(SessionId, &SessionData<P::Preferences>)> = self
             .entries
             .iter()
-            .filter(|(_, entry)| now.duration_since(entry.last_seen) <= self.ttl)
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_seen) <= self.ttl)
             .map(|(id, entry)| (*id, &entry.data))
             .collect();
         // Stable order, so two identical states produce identical replies.

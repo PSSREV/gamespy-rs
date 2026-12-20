@@ -1,7 +1,11 @@
 //! Sake.
 
 use crate::http;
+use crate::xml::{SOAP_ENVELOPE_NS, is_container, only_element, scalar_text, single_child_ns};
 use std::fmt::Write as _;
+
+mod query;
+pub use query::*;
 
 /// Status strings the client maps to its own result codes (`0x00accaf4`).
 pub const RESULT_SUCCESS: &str = "Success";
@@ -26,16 +30,14 @@ pub const NAMESPACE: &str = "http://gamespy.net/sake";
 ///
 /// Every field is optional in the sense that a request could omit it; the
 /// caller decides which absences matter, so nothing is defaulted here.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct SearchRequest<'a> {
     pub game_id: Option<i64>,
     pub secret_key: Option<&'a str>,
-    /// Present and **empty** in every captured request: the client has no GP
-    /// login ticket to put here.
+    /// Legacy raw XML text. Ticket requirements are application policy.
     pub login_ticket: Option<&'a str>,
     pub table_id: Option<&'a str>,
-    /// The profile ids asked about. `PlayerStats_v5` carries exactly one;
-    /// `NewsStats_v5` carries none.
+    /// The profile ids restricting the search population.
     pub owner_ids: Vec<u32>,
     /// The requested field names, in request order. A record in the answer
     /// must carry one value per entry, in this order.
@@ -44,7 +46,27 @@ pub struct SearchRequest<'a> {
     pub offset: Option<u32>,
 }
 
+impl std::fmt::Debug for SearchRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchRequest")
+            .field("game_id", &self.game_id)
+            .field("secret_key", &self.secret_key.map(|_| "[redacted]"))
+            .field("login_ticket", &self.login_ticket.map(|_| "[redacted]"))
+            .field("table_id", &self.table_id)
+            .field("owner_ids", &self.owner_ids)
+            .field("fields", &self.fields)
+            .field("max", &self.max)
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
 /// Parse a `SearchForRecords` body.
+///
+/// Legacy compatibility helper: raw borrowed XML, incomplete query controls,
+/// and permissive numeric parsing. New applications should use
+/// [`parse_search_strict`], which returns owned decoded strings and errors.
+/// This helper is retained unchanged for existing callers.
 ///
 /// Returns `None` when the body is not that operation at all, so a caller can
 /// tell "not for me" from "malformed".
@@ -207,6 +229,11 @@ impl WriteField {
         match self.encoding.as_str() {
             "byteValue" | "shortValue" | "intValue" => self.as_int().map(Value::Int),
             "int64Value" => self.text.trim().parse().ok().map(Value::Int64),
+            "booleanValue" => match self.text.trim() {
+                "true" => Some(Value::Boolean(true)),
+                "false" => Some(Value::Boolean(false)),
+                _ => None,
+            },
             "asciiStringValue" if self.text.is_ascii() => Some(Value::Ascii(self.text.clone())),
             "unicodeStringValue" => Some(Value::Unicode(self.text.clone())),
             _ => None,
@@ -224,7 +251,7 @@ impl WriteField {
 }
 
 /// A parsed `CreateRecord` or `UpdateRecord`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WriteRequest {
     pub operation: WriteOperation,
     pub game_id: Option<i64>,
@@ -237,6 +264,27 @@ pub struct WriteRequest {
     /// Field entries whose name or value could not be read. A write with any
     /// of these must not be reported as stored.
     pub unreadable: usize,
+}
+
+impl std::fmt::Debug for WriteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteRequest")
+            .field("operation", &self.operation)
+            .field("game_id", &self.game_id)
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "login_ticket",
+                &self.login_ticket.as_ref().map(|_| "[redacted]"),
+            )
+            .field("table_id", &self.table_id)
+            .field("record_id", &self.record_id)
+            .field("fields", &self.fields)
+            .field("unreadable", &self.unreadable)
+            .finish()
+    }
 }
 
 /// Every typed element name the client can emit, in the order its own writer
@@ -282,36 +330,45 @@ pub fn parse_write_with_duplicates(body: &str) -> Option<WriteRequest> {
 }
 
 fn parse_write_impl(body: &str, retain_duplicates: bool) -> Option<WriteRequest> {
+    if body.len() > http::MAX_BODY_BYTES {
+        return None;
+    }
     // Writes change durable state: unlike the read-only element helpers, a
     // real XML parser rejects truncated fields, mismatched tags and DTDs.
     let document = roxmltree::Document::parse(body).ok()?;
     let root = document.root_element();
     let inner = if root.tag_name().name() == "Envelope" {
-        single_child(single_child(root, "Body")?, "CreateRecord")
-            .or_else(|| single_child(single_child(root, "Body")?, "UpdateRecord"))?
+        if root.tag_name().namespace().is_some_and(|ns| ns != SOAP_ENVELOPE_NS) {
+            return None;
+        }
+        let soap_body = only_element(root)?;
+        if soap_body.tag_name().name() != "Body"
+            || soap_body.tag_name().namespace() != root.tag_name().namespace()
+        {
+            return None;
+        }
+        only_element(soap_body)?
     } else {
         root
     };
+    let ns = inner.tag_name().namespace();
+    if ns.is_some_and(|ns| ns != NAMESPACE) {
+        return None;
+    }
     let operation = match inner.tag_name().name() {
         "CreateRecord" => WriteOperation::Create,
         "UpdateRecord" => WriteOperation::Update,
         _ => return None,
     };
-    // There must be exactly one operation in a SOAP body.
-    if root != inner
-        && single_child(root, "Body")?
-            .children()
-            .filter(|n| n.is_element())
-            .count()
-            != 1
-    {
-        return None;
-    }
 
     let mut fields = Vec::new();
     let mut unreadable = usize::from(!is_container(inner));
     let mut seen = std::collections::HashSet::new();
     for child in inner.children().filter(|n| n.is_element()) {
+        if child.tag_name().namespace() != ns {
+            unreadable += 1;
+            continue;
+        }
         let name = child.tag_name().name();
         if ![
             "gameid",
@@ -327,11 +384,11 @@ fn parse_write_impl(body: &str, retain_duplicates: bool) -> Option<WriteRequest>
             unreadable += 1;
         }
     }
-    if let Some(values) = single_child(inner, "values") {
+    if let Some(values) = single_child_ns(inner, ns, "values") {
         unreadable += usize::from(!is_container(values));
         let mut names = std::collections::HashSet::new();
         for entry in values.children().filter(|n| n.is_element()) {
-            match parse_write_field(entry) {
+            match parse_write_field(entry, ns) {
                 Some(field) => {
                     let first = names.insert(field.name.clone());
                     if retain_duplicates || first {
@@ -344,73 +401,74 @@ fn parse_write_impl(body: &str, retain_duplicates: bool) -> Option<WriteRequest>
             }
         }
     }
-    let text = |name| single_child(inner, name).and_then(scalar_text);
+    fn read_scalar(
+        inner: roxmltree::Node<'_, '_>,
+        ns: Option<&str>,
+        name: &str,
+        unreadable: &mut usize,
+    ) -> Option<String> {
+        let node = single_child_ns(inner, ns, name)?;
+        match scalar_text(node) {
+            Some(value) => Some(value.to_owned()),
+            None => {
+                *unreadable += 1;
+                None
+            }
+        }
+    }
+    let game_id = read_scalar(inner, ns, "gameid", &mut unreadable).and_then(|text| {
+        match text.trim().parse() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                unreadable += 1;
+                None
+            }
+        }
+    });
+    let secret_key = read_scalar(inner, ns, "secretKey", &mut unreadable);
+    let login_ticket = read_scalar(inner, ns, "loginTicket", &mut unreadable);
+    let table_id =
+        read_scalar(inner, ns, "tableid", &mut unreadable).map(|text| text.trim().to_owned());
+    let record_id = read_scalar(inner, ns, "recordid", &mut unreadable).and_then(|text| {
+        match text.trim().parse() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                unreadable += 1;
+                None
+            }
+        }
+    });
 
     Some(WriteRequest {
         operation,
-        game_id: text("gameid").and_then(|text| text.trim().parse().ok()),
-        secret_key: text("secretKey"),
-        login_ticket: text("loginTicket"),
-        table_id: text("tableid").map(|text| text.trim().to_owned()),
-        record_id: text("recordid").and_then(|text| text.trim().parse().ok()),
+        game_id,
+        secret_key,
+        login_ticket,
+        table_id,
+        record_id,
         fields,
         unreadable,
     })
 }
 
-fn single_child<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    name: &str,
-) -> Option<roxmltree::Node<'a, 'input>> {
-    let mut found = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let child = found.next()?;
-    found.next().is_none().then_some(child)
-}
-
-fn scalar_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
-    if node.children().any(|n| n.is_element()) || node.attributes().len() != 0 {
-        return None;
-    }
-    Some(
-        node.children()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .collect(),
-    )
-}
-
-/// Containers carry child elements and formatting whitespace only. Refuse
-/// attributes such as xsi:nil and mixed text rather than dropping their meaning.
-fn is_container(node: roxmltree::Node<'_, '_>) -> bool {
-    node.attributes().len() == 0
-        && !node
-            .children()
-            .any(|n| n.is_text() && !n.text().unwrap_or("").trim().is_empty())
-}
-
-fn parse_write_field(entry: roxmltree::Node<'_, '_>) -> Option<WriteField> {
+fn parse_write_field(entry: roxmltree::Node<'_, '_>, ns: Option<&str>) -> Option<WriteField> {
     if entry.tag_name().name() != "RecordField"
+        || entry.tag_name().namespace() != ns
         || !is_container(entry)
         || entry.children().filter(|n| n.is_element()).count() != 2
     {
         return None;
     }
-    let name = scalar_text(single_child(entry, "name")?)?;
+    let name = scalar_text(single_child_ns(entry, ns, "name")?)?;
     if name.trim().is_empty() {
         return None;
     }
-    let value = entry
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() != "name")?;
+    let value = entry.children().find(|n| {
+        n.is_element() && n.tag_name().namespace() == ns && n.tag_name().name() != "name"
+    })?;
     let typed = if value.tag_name().name() == "value" {
-        if !is_container(value) {
-            return None;
-        }
-        let mut children = value.children().filter(|n| n.is_element());
-        let typed = children.next()?;
-        if children.next().is_some() {
+        let typed = only_element(value)?;
+        if typed.tag_name().namespace() != ns {
             return None;
         }
         typed
@@ -422,12 +480,13 @@ fn parse_write_field(entry: roxmltree::Node<'_, '_>) -> Option<WriteField> {
         return None;
     }
     let text = if typed.children().any(|n| n.is_element()) {
-        if !is_container(typed) || typed.children().filter(|n| n.is_element()).count() != 1 {
+        let inner_val = only_element(typed)?;
+        if inner_val.tag_name().name() != "value" || inner_val.tag_name().namespace() != ns {
             return None;
         }
-        scalar_text(single_child(typed, "value")?)?
+        scalar_text(inner_val)?.to_owned()
     } else {
-        scalar_text(typed)?
+        scalar_text(typed)?.to_owned()
     };
     Some(WriteField {
         name: name.trim().to_owned(),
@@ -478,9 +537,13 @@ pub fn is_storage_post(raw: &[u8]) -> bool {
     let Some(line) = raw.split(|byte| *byte == b'\n').next() else {
         return false;
     };
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let Ok(line) = std::str::from_utf8(line) else {
         return false;
     };
-    let mut parts = line.split_whitespace();
-    parts.next() == Some("POST") && parts.next() == Some("/SakeStorageServer/StorageServer.asmx")
+    let mut parts = line.split(' ');
+    parts.next() == Some("POST")
+        && parts.next() == Some("/SakeStorageServer/StorageServer.asmx")
+        && matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        && parts.next().is_none()
 }

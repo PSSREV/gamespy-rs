@@ -7,24 +7,75 @@ use crate::{
     observe::Observer,
     registry::{Availability, KeepaliveOutcome, SessionData, SessionId},
 };
-use std::{sync::Arc, time::Instant};
+use std::{net::SocketAddr, sync::Arc, time::Instant};
+
+/// Whether a registry holds a live session for a given `(peer_ip, instance_key)`
+/// and whether its recorded source socket matches the incoming peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LiveSource {
+    None,
+    SameSource,
+    OtherSource,
+}
+
+fn has_explicit_port<P>(data: &SessionData<P>, port: u16) -> bool {
+    data.advertised_port == port
+        || data.local_port == Some(port)
+        || data.baseline.publicport == Some(port)
+        || data.baseline.hostport == Some(port)
+        || data.baseline.localport == Some(port)
+}
+
+pub(crate) fn select_located<'a, P>(
+    same_host: &[(SessionId, &'a SessionData<P>)],
+    port: Option<u16>,
+    query_port: u16,
+) -> Option<(SessionId, &'a SessionData<P>)> {
+    let Some(port) = port else {
+        return same_host.first().copied();
+    };
+    // Pass 1: exact advertised / local / key port match (publicport / hostport / localport).
+    if let Some(&found) = same_host
+        .iter()
+        .find(|(_, data)| has_explicit_port(data, port))
+    {
+        return Some(found);
+    }
+    // Pass 2: fallback to UDP source port only when no host explicitly advertised `port`.
+    if let Some(&found) = same_host.iter().find(|(_, data)| data.source.port() == port) {
+        return Some(found);
+    }
+    if port == query_port {
+        if let Some(&found) = same_host.iter().find(|(_, data)| {
+            crate::browser::session_port(data.advertised_port, &data.baseline).is_none()
+        }) {
+            return Some(found);
+        }
+        return same_host.first().copied();
+    }
+    None
+}
 
 /// Registration and discovery policy for one title.
 ///
-/// **What reaches [`Backend::heartbeat`] is a claim, not an authenticated
-/// host.** Nothing verifies that a heartbeat came from a host holding the
-/// title's secret key, so any source that can reach the QR2 socket can
-/// register a listable session for a configured title. Admission control is
-/// the embedding deployment's, in front of the socket, as
-/// [`crate::availability::spawn_with_socket`] already states.
+/// On unverified entry points ([`crate::availability::Server::new`],
+/// [`crate::availability::Server::multi`],
+/// [`crate::availability::Server::dynamic`], and [`crate::qr2::handle`]), **what
+/// reaches [`Backend::heartbeat`] is a claim, not an authenticated host**:
+/// nothing verifies that a heartbeat came from a host holding the title's
+/// secret key, so admission control belongs to the embedding deployment in
+/// front of the socket.
 ///
-/// QR2 challenge/response is the in-protocol fix. The deterministic half is
-/// implemented — [`gamespy_proto::qr2::challenge_string`] and
-/// [`gamespy_proto::qr2::challenge_response_matches`] — and admission is not
-/// yet wired to it, so the statement above still holds for every entry point
-/// this crate currently exposes. Credentials live in [`DiscoveryTitle`], not
-/// on this trait: see its own note on why a `secret_key` accessor here was
-/// rejected.
+/// Verified entry points ([`crate::availability::Server::verified`],
+/// [`crate::availability::Server::multi_verified`],
+/// [`crate::availability::Server::scoped_dynamic`] with verified routes, and
+/// [`crate::qr2::handle_with_challenges`]) wire in-protocol QR2
+/// challenge/response admission using [`gamespy_proto::qr2::challenge_string`]
+/// and [`gamespy_proto::qr2::challenge_response_matches`]: a new host is held
+/// pending and only reaches [`Backend::heartbeat`] after answering a fresh
+/// challenge with the title's secret key. Credentials live in
+/// [`DiscoveryTitle`], not on this trait: see its own note on why a
+/// `secret_key` accessor here was rejected.
 pub trait Backend: Observer + Sync {
     fn heartbeat(&self, id: SessionId, data: SessionData, now: Instant);
     fn keepalive(&self, id: SessionId, now: Instant) -> KeepaliveOutcome;
@@ -54,6 +105,16 @@ pub trait Backend: Observer + Sync {
     fn exit(&self, id: &SessionId) -> bool;
     fn sweep(&self, now: Instant) -> Vec<SessionId>;
     fn availability(&self, id: &SessionId, now: Instant) -> Availability;
+    /// Check whether `id` is currently live and whether its recorded source
+    /// socket matches `peer`. Override to avoid cloning all listable sessions
+    /// on every QR2 datagram.
+    fn live_source(&self, id: &SessionId, peer: SocketAddr, now: Instant) -> LiveSource {
+        match self.listable(now).into_iter().find(|(held, _)| held == id) {
+            Some((_, data)) if data.source == peer => LiveSource::SameSource,
+            Some(_) => LiveSource::OtherSource,
+            None => LiveSource::None,
+        }
+    }
     fn listable(&self, now: Instant) -> Vec<(SessionId, SessionData)>;
     /// The one listable session a browser follow-up names, if it is known.
     ///
@@ -78,10 +139,13 @@ pub trait Backend: Observer + Sync {
         port: Option<u16>,
         now: Instant,
     ) -> Option<(SessionId, SessionData)> {
-        self.listable(now).into_iter().find(|(id, data)| {
-            crate::browser::peer_octets(id.peer_ip) == Some(address)
-                && port.is_none_or(|port| port == data.advertised_port || port == self.query_port())
-        })
+        let same_host: Vec<_> = self
+            .listable(now)
+            .into_iter()
+            .filter(|(id, _)| crate::net::ipv4_octets(id.peer_ip) == Some(address))
+            .collect();
+        let refs: Vec<_> = same_host.iter().map(|(id, data)| (*id, data)).collect();
+        select_located(&refs, port, self.query_port()).map(|(id, data)| (id, data.clone()))
     }
     fn select(
         &self,
@@ -93,6 +157,17 @@ pub trait Backend: Observer + Sync {
     /// a listed host has no explicit port. This is not a backend listener port;
     /// returning it does not bind a socket or configure DNS.
     fn query_port(&self) -> u16;
+    /// Whether `key` is a custom QR2 key registered for this title
+    /// (`qr2_register_key`). Non-baseline keys outside this set are ignored
+    /// when storing heartbeat snapshots.
+    fn is_registered_key(&self, _key: &str) -> bool {
+        false
+    }
+    /// Return a shared key handle when `key` belongs to this title's
+    /// `qr2_register_key` set, avoiding per-heartbeat key allocations.
+    fn registered_key(&self, key: &str) -> Option<Arc<str>> {
+        self.is_registered_key(key).then(|| Arc::<str>::from(key))
+    }
     // No credential accessor. A `secret_key(&self) -> Option<&str>` here was
     // considered and rejected: a defaulted trait method is a second authority
     // on a value [`DiscoveryTitle`] already owns, every embedding application

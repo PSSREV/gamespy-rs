@@ -403,7 +403,13 @@ fn defined_types_parse_and_only_unknown_ones_are_refused() {
             "type {defined:#04x} is defined by the protocol"
         );
     }
-    for defined in [packet_type::INIT_ACK, packet_type::REPORT_ACK] {
+    for defined in [
+        packet_type::INIT_ACK,
+        packet_type::ERT_TEST,
+        packet_type::ERT_ACK,
+        packet_type::ADDRESS_REPLY,
+        packet_type::REPORT_ACK,
+    ] {
         assert_eq!(
             parse(&typed(defined)),
             Ok(Packet::Unacted {
@@ -411,7 +417,7 @@ fn defined_types_parse_and_only_unknown_ones_are_refused() {
                 packet_type: defined,
                 cookie: 0xABCD,
             }),
-            "type {defined:#04x} is this service's own reply reflected back"
+            "type {defined:#04x} is defined protocol traffic"
         );
     }
     // A report is acted on: it is what releases the peer from ns_reportsent.
@@ -419,7 +425,24 @@ fn defined_types_parse_and_only_unknown_ones_are_refused() {
         parse(&typed(packet_type::REPORT)),
         Ok(Packet::Report(report)) if report.cookie == 0xABCD
     ));
-    for unknown in [2u8, 3, 4, 8, 9, 10, 11, 12, 0x11, 0xFF] {
+    // NATify probes are acted on per the official SDK (`NATify.c`).
+    assert_eq!(
+        parse(&typed(packet_type::ADDRESS_CHECK)),
+        Ok(Packet::AddressCheck(AddressCheck {
+            version: Version::V4,
+            cookie: 0xABCD,
+            port_type: 0,
+        }))
+    );
+    assert_eq!(
+        parse(&typed(packet_type::NATIFY_REQUEST)),
+        Ok(Packet::NatifyRequest(NatifyRequest {
+            version: Version::V4,
+            cookie: 0xABCD,
+            port_type: 0,
+        }))
+    );
+    for unknown in [4u8, 8, 9, 0x11, 0xFF] {
         assert_eq!(
             parse(&typed(unknown)),
             Err(NatNegError::UnhandledType(unknown)),
@@ -433,14 +456,33 @@ fn defined_types_parse_and_only_unknown_ones_are_refused() {
 /// is missing a field its layout never had.
 #[test]
 fn a_named_init_parser_refuses_other_types_by_type() {
-    let mut packet = init_packet(1, 0, 0);
-    packet.extend_from_slice(b"SyntheticTitle\0");
-    packet[7] = packet_type::CONNECT_ACK;
+    // Real SDK CONNECT_ACK is 21 bytes (shorter than a named INIT's 23-byte minimum).
+    let mut connect_ack = init_packet(1, 0, 0);
+    connect_ack[7] = packet_type::CONNECT_ACK;
+    assert_eq!(connect_ack.len(), INIT_WITH_ADDRESS_LEN);
     assert_eq!(
-        parse_named_init_detailed(&packet),
+        parse_named_init_detailed(&connect_ack),
         Err(NamedInitRefusal::NotInit(NatNegError::UnhandledType(
             packet_type::CONNECT_ACK
         )))
+    );
+
+    let connect = connect(1, [127, 0, 0, 1], 7777);
+    assert_eq!(
+        parse_named_init_detailed(&connect),
+        Err(NamedInitRefusal::NotInit(NatNegError::UnhandledType(
+            packet_type::CONNECT
+        )))
+    );
+
+    let mut v2_init = init_packet(1, 0, 0);
+    v2_init[6] = 2;
+    assert_eq!(
+        parse_named_init_detailed(&v2_init),
+        Err(NamedInitRefusal::NotInit(NatNegError::UnsupportedVersion {
+            version: 2,
+            accepted: &Version::SUPPORTED,
+        }))
     );
 }
 
@@ -822,4 +864,78 @@ fn acknowledgements_answer_in_the_version_they_were_sent() {
     assert_eq!(init_ack_shaped(&odd, InitAckShape::Fields), None);
     assert_eq!(init_ack_shaped(&odd, InitAckShape::Echoed).unwrap()[6], 9);
     assert_eq!(report_ack_shaped(&odd, ReportAckShape::InitBody), None);
+}
+
+#[test]
+fn natify_address_check_and_reachability_requests_round_trip() {
+    for version in Version::SUPPORTED {
+        let mut check = vec![0u8; REPORT_LEN];
+        check[..MAGIC.len()].copy_from_slice(&MAGIC);
+        check[6] = version.as_byte();
+        check[7] = packet_type::ADDRESS_CHECK;
+        check[8..12].copy_from_slice(&3u32.to_be_bytes()); // packet_map1b
+        check[12] = port_type::NEGOTIATION_1;
+
+        assert_eq!(
+            parse(&check),
+            Ok(Packet::AddressCheck(AddressCheck {
+                version,
+                cookie: 3,
+                port_type: port_type::NEGOTIATION_1,
+            }))
+        );
+        let reply = address_reply(&check, [203, 0, 113, 42], 54321).unwrap();
+        assert_eq!(reply.len(), INIT_WITH_ADDRESS_LEN);
+        assert_eq!(&reply[..MAGIC.len()], &MAGIC);
+        assert_eq!(reply[6], version.as_byte());
+        assert_eq!(reply[7], packet_type::ADDRESS_REPLY);
+        assert_eq!(&reply[8..12], &3u32.to_be_bytes());
+        assert_eq!(reply[12], port_type::NEGOTIATION_1);
+        assert_eq!(
+            local_address_of(&reply),
+            Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 42), 54321))
+        );
+
+        let mut req = vec![0u8; REPORT_LEN];
+        req[..MAGIC.len()].copy_from_slice(&MAGIC);
+        req[6] = version.as_byte();
+        req[7] = packet_type::NATIFY_REQUEST;
+        req[8..12].copy_from_slice(&777u32.to_be_bytes()); // NATIFY_COOKIE
+        req[12] = port_type::NEGOTIATION_2;
+
+        assert_eq!(
+            parse(&req),
+            Ok(Packet::NatifyRequest(NatifyRequest {
+                version,
+                cookie: 777,
+                port_type: port_type::NEGOTIATION_2,
+            }))
+        );
+        let ert = ert_test(&req).unwrap();
+        assert_eq!(ert.len(), INIT_WITH_ADDRESS_LEN);
+        assert_eq!(&ert[..MAGIC.len()], &MAGIC);
+        assert_eq!(ert[6], version.as_byte());
+        assert_eq!(ert[7], packet_type::ERT_TEST);
+        assert_eq!(&ert[8..12], &777u32.to_be_bytes());
+        assert_eq!(ert[12], port_type::NEGOTIATION_2);
+    }
+
+    assert_eq!(address_reply(&[0u8; HEADER_LEN - 1], [1, 2, 3, 4], 1), None);
+    assert_eq!(ert_test(&[0u8; HEADER_LEN - 1]), None);
+    assert_eq!(preinit_state::WAITING_FOR_CLIENT, 0);
+    assert_eq!(preinit_state::WAITING_FOR_MATCHUP, 1);
+    assert_eq!(preinit_state::WAITING, preinit_state::WAITING_FOR_MATCHUP);
+
+    let mut ack = init_packet(1, 0, 1);
+    ack[7] = packet_type::CONNECT_ACK;
+    assert_eq!(connect_ack_client_index(&ack), Some(1));
+    assert_eq!(connect_ack_client_index(&ack[..HEADER_LEN]), None);
+
+    let non_magic = [0u8; REPORT_LEN];
+    assert_eq!(init_ack_shaped(&non_magic, InitAckShape::Echoed), None);
+    assert_eq!(preinit_ack(&non_magic, preinit_state::READY), None);
+    assert_eq!(report_ack_shaped(&non_magic, ReportAckShape::Echoed), None);
+    assert_eq!(connect_ack_client_index(&non_magic), None);
+    assert_eq!(address_reply(&non_magic, [1, 2, 3, 4], 1), None);
+    assert_eq!(ert_test(&non_magic), None);
 }

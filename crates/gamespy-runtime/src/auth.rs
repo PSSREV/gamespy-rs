@@ -1,78 +1,163 @@
-//! AuthService dispatch; identity and certificate policy are supplied by the application.
-//!
-//! [`handle_request`] documents the SDK URL and transport. All callbacks and
-//! result types here belong to that request handler; this module opens no
-//! listener and supplies no TLS or DNS configuration.
+//! AuthService runtime with a mandatory operator-owned signing authority.
+//! Applications own transport, token/ticket authentication, GP identity and
+//! credential storage. Construction performs no network or filesystem access.
 use gamespy_proto::{
-    authservice::{self, AuthRequest},
+    authservice::{self, AuthRequest, CertLoginResponse},
     http,
 };
-pub struct CertLoginAnswer {
-    pub body: String,
-    pub identity_note: String,
+
+pub mod authority;
+use authority::{Authority, CredentialBinding, Login};
+
+/// Construct before starting the authentication transport. No keyless or
+/// default constructor exists; Authority validates explicit private key input.
+pub struct Runtime {
+    authority: Authority,
 }
+impl Runtime {
+    pub fn new(authority: Authority) -> Self {
+        Self { authority }
+    }
+    pub fn from_private_key_pem(pem: &[u8]) -> Result<Self, authority::Error> {
+        Ok(Self::new(Authority::from_pem(pem)?))
+    }
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+    /// Callbacks authenticate first and persist the binding before success.
+    /// A persistence failure refuses without exposing the issued credential.
+    pub fn handle_request(
+        &self,
+        request: &http::Request,
+        cert_login: impl FnOnce(&authservice::CertLoginRequest) -> Result<CertLoginResponse, Refusal>,
+        remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> Result<Login, Refusal>,
+        retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
+    ) -> Handled {
+        handle_request(self, request, cert_login, remote_auth, retain)
+    }
+
+    /// Like [`Self::handle_request`], using an already-parsed [`AuthRequest`]
+    /// to avoid parsing the same SOAP body multiple times.
+    pub fn handle_parsed_request(
+        &self,
+        parsed: Result<&AuthRequest, authservice::AuthError>,
+        keep_alive: bool,
+        cert_login: impl FnOnce(&authservice::CertLoginRequest) -> Result<CertLoginResponse, Refusal>,
+        remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> Result<Login, Refusal>,
+        retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
+    ) -> Handled {
+        handle_parsed(self, parsed, keep_alive, cert_login, remote_auth, retain)
+    }
+}
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Runtime([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Authentication,
+    Policy,
+    Persistence,
+}
+
+/// Contains response credentials. Do not log the body. The application owns
+/// the final HTTP buffer and should clear it after sending over protected TLS.
 pub enum Outcome {
     Reply { body: String, keep_alive: bool },
     Drop,
 }
-
-/// What this service did with one request, and a line describing it. The
-/// decision stays a pure function of the request so it remains testable
-/// without sockets; the caller does the printing.
 pub struct Handled {
     pub outcome: Outcome,
     pub summary: String,
 }
 
-/// Dispatch an AuthService request, normally sent to
-/// `https://{game}.auth.pubsvs.gamespy.com/AuthService/AuthService.asmx` on TCP 443.
-/// The application supplies the HTTP/TLS transport and any hostname policy;
-/// this function neither binds a listener nor validates the HTTP `Host` header.
-/// A DNS override does not satisfy the client's TLS requirements. See the
-/// [crate DNS guide](crate).
+/// Dispatch requests for
+/// `https://{game}.auth.pubsvs.gamespy.com/AuthService/AuthService.asmx`.
+/// The mandatory runtime is built from a validated private key before serving.
+/// No callback may inject arbitrary success XML. Applications validate ticket/
+/// token ownership and GP identity; parsing is never authentication.
 pub fn handle_request(
+    runtime: &Runtime,
     request: &http::Request,
-    cert_login: impl FnOnce(&authservice::CertLoginRequest) -> Result<CertLoginAnswer, String>,
-    remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> (String, String),
+    cert_login: impl FnOnce(&authservice::CertLoginRequest) -> Result<CertLoginResponse, Refusal>,
+    remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> Result<Login, Refusal>,
+    retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
 ) -> Handled {
-    match authservice::parse_request(&request.body) {
-        Ok(AuthRequest::CertLogin(login)) => match cert_login(&login) {
-            Ok(answer) => Handled {
-                outcome: Outcome::Reply {
-                    body: answer.body,
-                    keep_alive: request.keep_alive,
-                },
-                summary: format!(
-                    "LoginPs3Cert: token and challenge issued; {}",
-                    answer.identity_note
-                ),
-            },
-            Err(refusal) => Handled {
-                outcome: Outcome::Reply {
-                    body: authservice::build_cert_login_error(
-                        authservice::response_code::SERVER_ERROR,
-                    ),
-                    keep_alive: request.keep_alive,
-                },
-                summary: format!(
-                    "LoginPs3Cert refused ({refusal:?}); answered responseCode {}",
-                    authservice::response_code::SERVER_ERROR
-                ),
-            },
+    let parsed = authservice::parse_request_strict(&request.body);
+    handle_parsed(
+        runtime,
+        parsed.as_ref().map_err(|error| *error),
+        request.keep_alive,
+        cert_login,
+        remote_auth,
+        retain,
+    )
+}
+
+fn handle_parsed(
+    runtime: &Runtime,
+    parsed: Result<&AuthRequest, authservice::AuthError>,
+    keep_alive: bool,
+    cert_login: impl FnOnce(&authservice::CertLoginRequest) -> Result<CertLoginResponse, Refusal>,
+    remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> Result<Login, Refusal>,
+    retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
+) -> Handled {
+    let reply = |body, summary: &str| Handled {
+        outcome: Outcome::Reply { body, keep_alive },
+        summary: summary.into(),
+    };
+    match parsed {
+        Ok(AuthRequest::CertLogin(login)) => match cert_login(login) {
+            Ok(answer)
+                if valid_token(&answer.auth_token) && valid_token(&answer.partner_challenge) =>
+            {
+                reply(
+                    authservice::build_cert_login_response(&answer),
+                    "LoginPs3Cert: issued",
+                )
+            }
+            _ => reply(
+                authservice::build_cert_login_error(authservice::response_code::SERVER_ERROR),
+                "LoginPs3Cert: refused",
+            ),
         },
-        Ok(AuthRequest::RemoteAuth(login)) => {
-            let (body, summary) = remote_auth(&login);
-            Handled {
-                outcome: Outcome::Reply {
-                    body,
-                    keep_alive: request.keep_alive,
-                },
-                summary,
+        Ok(AuthRequest::RemoteAuth(request_login)) => {
+            let issue = || {
+                let login = remote_auth(request_login)?;
+                if request_login.partner_code != Some(i64::from(login.identity.partner_code))
+                    || request_login.namespace_id != Some(i64::from(login.identity.namespace_id))
+                {
+                    return Err(Refusal::Authentication);
+                }
+                let issued = runtime
+                    .authority
+                    .issue(login)
+                    .map_err(|_| Refusal::Policy)?;
+                retain(issued.binding())?;
+                Ok::<_, Refusal>(issued)
+            };
+            match issue() {
+                Ok(issued) => reply(issued.response_xml().to_string(), "LoginRemoteAuth: issued"),
+                Err(_) => reply(
+                    authservice::build_remote_auth_error(authservice::response_code::SERVER_ERROR),
+                    "LoginRemoteAuth: refused",
+                ),
             }
         }
         Err(error) => Handled {
             outcome: Outcome::Drop,
-            summary: format!("unrecognised SOAP request ({error:?}); connection dropped"),
+            summary: format!("AuthService: malformed request ({error:?})"),
         },
     }
 }
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= authservice::STRING_FIELD_MAX
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+#[cfg(test)]
+mod tests;

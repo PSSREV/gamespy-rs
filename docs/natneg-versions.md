@@ -65,7 +65,7 @@ is only where it is because the struct is packed.
 | Side identity | client index, with the source IP pinned | client index **and** host | unchanged; a duplicate index across hosts keeps both sides and is reported | server policy |
 | Source rebinding | refused | followed, reported as an anomaly | either, via `Rebinding` | server policy |
 | Partner timeout | 30 s, then `FINISHED_ERROR_DEADBEAT_PARTNER` once | none; the peer times out on its own | opt-in, via `Policy::partner_wait` | server policy |
-| Capacity | 1024 pairs | unbounded | bounded, via `Policy::max_negotiations` (default 4096) | server policy |
+| Capacity | 1024 pairs | unbounded | unlimited by default; optional `Policy::max_negotiations = Some(limit)` | server policy |
 | Expiry | 60 s from first INIT | 60 s from the last packet accepted from that side | unchanged | server policy |
 | REPORT acknowledged | only from a registered client's control endpoint | always, even for an unknown cookie | unchanged | server policy |
 | Mixed-version pairing | n/a (one version) | n/a (no version tracking) | refused unless `Policy::pair_across_versions`, and reported | server policy |
@@ -114,14 +114,15 @@ it maps to a `NegotiateResult` and reports to the title. So:
 ## What a deployment chooses
 
 `Policy::default()` is what this crate has always done, with both versions
-accepted and the capacity bound applied. Nothing about an existing version 4
+accepted and no capacity bound. Nothing about an existing version 4
 deployment's replies changes shape, and no new packet type appears, because
 `partner_wait` defaults to `None`.
 
 `Policy::v3_compatible()` is the mkvsdcu listener's behaviour: version 3 only,
 `Readiness::AllRegistrations`, `ControlEndpoint::NegotiationMapping`,
-`Rebinding::Pin`, the 21-byte acknowledgement shapes, a 30-second partner wait
-and a 1024-negotiation bound.
+`Rebinding::Pin`, the 21-byte acknowledgement shapes and a 30-second partner wait.
+Capacity is application policy; set `max_negotiations = Some(1024)` explicitly
+when migrating a deployment that requires the old bound.
 
 Serving both on one listener is `Policy::v3_compatible().accepting(BOTH_VERSIONS)`.
 That changes only the accepted version set: the policies above stay as they are,
@@ -135,19 +136,25 @@ pairing reported as an anomaly either way. This project has no evidence about
 mixed-version play, and a listener's capabilities are not evidence about two
 titles'.
 
-## Behaviour changes in this release
+## Behaviour changes
 
-Two, both in `gamespy-proto`:
+Introduced with multi-version support (`0.1.x`) in `gamespy-proto`:
 
-1. `natneg::parse` and `parse_named_init*` now refuse a version byte that is
+1. `natneg::parse` and `parse_named_init*` refuse a version byte that is
    neither 3 nor 4. They previously parsed any byte. A refusal carries the byte
    and the accepted set.
 2. `natneg::Init`, `natneg::Report`, `Packet::ConnectAck` and `Packet::Unacted`
-   gained a `version` field, so constructing them by literal needs updating.
+   carry a `version` field.
 
-And one in `gamespy-runtime`: the registry is now bounded at
-`Policy::max_negotiations`, which previously had no limit. At the bound a *new*
-cookie is refused; a negotiation already held is never evicted.
+Changed in `0.2.0`:
+
+1. `gamespy-proto::natneg::Packet` added `AddressCheck` and `NatifyRequest`
+   variants for NATify detection.
+2. In `gamespy-runtime`, `Policy::max_negotiations` is now optional and defaults
+   to `None`. An application can select `Some(limit)` to refuse new cookies at
+   that bound without evicting existing negotiations.
+3. Listener ownership moved from `spawn_*` helpers to caller-owned
+   `natneg::Server::run`.
 
 ## Consumer migration note (mkvsdcu)
 
@@ -165,7 +172,7 @@ Switching to it means:
   `Client`, `Pair`, the `handle`/`init`/`connects`/`abandon`/`expire`/`tick`
   state machine and the socket loop. Replace `natneg_listener::spawn(bind)`
   with a bound `UdpSocket` and
-  `gamespy_runtime::natneg::spawn_with_policy(socket, observer, Policy::v3_compatible().with_titles(..))`.
+  `gamespy_runtime::natneg::Server::with_policy(socket, observer, Policy::v3_compatible().with_titles(..))`, then await `server.run()` on the application's executor.
 
 **Behaviour the consumer gains**
 
@@ -198,8 +205,9 @@ Switching to it means:
   announced port type is. These agree under
   `Readiness::AllRegistrations`, which is why the v3 policy sets it, but they
   can differ under `Readiness::OnFirstInit`.
-- Nothing here has been validated against a console. See the test section of
-  the changelog entry for what was actually run.
+- Nothing here has been validated against a console. Automated protocol and
+  engine coverage lives in `crates/gamespy-proto/src/natneg/tests.rs` and
+  `crates/gamespy-runtime/src/natneg/tests.rs`.
 
 ## Review findings and open work
 

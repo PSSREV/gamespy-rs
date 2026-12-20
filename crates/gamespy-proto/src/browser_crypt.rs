@@ -78,7 +78,7 @@ impl Cipher {
     /// `DEC-S8-20261030-01` renders it as
     /// `uVar7 = table[uVar7] + key[uVar5] & 0xff`.
     ///
-    /// The table is then shuffled from `i = 255` down to `0`
+    /// The table is then shuffled from `i = 255` down to `1`
     /// (`0x00afc4d8`-`0x00afc580`): a partner index `j` is accumulated from
     /// the key bytes, masked with the smallest `2^k - 1` that covers `i`
     /// (`0x00afc4fc`-`0x00afc508`, `and` at `0x00afc540`), and **resampled**

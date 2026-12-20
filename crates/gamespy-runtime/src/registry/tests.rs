@@ -18,7 +18,7 @@ impl Policy for Metadata {
     }
 }
 #[test]
-fn registration_preserves_duplicate_keys_and_emits_policy_callbacks() {
+fn registration_stores_typed_baseline_and_custom_keys_and_emits_policy_callbacks() {
     let mut registry = SessionRegistry::<Metadata>::with_ttl(Duration::from_secs(5));
     let now = Instant::now();
     let peer = "127.0.0.1:1234".parse().unwrap();
@@ -27,7 +27,13 @@ fn registration_preserves_duplicate_keys_and_emits_policy_callbacks() {
         registry.keepalive(id, now),
         KeepaliveOutcome::UnknownInstance
     );
-    let keys = vec![("key".into(), "a".into()), ("key".into(), "b".into())];
+    let baseline = qr2::BaselineKeys {
+        hostport: Some(1234),
+        natneg: Some(true),
+        ..Default::default()
+    };
+    let mut custom = HashMap::new();
+    custom.insert(Arc::<str>::from("s11"), qr2::FieldValue::Int(1));
     registry.heartbeat(
         id,
         SessionData {
@@ -36,11 +42,17 @@ fn registration_preserves_duplicate_keys_and_emits_policy_callbacks() {
             advertised_port: 1234,
             local_port: None,
             natneg: true,
-            keys: keys.clone(),
+            baseline: baseline.clone(),
+            custom: custom.clone(),
         },
         now,
     );
-    assert_eq!(registry.listable(now)[0].1.keys, keys);
+    let stored = registry.listable(now)[0].1;
+    assert_eq!(stored.baseline, baseline);
+    assert_eq!(stored.custom, custom);
+    assert_eq!(stored.key_count(), 3);
+    assert_eq!(stored.get("hostport"), Some(qr2::FieldValue::Int(1234)));
+    assert_eq!(stored.get("s11"), Some(qr2::FieldValue::Int(1)));
     assert_eq!(registry.policy().heartbeats, 1);
     registry.keepalive(id, now + Duration::from_secs(2));
     assert_eq!(registry.policy().keepalives, 1);
@@ -61,6 +73,8 @@ fn a_keepalive_past_the_deadline_does_not_revive_the_session() {
     let start = Instant::now();
     let peer = "127.0.0.1:1234".parse().unwrap();
     let id = SessionId::new(peer, [1, 2, 3, 4]);
+    let mut baseline = qr2::BaselineKeys::default();
+    baseline.set("gamename", "alpha");
     registry.heartbeat(
         id,
         SessionData {
@@ -69,7 +83,8 @@ fn a_keepalive_past_the_deadline_does_not_revive_the_session() {
             advertised_port: 1234,
             local_port: None,
             natneg: true,
-            keys: vec![("gamename".into(), "alpha".into())],
+            baseline,
+            custom: HashMap::new(),
         },
         start,
     );
@@ -106,7 +121,8 @@ fn a_keepalive_on_the_deadline_still_refreshes() {
             advertised_port: 1234,
             local_port: None,
             natneg: true,
-            keys: Vec::new(),
+            baseline: qr2::BaselineKeys::default(),
+            custom: HashMap::new(),
         },
         start,
     );
@@ -145,13 +161,16 @@ fn a_refresh_moves_a_live_deadline_and_revives_nothing() {
         "the hook observes a session, and there was none"
     );
 
+    let mut baseline = qr2::BaselineKeys::default();
+    baseline.set("gamename", "alpha");
     let data = SessionData {
         preferences: (),
         source: peer,
         advertised_port: 7777,
         local_port: None,
         natneg: true,
-        keys: vec![("gamename".into(), "alpha".into())],
+        baseline,
+        custom: HashMap::new(),
     };
     registry.heartbeat(id, data.clone(), start);
 
@@ -187,4 +206,41 @@ fn a_refresh_moves_a_live_deadline_and_revives_nothing() {
     assert_eq!(registry.availability(&id, expired), Availability::Gone);
     assert_eq!(registry.len(), 1, "the entry is the sweep's to remove");
     assert_eq!(registry.sweep(expired), vec![id]);
+}
+
+#[test]
+fn earlier_instant_from_concurrent_reader_never_panics_or_rewinds_deadline() {
+    let ttl = Duration::from_secs(90);
+    let mut registry = SessionRegistry::<Metadata>::with_ttl(ttl);
+    let t1 = Instant::now();
+    let t2 = t1 + Duration::from_secs(10);
+    let peer: SocketAddr = "[::ffff:203.0.113.5]:3074".parse().unwrap();
+    let id = SessionId::new(peer, [1, 2, 3, 4]);
+    assert_eq!(id.peer_ip, IpAddr::V4([203, 0, 113, 5].into()));
+
+    registry.heartbeat(
+        id,
+        SessionData {
+            preferences: (),
+            source: peer,
+            advertised_port: 7777,
+            local_port: None,
+            natneg: false,
+            baseline: qr2::BaselineKeys::default(),
+            custom: HashMap::new(),
+        },
+        t2,
+    );
+
+    // A concurrent task captured `t1 < t2` before acquiring the registry lock.
+    assert_eq!(registry.availability(&id, t1), Availability::Listable);
+    assert_eq!(registry.listable(t1).len(), 1);
+    assert!(registry.sweep(t1).is_empty());
+    assert_eq!(registry.keepalive(id, t1), KeepaliveOutcome::Refreshed);
+
+    // `last_seen` must stay at `t2`, not rewind to `t1`.
+    assert_eq!(
+        registry.availability(&id, t1 + ttl + Duration::from_secs(5)),
+        Availability::Listable
+    );
 }

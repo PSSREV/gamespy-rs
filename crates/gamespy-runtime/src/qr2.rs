@@ -19,11 +19,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gamespy_proto::qr2::{self, HostPacket, InstanceKey};
 
-use crate::discovery::{DiscoveryTitle, SharedRegistry};
+use crate::discovery::{DiscoveryTitle, LiveSource, SharedRegistry};
 use crate::registry::{Availability, KeepaliveOutcome, SessionData, SessionId};
 
 /// The options byte sent in a challenge.
@@ -57,26 +58,6 @@ pub const NONCE_BYTES: usize = 16;
 /// received from the master server" shortly after anyway.
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
-/// Shortest gap between two challenges sent to one source and instance.
-///
-/// The rate control, and it is deliberately far below the host's 10-second
-/// retry so a real host is never throttled. The first challenge of a
-/// generation is always sent immediately; this bounds what a flood of
-/// heartbeats from one socket can make this service emit.
-pub const MIN_CHALLENGE_INTERVAL: Duration = Duration::from_secs(1);
-
-/// How many pending registrations one table holds.
-///
-/// Each entry retains a whole heartbeat snapshot, whose key block the host
-/// caps at 1400 bytes, so this is a memory ceiling of roughly 1.5 MB.
-///
-/// A full table **refuses new pending registrations** rather than evicting
-/// the oldest. Both are a denial of service and this is the less useful one
-/// to an attacker: evicting would let a flood flush out legitimate hosts
-/// mid-verification, where refusing leaves every already admitted session
-/// untouched and drains as entries expire.
-pub const MAX_PENDING: usize = 1024;
-
 /// What names a pending registration: the **full** source socket and the
 /// instance key.
 ///
@@ -97,12 +78,17 @@ struct Pending {
     challenge: String,
     /// When this generation stops being answerable. Fixed at open.
     deadline: Instant,
-    /// When a challenge was last put on the wire, for the rate control.
-    last_sent: Instant,
     /// The most recent heartbeat from this source and instance. A later
     /// heartbeat replaces it and keeps the generation, so a response already
     /// in flight stays valid; what it admits is whatever the host last said.
     snapshot: SessionData,
+    scope: Option<crate::lifecycle::ScopeHandle>,
+}
+
+impl Pending {
+    fn is_live(&self, now: Instant) -> bool {
+        self.deadline > now && self.scope.as_ref().is_none_or(|scope| scope.is_active())
+    }
 }
 
 /// Pending registrations, held by a verifying listener across datagrams.
@@ -120,6 +106,7 @@ struct Pending {
 #[derive(Default)]
 pub struct Challenges {
     entries: HashMap<PendingKey, Pending>,
+    last_sweep: Option<Instant>,
 }
 
 /// Opaque: entries hold challenge strings, which are response material.
@@ -154,16 +141,36 @@ impl Challenges {
     /// removes a *pending* registration only; an admitted session's own
     /// deadline is the registry's business and is untouched here.
     pub fn sweep(&mut self, now: Instant) -> Vec<PendingKey> {
-        let expired: Vec<PendingKey> = self
-            .entries
-            .iter()
-            .filter(|(_, pending)| pending.deadline <= now)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in &expired {
-            self.entries.remove(key);
+        self.sweep_with_titles(now)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    pub(crate) fn sweep_with_titles(&mut self, now: Instant) -> Vec<(PendingKey, String)> {
+        self.last_sweep = Some(now);
+        self.entries
+            .extract_if(|_, pending| pending.deadline <= now)
+            .map(|(key, pending)| (key, pending.title))
+            .collect()
+    }
+
+    fn sweep_if_due(&mut self, now: Instant) -> Vec<(PendingKey, String)> {
+        const MIN_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+        if self
+            .last_sweep
+            .is_some_and(|last| now.saturating_duration_since(last) < MIN_SWEEP_INTERVAL)
+        {
+            return Vec::new();
         }
-        expired
+        self.sweep_with_titles(now)
+    }
+
+    /// Remove one registration's pending claims before admitting a replacement.
+    /// The UDP worker calls this while it still owns the old generation lease.
+    pub(crate) fn purge_title(&mut self, title: &str) {
+        self.entries
+            .retain(|_, pending| !pending.title.eq_ignore_ascii_case(title));
     }
 
     /// The title a live pending registration from this exact source and
@@ -181,7 +188,7 @@ impl Challenges {
     ) -> Option<&str> {
         self.entries
             .get(&(peer, instance_key))
-            .filter(|pending| pending.deadline > now)
+            .filter(|pending| pending.is_live(now))
             .map(|pending| pending.title.as_str())
     }
 
@@ -190,11 +197,18 @@ impl Challenges {
         self.entries.remove(&(peer, instance_key)).is_some()
     }
 
+    /// Drop a pending registration only if it belongs to `title` (ASCII case-insensitive).
+    fn cancel_for_title(&mut self, peer: SocketAddr, instance_key: InstanceKey, title: &str) -> bool {
+        let matches = self
+            .entries
+            .get(&(peer, instance_key))
+            .is_some_and(|pending| pending.title.eq_ignore_ascii_case(title));
+        matches && self.entries.remove(&(peer, instance_key)).is_some()
+    }
+
     /// The live generation for this source and instance.
     fn peek(&self, key: PendingKey, now: Instant) -> Option<&Pending> {
-        self.entries
-            .get(&key)
-            .filter(|pending| pending.deadline > now)
+        self.entries.get(&key).filter(|pending| pending.is_live(now))
     }
 
     /// Take the generation out of the table, which is what admission does.
@@ -207,27 +221,27 @@ impl Challenges {
 struct Verify<'a> {
     title: &'a DiscoveryTitle,
     challenges: &'a mut Challenges,
+    scope: Option<&'a crate::lifecycle::ScopeHandle>,
 }
 
-/// What a verified heartbeat does next, carrying the snapshot into the arm
-/// that takes ownership of it.
+/// What a verified heartbeat does next.
 enum Next {
-    /// A live generation exists and its challenge went out too recently to
-    /// send again.
-    Throttled(Duration),
     /// A live generation exists and its challenge is being sent again.
     Retransmit {
         challenge: String,
         deadline: Instant,
+        key_count: usize,
     },
-    /// No live generation; open one for this snapshot.
-    Open(SessionData),
+    /// No live generation; open one after generating a fresh nonce.
+    Open,
+    /// A live generation for another title owns this `(peer, instance_key)`.
+    Conflict(String),
 }
 
 /// Handle one datagram that is not an availability probe.
 ///
 /// QR2 registration normally targets `{game}.master.gamespy.com` on UDP 27900.
-/// [`crate::availability::spawn_with_socket`] dispatches it on the same socket
+/// [`crate::availability::Server::new`] dispatches it on the same socket
 /// as availability probes. This is not the browser TCP endpoint; see the
 /// [crate DNS guide](crate).
 ///
@@ -314,8 +328,122 @@ pub fn handle_with_challenges(
         peer,
         datagram,
         registry,
-        Some(Verify { title, challenges }),
+        Some(Verify {
+            title,
+            challenges,
+            scope: None,
+        }),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn handle_scoped_with_challenges(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    datagram: &[u8],
+    title: &DiscoveryTitle,
+    registry: &SharedRegistry,
+    challenges: &mut Challenges,
+    scope: &crate::lifecycle::ScopeHandle,
+) -> bool {
+    dispatch(
+        socket,
+        peer,
+        datagram,
+        registry,
+        Some(Verify {
+            title,
+            challenges,
+            scope: Some(scope),
+        }),
+    )
+}
+
+enum OutgoingReply {
+    Challenge {
+        packet: Vec<u8>,
+        key_count: usize,
+        policy: &'static str,
+    },
+    Keepalive {
+        packet: Vec<u8>,
+        trace: String,
+    },
+}
+
+impl OutgoingReply {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Challenge { packet, .. } | Self::Keepalive { packet, .. } => packet,
+        }
+    }
+
+    fn log_result(&self, peer: SocketAddr, registry: &SharedRegistry, result: std::io::Result<usize>) {
+        match (self, result) {
+            (
+                Self::Challenge {
+                    key_count, policy, ..
+                },
+                Ok(_),
+            ) => registry.peer_event(
+                "qr2",
+                peer,
+                &format!(
+                    "challenge sent ({policy}, {key_count} keys; public {}:{})",
+                    peer.ip(),
+                    peer.port()
+                ),
+            ),
+            (Self::Challenge { .. }, Err(error)) => registry.peer_event(
+                "qr2",
+                peer,
+                &format!("challenge could not be sent, host will retry: {error}"),
+            ),
+            (Self::Keepalive { packet, trace }, Ok(_)) => registry.peer_event(
+                "qr2",
+                peer,
+                &format!(
+                    "keepalive: session deadline refreshed and answered ({} bytes; {trace})",
+                    packet.len()
+                ),
+            ),
+            (Self::Keepalive { trace, .. }, Err(error)) => registry.peer_event(
+                "qr2",
+                peer,
+                &format!(
+                    "keepalive: session deadline refreshed but the answer could not be sent, the \
+                     host will re-send: {error} ({trace})"
+                ),
+            ),
+        }
+    }
+}
+
+pub(crate) async fn handle_async(
+    socket: &tokio::net::UdpSocket,
+    peer: SocketAddr,
+    datagram: &[u8],
+    registry: &SharedRegistry,
+    verified: Option<(&DiscoveryTitle, &mut Challenges)>,
+    scope: Option<&crate::lifecycle::ScopeHandle>,
+) -> bool {
+    let verify = verified.map(|(title, challenges)| Verify {
+        title,
+        challenges,
+        scope,
+    });
+    let (handled, reply) = process(peer, datagram, registry, verify);
+    if let Some(reply) = reply {
+        let sent = match scope {
+            Some(scope) => match scope.run(socket.send_to(reply.bytes(), peer)).await {
+                Ok(sent) => sent,
+                Err(_) => return handled,
+            },
+            None => socket.send_to(reply.bytes(), peer).await,
+        };
+        reply.log_result(peer, registry, sent);
+    }
+    handled
 }
 
 fn dispatch(
@@ -323,8 +451,22 @@ fn dispatch(
     peer: SocketAddr,
     datagram: &[u8],
     registry: &SharedRegistry,
-    mut verify: Option<Verify<'_>>,
+    verify: Option<Verify<'_>>,
 ) -> bool {
+    let (handled, reply) = process(peer, datagram, registry, verify);
+    if let Some(reply) = reply {
+        let sent = socket.send_to(reply.bytes(), peer);
+        reply.log_result(peer, registry, sent);
+    }
+    handled
+}
+
+fn process(
+    peer: SocketAddr,
+    datagram: &[u8],
+    registry: &SharedRegistry,
+    mut verify: Option<Verify<'_>>,
+) -> (bool, Option<OutgoingReply>) {
     let packet = match qr2::parse_host_packet(datagram) {
         Ok(packet) => packet,
         Err(error) => {
@@ -352,44 +494,13 @@ fn dispatch(
                 );
                 registry.bytes("qr2", peer, "unhandled host packet", datagram, 512);
             }
-            return false;
+            return (false, None);
         }
     };
 
     match packet {
         HostPacket::Heartbeat { instance_key, keys } => {
             let id = SessionId::new(peer, instance_key);
-
-            if keys.is_exiting() {
-                // statechanged = 2. Removal is still deadline-backed: this is
-                // one unacknowledged datagram sent as the socket closes, so
-                // it is a fast path and never a guarantee.
-                let removed = registry.exit(&id);
-                // An exit cancels a verification in progress as well, or a
-                // host that left mid-challenge would keep an entry until its
-                // deadline and could still be admitted by a late response.
-                let cancelled = verify
-                    .as_mut()
-                    .is_some_and(|verify| verify.challenges.cancel(peer, instance_key));
-                registry.peer_event(
-                    "qr2",
-                    peer,
-                    &format!(
-                        "host is exiting (statechanged=2); session {}{}",
-                        if removed {
-                            "removed"
-                        } else {
-                            "was not registered"
-                        },
-                        if cancelled {
-                            "; pending registration cancelled"
-                        } else {
-                            ""
-                        }
-                    ),
-                );
-                return true;
-            }
 
             if let Err(error) = keys.validate() {
                 // Dump the block. Refusing a packet without recording it is
@@ -407,158 +518,195 @@ fn dispatch(
                     keys.as_bytes(),
                     1400,
                 );
-                return true;
+                return (true, None);
             }
 
-            let data = session_data_from(peer, &keys);
-            let key_count = data.keys.len();
-
-            // The session's *state* lives in these keys, and a count tells
-            // nobody anything: whether a host is in its pre-game wait or
-            // playing, how many players it has, and which of the UE3 string
-            // settings a searching client filters on are all in here. The
-            // whole block is therefore recorded, once per heartbeat.
-            registry.peer_event(
-                "qr2",
-                peer,
-                &format!(
-                    "session state: {}",
-                    data.keys
-                        .iter()
-                        .map(|(key, value)| format!("{key}={value}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ),
-            );
+            if keys.is_exiting() {
+                let now = Instant::now();
+                let _lease = match verify.as_ref().and_then(|v| v.scope) {
+                    Some(scope) => match scope.admit() {
+                        Ok(lease) => Some(lease),
+                        Err(_) => return (true, None),
+                    },
+                    None => None,
+                };
+                if let Some(verify) = verify.as_ref() {
+                    let has_gamename = keys
+                        .pairs()
+                        .any(|(key, _)| key.eq_ignore_ascii_case("gamename"));
+                    if has_gamename && let Err(refusal) = selected_title(&keys, verify.title) {
+                        registry.peer_event("qr2", peer, &format!("exit refused: {refusal}"));
+                        return (true, None);
+                    }
+                }
+                // Do not let a different source port behind the same NAT delist a live host.
+                let removed = if registry.live_source(&id, peer, now) == LiveSource::OtherSource {
+                    false
+                } else {
+                    registry.exit(&id)
+                };
+                // An exit cancels a pending registration for this title only.
+                let cancelled = verify.as_mut().is_some_and(|verify| {
+                    verify
+                        .challenges
+                        .cancel_for_title(peer, instance_key, verify.title.game_name())
+                });
+                registry.peer_event(
+                    "qr2",
+                    peer,
+                    &format!(
+                        "host is exiting (statechanged=2); session {}{}",
+                        if removed {
+                            "removed"
+                        } else {
+                            "was not registered"
+                        },
+                        if cancelled {
+                            "; pending registration cancelled"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                return (true, None);
+            }
 
             // Answering is not optional. The host re-sends every 10 s and
             // after four unanswered heartbeats raises "No challenge value was
             // received from the master server." Any valid packet resets its
             // counter, and a challenge is the one that also tells it its
             // public address.
-            let IpAddr::V4(address) = peer.ip() else {
+            let Some(address) = (match peer.ip() {
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(address) => address.to_ipv4_mapped(),
+            }) else {
                 registry.peer_event(
                     "qr2",
                     peer,
                     "cannot answer a heartbeat from an IPv6 peer: the challenge carries a \
                      32-bit address",
                 );
-                return true;
+                return (true, None);
             };
+
+            // Validate title selection on borrowed `&str` pairs before allocating
+            // `SessionData` or formatting the diagnostic session-state summary.
+            if let Some(verify) = verify.as_ref()
+                && let Err(refusal) = selected_title(&keys, verify.title)
+            {
+                registry.peer_event("qr2", peer, &format!("heartbeat refused: {refusal}"));
+                return (true, None);
+            }
 
             let Some(verify) = verify.as_mut() else {
                 // Unverified: list it now, on its own claim, and send the
                 // nonce-free challenge.
+                let data = session_data_from(peer, &keys, |key| registry.registered_key(key));
+                let key_count = data.key_count();
+                log_session_state(registry, peer, &data);
                 registry.heartbeat(id, data, Instant::now());
                 let challenge =
                     qr2::challenge(instance_key, CHALLENGE_OPTIONS, address, peer.port());
-                send_challenge(socket, peer, registry, &challenge, key_count, "unverified");
-                return true;
+                return (
+                    true,
+                    Some(OutgoingReply::Challenge {
+                        packet: challenge,
+                        key_count,
+                        policy: "unverified",
+                    }),
+                );
             };
 
-            // The gamename check, applied here rather than only in
-            // multi-title routing. A single-title listener never had one:
-            // routing returned its one route unconditionally, so a heartbeat
-            // naming any title at all was registered for the configured one.
-            match selected_title(&data, verify.title) {
-                Ok(()) => {}
-                Err(refusal) => {
-                    registry.peer_event("qr2", peer, &format!("heartbeat refused: {refusal}"));
-                    return true;
-                }
-            }
-
             let now = Instant::now();
-
-            // An admitted host's own heartbeat moves its deadline, before any
-            // of the pending-table work below. This path does not re-list on
-            // a heartbeat — the snapshot is held unverified until the
-            // challenge is answered — so without this the session's deadline
-            // rides on its keepalives alone, and those do not arrive evenly:
-            // the SDK resets the keepalive timer whenever it sends a
-            // heartbeat (`qr2.c:1652`), leaving a 40-second gap in every
-            // 60-second cycle. Two keepalives lost across it expire a host
-            // every one of whose heartbeats arrived. See
-            // `SessionRegistry::refresh`.
-            //
-            // Nothing is listed here and no metadata changes, so the rule
-            // that only a verified snapshot reaches a list reply still holds.
-            match registry.refresh(id, now) {
-                KeepaliveOutcome::Refreshed => registry.peer_event(
-                    "qr2",
-                    peer,
-                    &format!(
-                        "heartbeat: session deadline refreshed (instance {}); what is listed \
-                         is unchanged, since only an answered challenge admits a snapshot",
-                        crate::observe::hex(&instance_key)
-                    ),
-                ),
-                KeepaliveOutcome::Expired => registry.peer_event(
-                    "qr2",
-                    peer,
-                    &format!(
-                        "heartbeat for a session whose deadline had already passed (instance \
-                         {}); nothing refreshed and the sweep removes it, and only an \
-                         answered challenge re-lists this host",
-                        crate::observe::hex(&instance_key)
-                    ),
-                ),
-                // The ordinary case for a host that is not admitted yet.
-                // Silent: a line here would land on every heartbeat of every
-                // pending host for as long as it failed to answer.
-                KeepaliveOutcome::UnknownInstance => {}
-            }
-
             let key = (peer, instance_key);
 
-            // A live generation keeps its challenge and its deadline, and
-            // takes the newer snapshot. This is the loss tolerance: a
-            // response already on the wire stays valid, and what it admits is
-            // whatever the host last told us.
-            //
-            // One table lookup, and the snapshot is moved into whichever arm
-            // takes it: the live one stores it, the absent one carries it on
-            // to open a generation with. Hence an enum rather than re-reading
-            // the table and asserting the entry is still there.
-            let next = match verify
-                .challenges
-                .entries
-                .get_mut(&key)
-                .filter(|pending| pending.deadline > now)
-            {
-                Some(pending) => {
-                    let since = now.saturating_duration_since(pending.last_sent);
-                    pending.snapshot = data;
-                    if since < MIN_CHALLENGE_INTERVAL {
-                        Next::Throttled(since)
-                    } else {
-                        pending.last_sent = now;
+            // Check scope activation and title conflict before touching the registry.
+            let next = {
+                let _lease = match verify.scope {
+                    Some(scope) => match scope.admit() {
+                        Ok(lease) => Some(lease),
+                        Err(_) => return (true, None),
+                    },
+                    None => None,
+                };
+                let decision = match verify
+                    .challenges
+                    .entries
+                    .get_mut(&key)
+                    .filter(|pending| pending.is_live(now))
+                {
+                    Some(pending)
+                        if !pending.title.eq_ignore_ascii_case(verify.title.game_name()) =>
+                    {
+                        Next::Conflict(pending.title.clone())
+                    }
+                    Some(pending)
+                        if verify.scope.is_some_and(|scope| {
+                            pending
+                                .scope
+                                .as_ref()
+                                .is_none_or(|held| held.id() != scope.id())
+                        }) =>
+                    {
+                        Next::Open
+                    }
+                    Some(pending) => {
+                        pending.snapshot =
+                            session_data_from(peer, &keys, |key| registry.registered_key(key));
+                        log_session_state(registry, peer, &pending.snapshot);
                         Next::Retransmit {
                             challenge: pending.challenge.clone(),
                             deadline: pending.deadline,
+                            key_count: pending.snapshot.key_count(),
                         }
                     }
+                    None => Next::Open,
+                };
+                if !matches!(decision, Next::Conflict(_))
+                    && registry.live_source(&id, peer, now) != LiveSource::OtherSource
+                {
+                    match registry.refresh(id, now) {
+                        KeepaliveOutcome::Refreshed => registry.peer_event(
+                            "qr2",
+                            peer,
+                            &format!(
+                                "heartbeat: session deadline refreshed (instance {}); what is listed \
+                                 is unchanged, since only an answered challenge admits a snapshot",
+                                crate::observe::hex(&instance_key)
+                            ),
+                        ),
+                        KeepaliveOutcome::Expired => registry.peer_event(
+                            "qr2",
+                            peer,
+                            &format!(
+                                "heartbeat for a session whose deadline had already passed (instance \
+                                 {}); nothing refreshed and the sweep removes it, and only an \
+                                 answered challenge re-lists this host",
+                                crate::observe::hex(&instance_key)
+                            ),
+                        ),
+                        KeepaliveOutcome::UnknownInstance => {}
+                    }
                 }
-                None => Next::Open(data),
+                decision
             };
 
-            let challenge = match next {
-                Next::Throttled(since) => {
+            let (challenge, key_count) = match next {
+                Next::Conflict(other) => {
                     registry.peer_event(
                         "qr2",
                         peer,
                         &format!(
-                            "heartbeat retained ({key_count} keys); outstanding challenge not \
-                             retransmitted, {}ms since the last one is under the {}ms minimum",
-                            since.as_millis(),
-                            MIN_CHALLENGE_INTERVAL.as_millis()
+                            "heartbeat refused: a live pending registration for this source \
+                             socket and instance belongs to title {other:?}"
                         ),
                     );
-                    return true;
+                    return (true, None);
                 }
                 Next::Retransmit {
                     challenge,
                     deadline,
+                    key_count,
                 } => {
                     registry.peer_event(
                         "qr2",
@@ -569,35 +717,27 @@ fn dispatch(
                             deadline.saturating_duration_since(now).as_millis()
                         ),
                     );
-                    challenge
+                    (challenge, key_count)
                 }
-                Next::Open(data) => {
-                    // Expired entries first, so a table that is full only of
-                    // dead generations does not refuse a live host.
-                    for (stale_peer, stale_key) in verify.challenges.sweep(now) {
-                        registry.peer_event(
-                            "qr2",
-                            stale_peer,
-                            &format!(
-                                "pending registration for instance {} expired unanswered; \
-                                 nothing was listed",
-                                crate::observe::hex(&stale_key)
-                            ),
-                        );
+                Next::Open => {
+                    // Discard expired generations periodically rather than
+                    // scanning the full table on every new heartbeat, logging
+                    // only entries belonging to this title so sibling titles
+                    // never leak into another observer.
+                    for ((stale_peer, stale_key), stale_title) in verify.challenges.sweep_if_due(now)
+                    {
+                        if stale_title.eq_ignore_ascii_case(verify.title.game_name()) {
+                            registry.peer_event(
+                                "qr2",
+                                stale_peer,
+                                &format!(
+                                    "pending registration for instance {} expired unanswered; \
+                                     nothing was listed",
+                                    crate::observe::hex(&stale_key)
+                                ),
+                            );
+                        }
                     }
-                    if verify.challenges.len() >= MAX_PENDING {
-                        registry.peer_event(
-                            "qr2",
-                            peer,
-                            &format!(
-                                "heartbeat refused: {MAX_PENDING} pending registrations are \
-                                 already outstanding, which is the ceiling; refusing a new one \
-                                 rather than evicting a host mid-verification"
-                            ),
-                        );
-                        return true;
-                    }
-
                     let mut nonce = [0u8; NONCE_BYTES];
                     if let Err(error) = registry.fill_random(&mut nonce) {
                         // No fallback to the nonce-free challenge. A
@@ -614,7 +754,7 @@ fn dispatch(
                                  challenge, host will retry"
                             ),
                         );
-                        return true;
+                        return (true, None);
                     }
                     let challenge = match qr2::challenge_string(
                         &crate::observe::hex(&nonce),
@@ -629,19 +769,35 @@ fn dispatch(
                                 peer,
                                 &format!("heartbeat refused: cannot build a challenge: {error}"),
                             );
-                            return true;
+                            return (true, None);
                         }
                     };
-                    verify.challenges.entries.insert(
-                        key,
-                        Pending {
-                            title: verify.title.game_name().to_owned(),
-                            challenge: challenge.clone(),
-                            deadline: now + CHALLENGE_TTL,
-                            last_sent: now,
-                            snapshot: data,
-                        },
-                    );
+                    if verify.scope.is_some_and(|scope| !scope.is_active()) {
+                        return (true, None);
+                    }
+                    let snapshot =
+                        session_data_from(peer, &keys, |key| registry.registered_key(key));
+                    let key_count = snapshot.key_count();
+                    log_session_state(registry, peer, &snapshot);
+                    {
+                        let _lease = match verify.scope {
+                            Some(scope) => match scope.admit() {
+                                Ok(lease) => Some(lease),
+                                Err(_) => return (true, None),
+                            },
+                            None => None,
+                        };
+                        verify.challenges.entries.insert(
+                            key,
+                            Pending {
+                                title: verify.title.game_name().to_owned(),
+                                challenge: challenge.clone(),
+                                deadline: now + CHALLENGE_TTL,
+                                snapshot,
+                                scope: verify.scope.cloned(),
+                            },
+                        );
+                    }
                     registry.peer_event(
                         "qr2",
                         peer,
@@ -653,7 +809,7 @@ fn dispatch(
                             CHALLENGE_TTL.as_secs()
                         ),
                     );
-                    challenge
+                    (challenge, key_count)
                 }
             };
 
@@ -665,77 +821,45 @@ fn dispatch(
                         peer,
                         &format!("challenge could not be framed: {error}"),
                     );
-                    return true;
+                    return (true, None);
                 }
             };
-            send_challenge(socket, peer, registry, &packet, key_count, "pending");
-            true
+            (
+                true,
+                Some(OutgoingReply::Challenge {
+                    packet,
+                    key_count,
+                    policy: "pending",
+                }),
+            )
         }
 
         HostPacket::Keepalive { instance_key } => {
+            let now = Instant::now();
             let id = SessionId::new(peer, instance_key);
-            // The instance key goes on every line below. A host's keepalives
-            // and its heartbeats can disagree about it — it changes when the
-            // game re-initialises its QR2 object — so without it a keepalive
-            // for an instance no session holds cannot be attributed to a
-            // swept session or to a new one, which is the question the
-            // deployment logs leave open. The source socket is already in
-            // `peer`, which every observer receives, so it is not repeated
-            // here.
             let trace = format!("instance {}", crate::observe::hex(&instance_key));
-            let outcome = registry.keepalive(id, Instant::now());
+            let outcome = if registry.live_source(&id, peer, now) == LiveSource::OtherSource {
+                KeepaliveOutcome::UnknownInstance
+            } else {
+                registry.keepalive(id, now)
+            };
             match outcome {
-                // Keepalives refresh an admitted session under the existing
-                // rules and are not re-authenticated. That preserves current
-                // liveness semantics deliberately: a challenge is an
-                // admission step, not a per-packet credential check. The
-                // refresh has already happened here; [`send_keepalive`]
-                // answers it and records both in one line.
                 KeepaliveOutcome::Refreshed => {
-                    send_keepalive(socket, peer, registry, instance_key, &trace)
+                    let packet = qr2::master_packet(qr2::packet_type::KEEPALIVE, instance_key, &[]);
+                    (true, Some(OutgoingReply::Keepalive { packet, trace }))
                 }
-                // The deadline had already passed, so there was nothing to
-                // refresh and nothing to answer. Answering would reset the
-                // host's own retry counter (`qr2.c:1479`) on behalf of a
-                // session that is not listed, which is the one thing that
-                // would make the host stop reporting the problem.
-                KeepaliveOutcome::Expired => registry.peer_event(
-                    "qr2",
-                    peer,
-                    &format!(
-                        "keepalive for a session whose deadline had already passed; nothing \
-                         refreshed and nothing sent, the sweep removes it ({trace})"
-                    ),
-                ),
-                // Nothing is created: a keepalive carries no session data, so
-                // there would be nothing truthful to list.
-                //
-                // **A keepalive cannot restore a session, and a full
-                // heartbeat can.** The host keeps announcing on its own: the
-                // SDK sends a heartbeat every `HB_TIME` (60s) and a keepalive
-                // every `KA_TIME` (20s) for as long as its record is public,
-                // independently of the retry counter, which only drives the
-                // faster `FIRST_HB_TIME` burst before a listing is confirmed
-                // (`qr2.c:504-531`). So the next heartbeat re-registers the
-                // host with metadata that was actually announced, and this
-                // path only has to not lie in the meantime.
-                //
-                // Two better recoveries exist on paper and neither is
-                // implemented here. Reconstructing a session from the last
-                // heartbeat we held would list unvalidated, possibly stale
-                // metadata. A `PACKET_ADDERROR` (`0x04`) would tell the host
-                // its listing is gone, and the SDK's own handling is known —
-                // it sets `listed_state = -1`, fires `adderror_callback`
-                // once, and keeps heartbeating (`qr2.c:1576-1600`) — but what
-                // *this title's* callback does with that code is not read
-                // yet, and it is reachable enough to end hosting or raise a
-                // dialog. Read that callback before sending one.
+                KeepaliveOutcome::Expired => {
+                    registry.peer_event(
+                        "qr2",
+                        peer,
+                        &format!(
+                            "keepalive for a session whose deadline had already passed; nothing \
+                             refreshed and nothing sent, the sweep removes it ({trace})"
+                        ),
+                    );
+                    (true, None)
+                }
                 KeepaliveOutcome::UnknownInstance => {
-                    // A pending-only host is the other way this happens, and
-                    // it must stay a no-op: promoting here would list a
-                    // session on a packet carrying no data and no response,
-                    // and extending the deadline would let a host hold a
-                    // generation open without ever answering.
                     let pending = verify.as_ref().is_some_and(|verify| {
                         verify
                             .challenges
@@ -758,9 +882,9 @@ fn dispatch(
                             )
                         },
                     );
+                    (true, None)
                 }
             }
-            true
         }
 
         HostPacket::ClientMessageAck {
@@ -769,15 +893,6 @@ fn dispatch(
         } => {
             let id = SessionId::new(peer, instance_key);
             let state = registry.availability(&id, Instant::now());
-            // The one acknowledgement in this protocol that says a relayed
-            // message arrived, and therefore the only evidence a host was
-            // actually told to begin negotiating. The host sends it for every
-            // copy it accepts, duplicates included, so more than one for a
-            // message id is a resend being answered rather than an anomaly.
-            //
-            // It affects an outstanding relay and nothing else: it cannot
-            // open, promote or extend a pending registration, and a host with
-            // no relay outstanding has nothing for it to acknowledge.
             registry.peer_event(
                 "qr2",
                 peer,
@@ -792,7 +907,7 @@ fn dispatch(
                     }
                 ),
             );
-            true
+            (true, None)
         }
 
         HostPacket::Reply {
@@ -809,12 +924,6 @@ fn dispatch(
                     "host replied to type {packet_type:#04x} with {} payload bytes{}; \
                      session is {}",
                     payload.len(),
-                    // Said on the line that records the reply rather than on
-                    // a line of its own. A policy statement is startup
-                    // information — the capability trace carries it — and
-                    // this arm runs on every heartbeat's response, so its own
-                    // event repeated one more unactionable line per exchange
-                    // for the whole life of a host.
                     if packet_type == qr2::packet_type::CHALLENGE && verify.is_none() {
                         ", which this entry point records and does not check"
                     } else {
@@ -826,10 +935,6 @@ fn dispatch(
                     }
                 ),
             );
-            // A relayed client message is answered with its own type,
-            // CLIENT_MESSAGE_ACK, which parses to its own variant above. The
-            // SDK has no branch that echoes 0x06 back, so one arriving is
-            // something this project has not read and is worth saying so.
             if packet_type == qr2::packet_type::CLIENT_MESSAGE {
                 registry.peer_event(
                     "qr2",
@@ -843,21 +948,15 @@ fn dispatch(
                     ),
                 );
             }
-            // The bytes, not just the length. A challenge reply was read
-            // statically as carrying no payload at all, and a real host sent
-            // 21 bytes — so what is in there has to be on the record.
             if !payload.is_empty() {
                 registry.bytes("qr2", peer, "host reply payload", payload, 512);
             }
-            // Only the verifying path has anything to do here. The
-            // unverified one already said so on the reply line above, which
-            // costs no extra line per exchange.
             if packet_type == qr2::packet_type::CHALLENGE
                 && let Some(verify) = verify.as_mut()
             {
                 admit(peer, instance_key, payload, registry, verify);
             }
-            true
+            (true, None)
         }
     }
 }
@@ -895,10 +994,20 @@ fn admit(
         return;
     };
 
+    // Check scope generation identity as well as title.
+    if verify.scope.is_some_and(|scope| {
+        pending
+            .scope
+            .as_ref()
+            .is_none_or(|held| held.id() != scope.id())
+    }) {
+        return;
+    }
+
     // The title is checked as well as the response. A generation opened for
     // one title must not be admitted against another's secret, which is what
     // would let two titles sharing a source and instance key cross over.
-    if pending.title != verify.title.game_name() {
+    if !pending.title.eq_ignore_ascii_case(verify.title.game_name()) {
         registry.peer_event(
             "qr2",
             peer,
@@ -927,17 +1036,28 @@ fn admit(
         return;
     }
 
-    // Matched. Consume the generation so this response cannot admit a later
-    // one, then list what the host last told us.
+    let _lease = match verify.scope {
+        Some(scope) => match scope.admit() {
+            Ok(lease) => Some(lease),
+            Err(_) => return,
+        },
+        None => None,
+    };
     let Some(pending) = verify.challenges.consume(key) else {
         return;
     };
-    let key_count = pending.snapshot.keys.len();
-    registry.heartbeat(
-        SessionId::new(peer, instance_key),
-        pending.snapshot,
-        Instant::now(),
-    );
+    let id = SessionId::new(peer, instance_key);
+    let admit_now = Instant::now();
+    if registry.live_source(&id, peer, admit_now) == LiveSource::OtherSource {
+        registry.peer_event(
+            "qr2",
+            peer,
+            "challenge response refused: another live source socket already owns this instance key",
+        );
+        return;
+    }
+    let key_count = pending.snapshot.key_count();
+    registry.heartbeat(id, pending.snapshot, admit_now);
     registry.peer_event(
         "qr2",
         peer,
@@ -950,104 +1070,15 @@ fn admit(
     );
 }
 
-/// Put a challenge on the wire and say what happened.
-fn send_challenge(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    registry: &SharedRegistry,
-    packet: &[u8],
-    key_count: usize,
-    policy: &str,
-) {
-    match socket.send_to(packet, peer) {
-        Ok(_) => registry.peer_event(
-            "qr2",
-            peer,
-            &format!(
-                "challenge sent ({policy}, {key_count} keys; public {}:{})",
-                peer.ip(),
-                peer.port()
-            ),
-        ),
-        Err(error) => registry.peer_event(
-            "qr2",
-            peer,
-            &format!("challenge could not be sent, host will retry: {error}"),
-        ),
-    }
-}
-
-/// Answer a live host's keepalive with a master-to-host keepalive.
-///
-/// `FE FD 08` and the host's own four-byte instance key, unchanged: the seven
-/// bytes of [`qr2::MASTER_HEADER_LEN`] and no payload. The SDK dispatches this
-/// type to a bare `return` without reading past the header or even checking
-/// the key (`qr2.c:1624`), so there is nothing truthful to add; seven bytes is
-/// also the shortest datagram it will look at at all (`qr2.c:1434`), so
-/// nothing shorter would do.
-///
-/// **What this buys, precisely.** The session's deadline was already refreshed
-/// before this is called, so the reply changes nothing about what is listed.
-/// Its one effect is on the host: any inbound packet carrying the magic clears
-/// `listed_state` (`qr2.c:1479`), the counter whose fourth unanswered
-/// heartbeat raises "No challenge value was received from the master server"
-/// on the console. A host whose keepalives reach us keeps being
-/// told it is known even across a run of lost challenges, which is what the
-/// SDK's own note on the type — "just used to tell us the server knows about
-/// us" — says the packet is for. It is deliberately **not** sent for a session
-/// that is expired, unknown or pending-only: for those the silence is the
-/// honest answer and the host's error path is the correct outcome.
-///
-/// A failed send is distinguishable in the log and does not disturb the
-/// refresh that already happened: the host re-sends every `KA_TIME`
-/// regardless.
-///
-/// This emits the refresh's **only** log line, carrying the send outcome with
-/// it, rather than a second line per packet: a host sends one of these every
-/// `KA_TIME` for as long as it hosts, and a line each for the refresh and the
-/// answer would double the busiest category in a deployment's log for no new
-/// information. Both outcomes keep the `keepalive: session deadline refreshed`
-/// wording the refresh has always been recorded under, so an existing search
-/// for it still matches.
-fn send_keepalive(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    registry: &SharedRegistry,
-    instance_key: InstanceKey,
-    trace: &str,
-) {
-    let packet = qr2::master_packet(qr2::packet_type::KEEPALIVE, instance_key, &[]);
-    match socket.send_to(&packet, peer) {
-        Ok(_) => registry.peer_event(
-            "qr2",
-            peer,
-            &format!(
-                "keepalive: session deadline refreshed and answered ({} bytes; {trace})",
-                packet.len()
-            ),
-        ),
-        Err(error) => registry.peer_event(
-            "qr2",
-            peer,
-            &format!(
-                "keepalive: session deadline refreshed but the answer could not be sent, the \
-                 host will re-send: {error} ({trace})"
-            ),
-        ),
-    }
-}
-
 /// Check a heartbeat's `gamename` against the title this route serves.
 ///
-/// Refuses the same three ways multi-title routing does, so the two entry
-/// points agree on what a heartbeat has to say about itself: no name, two
-/// names, or a name this route does not serve.
-fn selected_title(data: &SessionData, title: &DiscoveryTitle) -> Result<(), String> {
-    let mut names = data
-        .keys
-        .iter()
+/// Uses the first name, just like multi-title routing. Trailing empty metadata
+/// fields are allowed, and a second nonempty name is refused.
+fn selected_title(keys: &qr2::KeyBlock<'_>, title: &DiscoveryTitle) -> Result<(), String> {
+    let mut names = keys
+        .pairs()
         .filter(|(key, _)| key.eq_ignore_ascii_case("gamename"))
-        .map(|(_, value)| value.as_str());
+        .map(|(_, value)| value);
     let Some(name) = names.next() else {
         return Err(format!(
             "no gamename to check against the configured title {:?}; a verified listener will \
@@ -1055,8 +1086,8 @@ fn selected_title(data: &SessionData, title: &DiscoveryTitle) -> Result<(), Stri
             title.game_name()
         ));
     };
-    if names.next().is_some() {
-        return Err("heartbeat carries more than one gamename".to_owned());
+    if names.any(|value| !value.is_empty()) {
+        return Err("heartbeat carries a second nonempty gamename".to_owned());
     }
     if !name.eq_ignore_ascii_case(title.game_name()) {
         return Err(format!(
@@ -1067,37 +1098,167 @@ fn selected_title(data: &SessionData, title: &DiscoveryTitle) -> Result<(), Stri
     Ok(())
 }
 
-/// Turn a heartbeat's key block into what the registry stores.
-fn session_data_from(peer: SocketAddr, keys: &qr2::KeyBlock<'_>) -> SessionData {
-    let pairs: Vec<(String, String)> = keys
-        .pairs()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-    // Read the routing fields out of the collected pairs: `KeyBlock::get`
-    // re-splits the block and re-validates its UTF-8 from the start on every
-    // call, and a heartbeat needs four of them.
-    let field = |wanted: &str| {
-        pairs
-            .iter()
-            .find(|(key, _)| key == wanted)
-            .map(|(_, value)| value.as_str())
-    };
+fn log_session_state(registry: &SharedRegistry, peer: SocketAddr, data: &SessionData) {
+    let mut state_line = String::from("session state: ");
+    let mut first = true;
+    data.for_each_field(|key, value| {
+        if !first {
+            state_line.push(' ');
+        }
+        first = false;
+        let _ = std::fmt::Write::write_fmt(&mut state_line, format_args!("{key}={value}"));
+    });
+    registry.peer_event("qr2", peer, &state_line);
+}
+
+/// Turn a heartbeat's key block into typed baseline fields plus registered
+/// custom keys (`qr2_register_key`). Unregistered non-baseline keys are ignored.
+fn session_data_from(
+    peer: SocketAddr,
+    keys: &qr2::KeyBlock<'_>,
+    mut resolve_custom_key: impl FnMut(&str) -> Option<Arc<str>>,
+) -> SessionData {
+    let mut baseline = qr2::BaselineKeys::default();
+    let mut custom = HashMap::new();
+    for (key, value) in keys.pairs() {
+        if baseline.set_if_absent(key, value) {
+            continue;
+        }
+        if !custom.contains_key(key)
+            && let Some(registered) = resolve_custom_key(key)
+        {
+            custom.insert(registered, qr2::FieldValue::parse(value));
+        }
+    }
+    let local_port = baseline.localport.filter(|&port| port != 0);
     // In preference order, because a console sends only some of these: the
     // attempt-6 heartbeats had `hostport` and `localport` and no `publicport`
     // whatsoever.
-    let advertised_port = ["publicport", "hostport", "localport"]
-        .iter()
-        .find_map(|key| field(key).and_then(|value| value.parse().ok()))
+    let advertised_port = baseline
+        .publicport
+        .filter(|&port| port != 0)
+        .or_else(|| baseline.hostport.filter(|&port| port != 0))
+        .or(local_port)
         .unwrap_or(0);
-    let local_port = field("localport").and_then(|value| value.parse().ok());
-    let natneg = field("natneg") == Some("1");
     SessionData {
         preferences: (),
         source: peer,
         advertised_port,
         local_port,
-        natneg,
-        keys: pairs,
+        natneg: baseline.natneg.unwrap_or(false),
+        baseline,
+        custom,
+    }
+}
+
+#[cfg(test)]
+mod test_util {
+    use super::*;
+
+    pub const SECRET: &str = "HA6zkS";
+    pub const TITLE: &str = "alpha";
+
+    pub fn title() -> DiscoveryTitle {
+        DiscoveryTitle::new(TITLE, SECRET).unwrap()
+    }
+
+    pub struct Wire {
+        pub master: UdpSocket,
+        pub host: UdpSocket,
+        pub peer: SocketAddr,
+    }
+
+    impl Wire {
+        pub fn new() -> Self {
+            let master = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+            host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let peer = host.local_addr().unwrap();
+            Self { master, host, peer }
+        }
+
+        pub fn unsendable() -> Self {
+            let master = UdpSocket::bind("[::1]:0").unwrap();
+            let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+            host.set_read_timeout(Some(Duration::from_millis(150)))
+                .unwrap();
+            let peer = host.local_addr().unwrap();
+            Self { master, host, peer }
+        }
+
+        pub fn next(&self) -> Option<(Vec<u8>, SocketAddr)> {
+            let mut buffer = [0u8; 2048];
+            let (length, from) = self.host.recv_from(&mut buffer).ok()?;
+            Some((buffer[..length].to_vec(), from))
+        }
+
+        pub fn challenge_sent(&self) -> Option<String> {
+            let (packet, _) = self.next()?;
+            assert_eq!(&packet[..2], &qr2::MASTER_MAGIC, "not a master packet");
+            assert_eq!(packet[2], qr2::packet_type::CHALLENGE);
+            assert_eq!(
+                *packet.last().unwrap(),
+                0,
+                "a host refuses a challenge that is not NUL-terminated"
+            );
+            Some(String::from_utf8(packet[qr2::MASTER_HEADER_LEN..packet.len() - 1].to_vec()).unwrap())
+        }
+
+        pub fn drain_challenge(&self) {
+            self.challenge_sent().expect("a heartbeat is answered");
+        }
+
+        pub fn assert_silent(&self) {
+            self.host
+                .set_read_timeout(Some(Duration::from_millis(150)))
+                .unwrap();
+            let received = self.next();
+            self.host
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(
+                received.is_none(),
+                "expected silence, got {:02x?}",
+                received.unwrap().0
+            );
+        }
+    }
+
+    pub fn heartbeat_with(instance: InstanceKey, name: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut packet = vec![qr2::packet_type::HEARTBEAT];
+        packet.extend_from_slice(&instance);
+        packet.extend_from_slice(b"gamename\0");
+        packet.extend_from_slice(name.as_bytes());
+        packet.push(0);
+        for (key, value) in extra {
+            packet.extend_from_slice(key.as_bytes());
+            packet.push(0);
+            packet.extend_from_slice(value.as_bytes());
+            packet.push(0);
+        }
+        packet.push(0);
+        packet
+    }
+
+    pub fn keepalive_packet(instance: InstanceKey) -> Vec<u8> {
+        let mut packet = vec![qr2::packet_type::KEEPALIVE];
+        packet.extend_from_slice(&instance);
+        packet
+    }
+
+    pub fn response_packet(instance: InstanceKey, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![qr2::packet_type::CHALLENGE];
+        packet.extend_from_slice(&instance);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    pub fn answer_payload(secret: &str, challenge: &str) -> Vec<u8> {
+        let mut payload = qr2::challenge_response(secret, challenge)
+            .unwrap()
+            .into_bytes();
+        payload.push(0);
+        payload
     }
 }
 

@@ -44,7 +44,7 @@ fn parses_the_preauthenticated_login() {
     assert_eq!(parsed.partner_id, Some(33));
     assert_eq!(parsed.product_id, Some(11777));
     assert_eq!(parsed.namespace_id, Some(40));
-    assert_eq!(parsed.game_name.as_deref(), Some("samplegamex"));
+    assert_eq!(parsed.game_name, Some("samplegamex"));
     assert_eq!(parsed.port, Some(0));
 }
 
@@ -315,5 +315,154 @@ fn duplicate_title_selectors_do_not_silently_choose_the_first() {
         };
         let message = format!("{base}{fields}\\final\\");
         assert_eq!(parse_login(&message), Err(GpError::InvalidField(key)));
+    }
+    // Unterminated, trailing-garbage, or coalesced frames are refused.
+    assert_eq!(command_of("\\ka\\"), Err(GpError::NotDelimited));
+    assert_eq!(
+        command_of("\\ka\\\\final\\extra\\1"),
+        Err(GpError::NotDelimited)
+    );
+    assert_eq!(
+        parse_login("\\login\\\\challenge\\a\\authtoken\\t\\final\\\\gamename\\evil\\final\\"),
+        Err(GpError::NotDelimited)
+    );
+    // Missing getprofile field reports MissingField; leading '+' is refused.
+    assert_eq!(
+        parse_get_profile("\\getprofile\\\\sesskey\\12\\id\\7\\final\\"),
+        Err(GpError::MissingField("profileid"))
+    );
+    assert_eq!(
+        parse_get_profile("\\getprofile\\\\sesskey\\12\\profileid\\+1\\id\\7\\final\\"),
+        Err(GpError::InvalidField("profileid"))
+    );
+    // Multi-byte UTF-8 error messages stay within 128 bytes.
+    let err = error_message(256, &"é".repeat(128));
+    let parsed = parse_fields(&err).unwrap();
+    assert!(value(&parsed, "errmsg").unwrap().len() <= 128);
+}
+
+#[test]
+fn frame_decoder_transitions_to_final_only_after_slash_boundary() {
+    // `"final"` inside field values (or command value) must never trigger Final;
+    // only `\final\` immediately following a pair-closing `Slash` ends the frame.
+    let with_final_values =
+        b"\\pi\\\\profileid\\1\\nick\\final\\uniquenick\\final\\sig\\\\id\\1\\final\\NEXT";
+    let expected_end = with_final_values.len() - b"NEXT".len();
+
+    // Feed in every chunk size from 1 byte up to the full buffer.
+    for chunk_size in [1, 2, 3, 5, 7, 13, with_final_values.len()] {
+        let mut decoder = FrameDecoder::new();
+        let mut total = 0;
+        let mut completed = None;
+        for chunk in with_final_values.chunks(chunk_size) {
+            match decoder.feed(chunk).unwrap() {
+                FrameStep::Incomplete => total += chunk.len(),
+                FrameStep::Complete(consumed) => {
+                    completed = Some(total + consumed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(completed, Some(expected_end), "chunk_size={chunk_size}");
+        assert!(decoder.is_final());
+        assert_eq!(decoder.bytes_read(), expected_end);
+        // Stepping past Final fails instead of accepting trailing bytes.
+        assert_eq!(decoder.step(b'\\'), Err(GpError::NotDelimited));
+    }
+
+    assert_eq!(find_message_end(with_final_values), Some(expected_end));
+    let parsed = parse_fields(
+        std::str::from_utf8(&with_final_values[..expected_end]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed.command, "pi");
+    assert_eq!(value(&parsed, "nick"), Some("final"));
+    assert_eq!(value(&parsed, "uniquenick"), Some("final"));
+    assert_eq!(value(&parsed, "id"), Some("1"));
+
+    // Keys sharing prefixes of `"final"` (`f`, `fi`, `fin`, `fina`, `finalscore`)
+    // and values equal to `"final"` parse intact.
+    let prefix_keys = "\\status\\final\\f\\1\\fi\\2\\fin\\3\\fina\\4\\finalscore\\5\\final\\";
+    let parsed = parse_fields(prefix_keys).unwrap();
+    assert_eq!(parsed.command, "status");
+    assert_eq!(value(&parsed, "f"), Some("1"));
+    assert_eq!(value(&parsed, "fi"), Some("2"));
+    assert_eq!(value(&parsed, "fin"), Some("3"));
+    assert_eq!(value(&parsed, "fina"), Some("4"));
+    assert_eq!(value(&parsed, "finalscore"), Some("5"));
+
+    // `\final\` in command or value position does not complete a frame.
+    assert_eq!(find_message_end(b"\\final\\"), None);
+    assert_eq!(find_message_end(b"\\login\\final\\"), None);
+    assert_eq!(find_message_end(b"\\login\\\\challenge\\final\\"), None);
+    assert_eq!(command_of("\\login\\final\\"), Err(GpError::OddFieldCount));
+    assert_eq!(command_of("\\\\final\\"), Err(GpError::OddFieldCount));
+}
+
+#[test]
+fn frame_decoder_fails_fast_and_latches_errors_until_reset() {
+    // Missing leading slash fails on byte 0.
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(decoder.step(b'x'), Err(GpError::NotDelimited));
+    // Error stays latched even on valid bytes until reset().
+    assert_eq!(decoder.feed(b"\\ka\\\\final\\"), Err(GpError::NotDelimited));
+    decoder.reset();
+    assert_eq!(
+        decoder.feed(b"\\ka\\\\final\\"),
+        Ok(FrameStep::Complete(11))
+    );
+
+    // Empty key (`\\` in Slash state) fails immediately.
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(decoder.feed(b"\\ka\\\\\\final\\"), Err(GpError::NotDelimited));
+
+    // Oversized frame fails on the exact MAX_MESSAGE_BYTES + 1 byte.
+    let mut decoder = FrameDecoder::new();
+    let mut prefix = vec![b'a'; MAX_MESSAGE_BYTES - 5];
+    let mut frame = Vec::with_capacity(MAX_MESSAGE_BYTES + 1);
+    frame.extend_from_slice(b"\\k\\\\a\\");
+    frame.append(&mut prefix);
+    assert_eq!(frame.len(), MAX_MESSAGE_BYTES + 1);
+    assert_eq!(decoder.feed(&frame), Err(GpError::MessageTooLong));
+}
+
+#[test]
+fn outbound_builders_cannot_emit_literal_final_field_values() {
+    for bad in ["final", "FINAL", "Final"] {
+        assert_eq!(
+            profile_info_response(1, 1, bad),
+            Err(GpError::InvalidField("nick"))
+        );
+        assert_eq!(
+            challenge_message(bad),
+            Err(GpError::InvalidField("challenge"))
+        );
+        let base = LoginSuccess {
+            sess_key: 1,
+            user_id: 2,
+            profile_id: 3,
+            unique_nick: bad,
+            login_ticket: "",
+            proof: "0123456789abcdef0123456789abcdef",
+        };
+        assert_eq!(login_response(&base), Err(GpError::InvalidField("uniquenick")));
+        assert_eq!(
+            login_response(&LoginSuccess {
+                unique_nick: "ok",
+                login_ticket: bad,
+                ..base
+            }),
+            Err(GpError::InvalidField("lt"))
+        );
+
+        let err = error_message(256, bad);
+        assert_eq!(find_message_end(err.as_bytes()), Some(err.len()));
+        assert!(!err[..err.len() - MESSAGE_END.len()].contains("\\final\\"));
+        assert!(command_of(&err).is_ok());
+
+        let scoped = profile_info_error(7, bad);
+        assert_eq!(find_message_end(scoped.as_bytes()), Some(scoped.len()));
+        assert!(!scoped[..scoped.len() - MESSAGE_END.len()].contains("\\final\\"));
+        assert!(command_of(&scoped).is_ok());
     }
 }

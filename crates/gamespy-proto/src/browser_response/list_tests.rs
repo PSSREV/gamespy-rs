@@ -292,3 +292,59 @@ fn an_empty_or_nul_key_name_is_refused() {
 fn the_message_port_is_refused_for_a_list() {
     assert!(list_payload([1, 1, 1, 1], MESSAGE_STRING_PORT, &REQUESTED, &[]).is_none());
 }
+
+#[test]
+fn list_payload_with_nat_encodes_flags_and_private_address_in_sdk_order() {
+    let values = values_for(7777);
+    let nat = EntryNat {
+        connect_negotiate: true,
+        private_ip: Some([192, 168, 1, 50]),
+        private_port: Some(6500),
+    };
+    let payload = list_payload_with_nat(
+        [203, 0, 113, 10],
+        6500,
+        &REQUESTED,
+        &[(
+            ListedServer {
+                address: [203, 0, 113, 20],
+                port: Some(7777),
+                values: &values,
+            },
+            nat,
+        )],
+    )
+    .unwrap();
+
+    // Must decode cleanly through the client-faithful walker (which parses 0x02 and 0x20 widths).
+    let decoded = decode_as_client(&payload);
+    assert_eq!(decoded.servers.len(), 1);
+    assert_eq!(decoded.servers[0].0, [203, 0, 113, 20]);
+    assert_eq!(decoded.servers[0].1[0], "7777");
+
+    // Verify exact field placement: flags, public ip, public port, private ip, private port.
+    let entry: usize = 6 + 1 + REQUESTED.iter().map(|key| 1 + key.len() + 1).sum::<usize>() + 1;
+    assert_eq!(
+        payload[entry],
+        ENTRY_HAS_KEYS
+            | ENTRY_HAS_PORT
+            | ENTRY_CONNECT_NEGOTIATE
+            | ENTRY_HAS_PRIVATE_IP
+            | ENTRY_HAS_PRIVATE_PORT
+    );
+    assert_eq!(&payload[entry + 1..entry + 5], &[203, 0, 113, 20]);
+    assert_eq!(&payload[entry + 5..entry + 7], &7777u16.to_be_bytes());
+    assert_eq!(&payload[entry + 7..entry + 11], &[192, 168, 1, 50]);
+    assert_eq!(&payload[entry + 11..entry + 13], &6500u16.to_be_bytes());
+
+    // A private port without a private IP sets neither 0x02 nor 0x20.
+    assert_eq!(
+        EntryNat {
+            connect_negotiate: true,
+            private_ip: None,
+            private_port: Some(6500),
+        }
+        .flags(),
+        ENTRY_CONNECT_NEGOTIATE
+    );
+}

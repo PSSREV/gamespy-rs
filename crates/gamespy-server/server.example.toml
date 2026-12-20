@@ -1,0 +1,44 @@
+# Copy to an ignored private directory and supply operator-owned key material.
+authority_pem = "authority.pem"
+bind = "127.0.0.1"
+# Optional private readiness output containing bound addresses and PID.
+ready_file = "daemon-ready.json"
+
+[http]
+# Dedicated plain-HTTP listener for general HTTP (port 80: SAKE, Competition,
+# inlined /motd/motd.asp routing) and reverse-proxy TLS-terminated HTTPS /
+# AuthService (port 443) traffic.
+# Keep on loopback or a private interface behind the mandatory reverse proxy
+# (see docs/reverse-proxy.md and deploy/nginx.conf.example).
+bind = "127.0.0.1:8080"
+
+[frontend_service]
+# Internal UDP/QUIC RPC endpoint for trusted frontend servers only.
+# Keep on loopback or an isolated private network; never expose publicly.
+bind = "127.0.0.1:31000"
+
+[frontend_service.tls]
+# Relative paths resolve against this configuration file. Restart after changes.
+# Frontends must explicitly trust the certificate/CA and validate server identity.
+certificate_chain_pem = "frontend-service-cert.pem"
+private_key_pem = "frontend-service-key.pem"
+# Access-key verification is UNIMPLEMENTED: Authenticate accepts any key, even empty.
+
+# Optional NAT negotiation settings. When omitted, binds a single UDP socket on
+# `<bind>:27901` with `max_negotiations = 4096` and `partner_wait_ms = 30000`.
+# For symmetric NAT port prediction and full NATify ERT reachability tests,
+# bind three distinct IPs on UDP 27901 plus an alternate port on the primary IP
+# (same IP, different port isolates Address-Restricted vs Port-Restricted NAT):
+# [natneg]
+# binds = ["192.0.2.1:27901", "192.0.2.2:27901", "192.0.2.3:27901", "192.0.2.1:27902"]
+# max_negotiations = 4096
+# partner_wait_ms = 30000
+
+# Optional explicit RemoteAuth issuer policy. Omitting this section disables
+# LoginRemoteAuth certificate issuance for all titles.
+# [remote_auth]
+# game_ids = [4543]
+# length = 0
+# version = 1
+# # Exactly 128 opaque bytes encoded as 256 hex characters.
+# server_data_hex = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"

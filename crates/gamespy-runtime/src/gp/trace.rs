@@ -41,24 +41,21 @@ fn structure(message: &str, prefix: &str) -> String {
     if message.len() > gp::MAX_MESSAGE_BYTES {
         return trace;
     }
+    const COMMANDS: &[&str] = &[
+        "login", "ka", "logout", "status", "getprofile", "bm", "addbuddy", "authadd", "delbuddy",
+        "getbuddy", "updatepro", "newprofile", "pinvite",
+    ];
+    const FIELDS: &[&str] = &[
+        "challenge", "authtoken", "response", "partnerid", "productid", "namespaceid",
+        "sdkrevision", "quiet", "port", "gamename", "user", "uniquenick", "id", "sesskey",
+        "profileid", "status", "statstring", "locstring", "to", "from", "msg", "reason", "sig",
+    ];
     let body = message.strip_suffix("\\final\\").unwrap_or(message);
     let mut parts = body.strip_prefix('\\').unwrap_or(body).split('\\');
-    let command = match parts.next() {
-        Some("login") => "login",
-        Some("ka") => "ka",
-        Some("logout") => "logout",
-        Some("status") => "status",
-        Some("getprofile") => "getprofile",
-        Some("bm") => "bm",
-        Some("addbuddy") => "addbuddy",
-        Some("authadd") => "authadd",
-        Some("delbuddy") => "delbuddy",
-        Some("getbuddy") => "getbuddy",
-        Some("updatepro") => "updatepro",
-        Some("newprofile") => "newprofile",
-        Some("pinvite") => "pinvite",
-        _ => "other",
-    };
+    let command = parts
+        .next()
+        .and_then(|cmd| COMMANDS.iter().copied().find(|&known| known == cmd))
+        .unwrap_or("other");
     let command_value = parts.next().unwrap_or_default();
     let _ = write!(
         trace,
@@ -78,32 +75,11 @@ fn structure(message: &str, prefix: &str) -> String {
         }
         count += 1;
         let value = parts.next();
-        let label = match key {
-            "challenge" => "challenge",
-            "authtoken" => "authtoken",
-            "response" => "response",
-            "partnerid" => "partnerid",
-            "productid" => "productid",
-            "namespaceid" => "namespaceid",
-            "sdkrevision" => "sdkrevision",
-            "quiet" => "quiet",
-            "port" => "port",
-            "gamename" => "gamename",
-            "user" => "user",
-            "uniquenick" => "uniquenick",
-            "id" => "id",
-            "sesskey" => "sesskey",
-            "profileid" => "profileid",
-            "status" => "status",
-            "statstring" => "statstring",
-            "locstring" => "locstring",
-            "to" => "to",
-            "from" => "from",
-            "msg" => "msg",
-            "reason" => "reason",
-            "sig" => "sig",
-            _ => "unknown",
-        };
+        let label = FIELDS
+            .iter()
+            .copied()
+            .find(|&known| known == key)
+            .unwrap_or("unknown");
         let _ = write!(
             trace,
             " field{count}={label}:bytes:{}:present:{}",

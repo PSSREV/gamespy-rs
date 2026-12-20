@@ -1,5 +1,5 @@
 //! Application-owned diagnostics. Startup events run on the caller; packet
-//! callbacks run on the service thread. All callbacks must return promptly. Raw datagrams are exposed only through the explicit bytes hook.
+//! callbacks run while the caller polls service/session futures. All callbacks must return promptly. Raw datagrams are exposed only through the explicit bytes hook.
 //!
 //! Observers and formatting helpers have no DNS endpoint. A callback's `service`
 //! argument is a diagnostic label, not a hostname; peer addresses are numeric.

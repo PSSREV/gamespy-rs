@@ -1,5 +1,6 @@
 //! Qr2.
 
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 /// The two bytes every master-to-host packet starts with.
@@ -47,7 +48,7 @@ pub mod packet_type {
     /// `PACKET_CLIENT_MESSAGE_ACK` in the SDK's `qr2.c`, which sends it for
     /// **every** client message whose instance key matches — including one it
     /// recognises as a duplicate and does not act on — carrying the instance
-    /// key and then the four-byte [`MessageId`] echoed back. It is the only
+    /// key and then the four-byte [`super::MessageId`] echoed back. It is the only
     /// signal a master gets that a relayed message arrived, which is what
     /// makes resending one safe and bounded.
     ///
@@ -238,7 +239,9 @@ impl<'a> KeyBlock<'a> {
         let mut parts = self.0.split(|byte| *byte == 0);
         loop {
             match parts.next() {
-                None => return Ok(()),
+                // `split` yields a trailing empty slice after a final NUL;
+                // reaching `None` here means the last value had no NUL terminator.
+                None => return Err(Qr2Error::DanglingKey),
                 // An empty key is the block terminator.
                 Some(b"") => return Ok(()),
                 Some(_) => {
@@ -247,6 +250,591 @@ impl<'a> KeyBlock<'a> {
                     }
                 }
             }
+        }
+    }
+}
+
+struct StackBuf {
+    bytes: [u8; 24],
+    len: usize,
+}
+
+impl StackBuf {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 24],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let src = text.as_bytes();
+        let end = self.len.checked_add(src.len()).ok_or(std::fmt::Error)?;
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(src);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn is_canonical_i64(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes == b"0" {
+        return true;
+    }
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    matches!(digits.first(), Some(b'1'..=b'9')) && digits.iter().all(u8::is_ascii_digit)
+}
+
+fn parse_wire_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Typed value for a QR2 field: stores empty values, canonical integers, and
+/// IPv4 addresses natively, falling back to `Box<str>` for arbitrary text while
+/// round-tripping wire text losslessly.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum FieldValue {
+    /// Empty string (`""`).
+    Empty,
+    /// Canonical base-10 signed 64-bit integer (no leading zeros, `+`, or `-0`).
+    Int(i64),
+    /// Canonical dotted IPv4 address.
+    Ipv4(Ipv4Addr),
+    /// Arbitrary UTF-8 string stored in an exact-fit allocation.
+    Text(Box<str>),
+}
+
+impl FieldValue {
+    /// Parse a wire value into its typed canonical representation.
+    pub fn parse(raw: &str) -> Self {
+        if raw.is_empty() {
+            return Self::Empty;
+        }
+        if is_canonical_i64(raw)
+            && let Ok(number) = raw.parse::<i64>()
+        {
+            return Self::Int(number);
+        }
+        if raw.len() <= 15
+            && raw.as_bytes().contains(&b'.')
+            && let Ok(ip) = raw.parse::<Ipv4Addr>()
+        {
+            return Self::Ipv4(ip);
+        }
+        Self::Text(raw.into())
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_u16(&self) -> Option<u16> {
+        self.as_i64().and_then(|value| u16::try_from(value).ok())
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Int(0) => Some(false),
+            Self::Int(1) => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn as_ipv4(&self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Ipv4(ip) => Some(*ip),
+            _ => None,
+        }
+    }
+
+    pub fn contains_nul(&self) -> bool {
+        match self {
+            Self::Empty | Self::Int(_) | Self::Ipv4(_) => false,
+            Self::Text(text) => text.as_bytes().contains(&0),
+        }
+    }
+
+    /// Borrow the exact wire representation without allocating on the heap.
+    pub fn with_wire_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        match self {
+            Self::Empty => f(""),
+            Self::Int(value) => {
+                let mut buf = StackBuf::new();
+                let _ = write!(&mut buf, "{value}");
+                f(buf.as_str())
+            }
+            Self::Ipv4(ip) => {
+                let mut buf = StackBuf::new();
+                let _ = write!(&mut buf, "{ip}");
+                f(buf.as_str())
+            }
+            Self::Text(text) => f(text),
+        }
+    }
+
+    pub fn wire_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Text(text) => text.len(),
+            Self::Int(_) | Self::Ipv4(_) => self.with_wire_str(str::len),
+        }
+    }
+
+    pub fn write_wire(&self, out: &mut Vec<u8>) {
+        self.with_wire_str(|text| out.extend_from_slice(text.as_bytes()));
+    }
+
+    pub fn eq_wire_str(&self, expected: &str) -> bool {
+        self.with_wire_str(|text| text == expected)
+    }
+
+    pub fn to_wire_string(&self) -> String {
+        self.with_wire_str(str::to_owned)
+    }
+}
+
+impl From<bool> for FieldValue {
+    fn from(value: bool) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<u8> for FieldValue {
+    fn from(value: u8) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<u16> for FieldValue {
+    fn from(value: u16) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<i32> for FieldValue {
+    fn from(value: i32) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<i64> for FieldValue {
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<Ipv4Addr> for FieldValue {
+    fn from(value: Ipv4Addr) -> Self {
+        Self::Ipv4(value)
+    }
+}
+
+impl From<&str> for FieldValue {
+    fn from(value: &str) -> Self {
+        Self::parse(value)
+    }
+}
+
+impl From<String> for FieldValue {
+    fn from(value: String) -> Self {
+        Self::parse(&value)
+    }
+}
+
+impl std::fmt::Display for FieldValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => Ok(()),
+            Self::Int(value) => write!(formatter, "{value}"),
+            Self::Ipv4(ip) => write!(formatter, "{ip}"),
+            Self::Text(text) => formatter.write_str(text),
+        }
+    }
+}
+
+impl std::fmt::Debug for FieldValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("Empty"),
+            Self::Int(value) => formatter.debug_tuple("Int").field(value).finish(),
+            Self::Ipv4(ip) => formatter.debug_tuple("Ipv4").field(ip).finish(),
+            Self::Text(text) => formatter.debug_tuple("Text").field(text).finish(),
+        }
+    }
+}
+
+/// Typed storage for standard GameSpy QR2 baseline keys (`qr2regkeys.h` and
+/// heartbeat transport keys).
+///
+/// Every baseline key is an explicit optional typed field rather than a
+/// heap-allocated string pair. Custom title keys declared with
+/// `qr2_register_key` belong in a separate per-title wildcard map.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct BaselineKeys {
+    pub hostname: Option<FieldValue>,
+    pub gamename: Option<FieldValue>,
+    pub gamever: Option<FieldValue>,
+    pub hostport: Option<u16>,
+    pub mapname: Option<FieldValue>,
+    pub gametype: Option<FieldValue>,
+    pub gamevariant: Option<FieldValue>,
+    pub numplayers: Option<u16>,
+    pub numteams: Option<u8>,
+    pub maxplayers: Option<u16>,
+    pub gamemode: Option<FieldValue>,
+    pub teamplay: Option<bool>,
+    pub fraglimit: Option<i32>,
+    pub teamfraglimit: Option<i32>,
+    pub timeelapsed: Option<i32>,
+    pub timelimit: Option<i32>,
+    pub roundtime: Option<i32>,
+    pub roundelapsed: Option<i32>,
+    pub password: Option<bool>,
+    pub groupid: Option<i32>,
+    pub country: Option<FieldValue>,
+    pub region: Option<i32>,
+    pub dedicated: Option<bool>,
+    pub localip0: Option<Ipv4Addr>,
+    pub localip1: Option<Ipv4Addr>,
+    pub localport: Option<u16>,
+    pub natneg: Option<bool>,
+    pub statechanged: Option<u8>,
+    pub publicip: Option<Ipv4Addr>,
+    pub publicport: Option<u16>,
+    pub hostip: Option<Ipv4Addr>,
+}
+
+impl BaselineKeys {
+    /// Whether `key` is a standard baseline QR2 key handled by [`BaselineKeys`].
+    pub fn is_baseline_key(key: &str) -> bool {
+        matches!(
+            key,
+            "hostname"
+                | "gamename"
+                | "gamever"
+                | "hostport"
+                | "mapname"
+                | "gametype"
+                | "gamevariant"
+                | "numplayers"
+                | "numteams"
+                | "maxplayers"
+                | "gamemode"
+                | "teamplay"
+                | "fraglimit"
+                | "teamfraglimit"
+                | "timeelapsed"
+                | "timelimit"
+                | "roundtime"
+                | "roundelapsed"
+                | "password"
+                | "groupid"
+                | "country"
+                | "region"
+                | "dedicated"
+                | "localip0"
+                | "localip1"
+                | "localport"
+                | "natneg"
+                | "statechanged"
+                | "publicip"
+                | "publicport"
+                | "hostip"
+        )
+    }
+
+    /// Set a baseline key from its wire text, overwriting any prior value.
+    /// Returns `true` if `key` is a baseline key (even if the value did not
+    /// parse into the field's type), and `false` if `key` is not a baseline key.
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
+        self.assign(key, value, true)
+    }
+
+    /// Set a baseline key from its wire text only if that field is currently
+    /// unset (`None`), preserving first-key-wins heartbeat semantics.
+    /// Returns `true` if `key` is a baseline key, and `false` otherwise.
+    pub fn set_if_absent(&mut self, key: &str, value: &str) -> bool {
+        self.assign(key, value, false)
+    }
+
+    fn assign(&mut self, key: &str, value: &str, overwrite: bool) -> bool {
+        fn put<T>(slot: &mut Option<T>, parsed: Option<T>, overwrite: bool) {
+            if overwrite || slot.is_none() {
+                *slot = parsed;
+            }
+        }
+        match key {
+            "hostname" => put(&mut self.hostname, Some(FieldValue::parse(value)), overwrite),
+            "gamename" => put(&mut self.gamename, Some(FieldValue::parse(value)), overwrite),
+            "gamever" => put(&mut self.gamever, Some(FieldValue::parse(value)), overwrite),
+            "hostport" => put(&mut self.hostport, value.parse::<u16>().ok(), overwrite),
+            "mapname" => put(&mut self.mapname, Some(FieldValue::parse(value)), overwrite),
+            "gametype" => put(&mut self.gametype, Some(FieldValue::parse(value)), overwrite),
+            "gamevariant" => put(&mut self.gamevariant, Some(FieldValue::parse(value)), overwrite),
+            "numplayers" => put(&mut self.numplayers, value.parse::<u16>().ok(), overwrite),
+            "numteams" => put(&mut self.numteams, value.parse::<u8>().ok(), overwrite),
+            "maxplayers" => put(&mut self.maxplayers, value.parse::<u16>().ok(), overwrite),
+            "gamemode" => put(&mut self.gamemode, Some(FieldValue::parse(value)), overwrite),
+            "teamplay" => put(&mut self.teamplay, parse_wire_bool(value), overwrite),
+            "fraglimit" => put(&mut self.fraglimit, value.parse::<i32>().ok(), overwrite),
+            "teamfraglimit" => put(&mut self.teamfraglimit, value.parse::<i32>().ok(), overwrite),
+            "timeelapsed" => put(&mut self.timeelapsed, value.parse::<i32>().ok(), overwrite),
+            "timelimit" => put(&mut self.timelimit, value.parse::<i32>().ok(), overwrite),
+            "roundtime" => put(&mut self.roundtime, value.parse::<i32>().ok(), overwrite),
+            "roundelapsed" => put(&mut self.roundelapsed, value.parse::<i32>().ok(), overwrite),
+            "password" => put(&mut self.password, parse_wire_bool(value), overwrite),
+            "groupid" => put(&mut self.groupid, value.parse::<i32>().ok(), overwrite),
+            "country" => put(&mut self.country, Some(FieldValue::parse(value)), overwrite),
+            "region" => put(&mut self.region, value.parse::<i32>().ok(), overwrite),
+            "dedicated" => put(&mut self.dedicated, parse_wire_bool(value), overwrite),
+            "localip0" => put(&mut self.localip0, value.parse::<Ipv4Addr>().ok(), overwrite),
+            "localip1" => put(&mut self.localip1, value.parse::<Ipv4Addr>().ok(), overwrite),
+            "localport" => put(&mut self.localport, value.parse::<u16>().ok(), overwrite),
+            "natneg" => put(&mut self.natneg, parse_wire_bool(value), overwrite),
+            "statechanged" => put(&mut self.statechanged, value.parse::<u8>().ok(), overwrite),
+            "publicip" => put(&mut self.publicip, value.parse::<Ipv4Addr>().ok(), overwrite),
+            "publicport" => put(&mut self.publicport, value.parse::<u16>().ok(), overwrite),
+            "hostip" => put(&mut self.hostip, value.parse::<Ipv4Addr>().ok(), overwrite),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Look up one baseline key as a [`FieldValue`].
+    pub fn get(&self, key: &str) -> Option<FieldValue> {
+        self.with_value(key, Clone::clone)
+    }
+
+    /// Inspect one baseline key as a borrowed [`FieldValue`] without cloning
+    /// heap text.
+    pub fn with_value<R>(&self, key: &str, f: impl FnOnce(&FieldValue) -> R) -> Option<R> {
+        match key {
+            "hostname" => self.hostname.as_ref().map(f),
+            "gamename" => self.gamename.as_ref().map(f),
+            "gamever" => self.gamever.as_ref().map(f),
+            "hostport" => self.hostport.map(|v| f(&FieldValue::from(v))),
+            "mapname" => self.mapname.as_ref().map(f),
+            "gametype" => self.gametype.as_ref().map(f),
+            "gamevariant" => self.gamevariant.as_ref().map(f),
+            "numplayers" => self.numplayers.map(|v| f(&FieldValue::from(v))),
+            "numteams" => self.numteams.map(|v| f(&FieldValue::from(v))),
+            "maxplayers" => self.maxplayers.map(|v| f(&FieldValue::from(v))),
+            "gamemode" => self.gamemode.as_ref().map(f),
+            "teamplay" => self.teamplay.map(|v| f(&FieldValue::from(v))),
+            "fraglimit" => self.fraglimit.map(|v| f(&FieldValue::from(v))),
+            "teamfraglimit" => self.teamfraglimit.map(|v| f(&FieldValue::from(v))),
+            "timeelapsed" => self.timeelapsed.map(|v| f(&FieldValue::from(v))),
+            "timelimit" => self.timelimit.map(|v| f(&FieldValue::from(v))),
+            "roundtime" => self.roundtime.map(|v| f(&FieldValue::from(v))),
+            "roundelapsed" => self.roundelapsed.map(|v| f(&FieldValue::from(v))),
+            "password" => self.password.map(|v| f(&FieldValue::from(v))),
+            "groupid" => self.groupid.map(|v| f(&FieldValue::from(v))),
+            "country" => self.country.as_ref().map(f),
+            "region" => self.region.map(|v| f(&FieldValue::from(v))),
+            "dedicated" => self.dedicated.map(|v| f(&FieldValue::from(v))),
+            "localip0" => self.localip0.map(|v| f(&FieldValue::from(v))),
+            "localip1" => self.localip1.map(|v| f(&FieldValue::from(v))),
+            "localport" => self.localport.map(|v| f(&FieldValue::from(v))),
+            "natneg" => self.natneg.map(|v| f(&FieldValue::from(v))),
+            "statechanged" => self.statechanged.map(|v| f(&FieldValue::from(v))),
+            "publicip" => self.publicip.map(|v| f(&FieldValue::from(v))),
+            "publicport" => self.publicport.map(|v| f(&FieldValue::from(v))),
+            "hostip" => self.hostip.map(|v| f(&FieldValue::from(v))),
+            _ => None,
+        }
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        match key {
+            "hostname" => self.hostname.is_some(),
+            "gamename" => self.gamename.is_some(),
+            "gamever" => self.gamever.is_some(),
+            "hostport" => self.hostport.is_some(),
+            "mapname" => self.mapname.is_some(),
+            "gametype" => self.gametype.is_some(),
+            "gamevariant" => self.gamevariant.is_some(),
+            "numplayers" => self.numplayers.is_some(),
+            "numteams" => self.numteams.is_some(),
+            "maxplayers" => self.maxplayers.is_some(),
+            "gamemode" => self.gamemode.is_some(),
+            "teamplay" => self.teamplay.is_some(),
+            "fraglimit" => self.fraglimit.is_some(),
+            "teamfraglimit" => self.teamfraglimit.is_some(),
+            "timeelapsed" => self.timeelapsed.is_some(),
+            "timelimit" => self.timelimit.is_some(),
+            "roundtime" => self.roundtime.is_some(),
+            "roundelapsed" => self.roundelapsed.is_some(),
+            "password" => self.password.is_some(),
+            "groupid" => self.groupid.is_some(),
+            "country" => self.country.is_some(),
+            "region" => self.region.is_some(),
+            "dedicated" => self.dedicated.is_some(),
+            "localip0" => self.localip0.is_some(),
+            "localip1" => self.localip1.is_some(),
+            "localport" => self.localport.is_some(),
+            "natneg" => self.natneg.is_some(),
+            "statechanged" => self.statechanged.is_some(),
+            "publicip" => self.publicip.is_some(),
+            "publicport" => self.publicport.is_some(),
+            "hostip" => self.hostip.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        [
+            self.hostname.is_some(),
+            self.gamename.is_some(),
+            self.gamever.is_some(),
+            self.hostport.is_some(),
+            self.mapname.is_some(),
+            self.gametype.is_some(),
+            self.gamevariant.is_some(),
+            self.numplayers.is_some(),
+            self.numteams.is_some(),
+            self.maxplayers.is_some(),
+            self.gamemode.is_some(),
+            self.teamplay.is_some(),
+            self.fraglimit.is_some(),
+            self.teamfraglimit.is_some(),
+            self.timeelapsed.is_some(),
+            self.timelimit.is_some(),
+            self.roundtime.is_some(),
+            self.roundelapsed.is_some(),
+            self.password.is_some(),
+            self.groupid.is_some(),
+            self.country.is_some(),
+            self.region.is_some(),
+            self.dedicated.is_some(),
+            self.localip0.is_some(),
+            self.localip1.is_some(),
+            self.localport.is_some(),
+            self.natneg.is_some(),
+            self.statechanged.is_some(),
+            self.publicip.is_some(),
+            self.publicport.is_some(),
+            self.hostip.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Visit every present baseline field in deterministic order without
+    /// allocating.
+    pub fn for_each_present(&self, mut f: impl FnMut(&'static str, &FieldValue)) {
+        if let Some(value) = &self.hostname {
+            f("hostname", value);
+        }
+        if let Some(value) = &self.gamename {
+            f("gamename", value);
+        }
+        if let Some(value) = &self.gamever {
+            f("gamever", value);
+        }
+        if let Some(value) = self.hostport {
+            f("hostport", &FieldValue::from(value));
+        }
+        if let Some(value) = &self.mapname {
+            f("mapname", value);
+        }
+        if let Some(value) = &self.gametype {
+            f("gametype", value);
+        }
+        if let Some(value) = &self.gamevariant {
+            f("gamevariant", value);
+        }
+        if let Some(value) = self.numplayers {
+            f("numplayers", &FieldValue::from(value));
+        }
+        if let Some(value) = self.numteams {
+            f("numteams", &FieldValue::from(value));
+        }
+        if let Some(value) = self.maxplayers {
+            f("maxplayers", &FieldValue::from(value));
+        }
+        if let Some(value) = &self.gamemode {
+            f("gamemode", value);
+        }
+        if let Some(value) = self.teamplay {
+            f("teamplay", &FieldValue::from(value));
+        }
+        if let Some(value) = self.fraglimit {
+            f("fraglimit", &FieldValue::from(value));
+        }
+        if let Some(value) = self.teamfraglimit {
+            f("teamfraglimit", &FieldValue::from(value));
+        }
+        if let Some(value) = self.timeelapsed {
+            f("timeelapsed", &FieldValue::from(value));
+        }
+        if let Some(value) = self.timelimit {
+            f("timelimit", &FieldValue::from(value));
+        }
+        if let Some(value) = self.roundtime {
+            f("roundtime", &FieldValue::from(value));
+        }
+        if let Some(value) = self.roundelapsed {
+            f("roundelapsed", &FieldValue::from(value));
+        }
+        if let Some(value) = self.password {
+            f("password", &FieldValue::from(value));
+        }
+        if let Some(value) = self.groupid {
+            f("groupid", &FieldValue::from(value));
+        }
+        if let Some(value) = &self.country {
+            f("country", value);
+        }
+        if let Some(value) = self.region {
+            f("region", &FieldValue::from(value));
+        }
+        if let Some(value) = self.dedicated {
+            f("dedicated", &FieldValue::from(value));
+        }
+        if let Some(value) = self.localip0 {
+            f("localip0", &FieldValue::from(value));
+        }
+        if let Some(value) = self.localip1 {
+            f("localip1", &FieldValue::from(value));
+        }
+        if let Some(value) = self.localport {
+            f("localport", &FieldValue::from(value));
+        }
+        if let Some(value) = self.natneg {
+            f("natneg", &FieldValue::from(value));
+        }
+        if let Some(value) = self.statechanged {
+            f("statechanged", &FieldValue::from(value));
+        }
+        if let Some(value) = self.publicip {
+            f("publicip", &FieldValue::from(value));
+        }
+        if let Some(value) = self.publicport {
+            f("publicport", &FieldValue::from(value));
+        }
+        if let Some(value) = self.hostip {
+            f("hostip", &FieldValue::from(value));
         }
     }
 }
@@ -375,12 +963,17 @@ fn challenge_tail(options: u8, public_ip: Ipv4Addr, port: u16) -> String {
     format!("{options:02x}{address:08X}{port:04X}")
 }
 
+fn master_header(packet_type: u8, instance_key: InstanceKey, payload_len: usize) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(MASTER_HEADER_LEN + payload_len);
+    packet.extend_from_slice(&MASTER_MAGIC);
+    packet.push(packet_type);
+    packet.extend_from_slice(&instance_key);
+    packet
+}
+
 /// Frame an already validated challenge string as a master packet.
 fn challenge_frame(instance_key: InstanceKey, challenge: &str) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(MASTER_HEADER_LEN + challenge.len() + 1);
-    packet.extend_from_slice(&MASTER_MAGIC);
-    packet.push(packet_type::CHALLENGE);
-    packet.extend_from_slice(&instance_key);
+    let mut packet = master_header(packet_type::CHALLENGE, instance_key, challenge.len() + 1);
     packet.extend_from_slice(challenge.as_bytes());
     // `compute_challenge_response` refuses a challenge whose last byte is not
     // NUL, so this is not optional padding.
@@ -628,23 +1221,19 @@ fn gs_encrypt(key: &[u8], buffer: &mut [u8]) {
 /// would be rejected by a host and, worse, a standard *decoder* would not
 /// round-trip the final group.
 fn gs_encode(bytes: &[u8]) -> String {
-    fn encode_ct(value: u8) -> char {
-        match value {
-            0..=25 => (b'A' + value) as char,
-            26..=51 => (b'a' + value - 26) as char,
-            52..=61 => (b'0' + value - 52) as char,
-            62 => '+',
-            _ => '/',
-        }
-    }
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for group in bytes.chunks(3) {
         let mut triple = [0u8; 3];
         triple[..group.len()].copy_from_slice(group);
-        encoded.push(encode_ct(triple[0] >> 2));
-        encoded.push(encode_ct(((triple[0] & 3) << 4) + (triple[1] >> 4)));
-        encoded.push(encode_ct(((triple[1] & 15) << 2) + (triple[2] >> 6)));
-        encoded.push(encode_ct(triple[2] & 63));
+        for index in [
+            triple[0] >> 2,
+            ((triple[0] & 3) << 4) | (triple[1] >> 4),
+            ((triple[1] & 15) << 2) | (triple[2] >> 6),
+            triple[2] & 63,
+        ] {
+            encoded.push(ALPHABET[usize::from(index)] as char);
+        }
     }
     encoded
 }
@@ -682,10 +1271,7 @@ pub fn query(
         }
     });
     let payload_len = 3 + lists.iter().map(|list| list.len()).sum::<usize>();
-    let mut packet = Vec::with_capacity(MASTER_HEADER_LEN + payload_len);
-    packet.extend_from_slice(&MASTER_MAGIC);
-    packet.push(packet_type::QUERY);
-    packet.extend_from_slice(&instance_key);
+    let mut packet = master_header(packet_type::QUERY, instance_key, payload_len);
     for list in lists {
         packet.push(list.len() as u8);
         packet.extend_from_slice(list);
@@ -717,10 +1303,7 @@ pub fn query(
 /// `qr_got_recent_message` keeps it from acting on an id twice. A resend must
 /// therefore carry the **same** id, and a genuinely new message a new one.
 pub fn client_message(instance_key: InstanceKey, message_id: MessageId, message: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(MASTER_HEADER_LEN + 4 + message.len());
-    packet.extend_from_slice(&MASTER_MAGIC);
-    packet.push(packet_type::CLIENT_MESSAGE);
-    packet.extend_from_slice(&instance_key);
+    let mut packet = master_header(packet_type::CLIENT_MESSAGE, instance_key, 4 + message.len());
     packet.extend_from_slice(&message_id);
     packet.extend_from_slice(message);
     packet
@@ -728,10 +1311,7 @@ pub fn client_message(instance_key: InstanceKey, message_id: MessageId, message:
 
 /// Build a master-to-host packet of any type with a payload of our choosing.
 pub fn master_packet(packet_type: u8, instance_key: InstanceKey, payload: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(MASTER_HEADER_LEN + payload.len());
-    packet.extend_from_slice(&MASTER_MAGIC);
-    packet.push(packet_type);
-    packet.extend_from_slice(&instance_key);
+    let mut packet = master_header(packet_type, instance_key, payload.len());
     packet.extend_from_slice(payload);
     packet
 }

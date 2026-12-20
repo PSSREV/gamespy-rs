@@ -1,0 +1,17 @@
+[package]
+name = "gamespy-frontend-proto"
+version.workspace = true
+description = "Generated Protobuf v1 contract for gamespy-server frontends"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+
+[dependencies]
+prost = "0.14"
+
+[lints]
+workspace = true

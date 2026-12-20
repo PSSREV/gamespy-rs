@@ -1,4 +1,6 @@
 /target/
+/.cargo/
 /.local/
 /game/
 /runtime/
+/docs

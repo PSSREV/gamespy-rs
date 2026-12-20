@@ -1,10 +1,22 @@
 //! Embeddable GameSpy services. Each listener owns independent transient state.
 //! Applications supply bound sockets, policy backends and logging; no storage or TLS dependency.
 //!
+//! # Execution and cleanup
+//!
+//! Service and session `run` futures borrow their owners. Dropping an owner
+//! releases its resources; accepted sessions remain independent of listeners.
+//! TCP `close()` optionally awaits write-side shutdown. Cancelling protocol work
+//! may discard partial state, and cleanup does not undo backend effects.
+//! The caller owns scheduling, throttling, cancellation and shutdown deadlines.
+//! This crate never constructs an executor, starts a thread or spawns a task.
+//! Tokio's I/O and timer drivers must be supplied by the application.
+//! Browser relay retries require a separately polled [`browser::Relay::run`];
+//! shared relay resources are released when their last owner drops.
+//!
 //! # DNS overrides and service endpoints
 //!
-//! Availability, browser, GP and NAT also expose `spawn_multi_with_*` entry
-//! points on these same transports. They select per-title backends from protocol
+//! Availability, browser, GP and NAT also expose multi-title constructors on
+//! these same transports. They select per-title backends from protocol
 //! fields or validated tokens. Browser/GP follow-ups retain the selected backend;
 //! QR2 requires a live source socket/instance binding; NAT separates named INIT
 //! cookies by title. The caller supplies independent backends and title configs.
@@ -26,12 +38,12 @@
 //!
 //! | Service | SDK hostname pattern | Transport / conventional port | Runtime entry point |
 //! | --- | --- | --- | --- |
-//! | Availability | `{game}.available.gamespy.com` | UDP 27900 | [`availability::spawn_with_socket`] |
-//! | QR2 registration | `{game}.master.gamespy.com` | UDP 27900 | [`availability::spawn_with_socket`] / [`qr2::handle`], or [`availability::spawn_verified_with_socket`] / [`qr2::handle_with_challenges`] to list a host only after it answers a challenge |
-//! | Browser list | `{game}.ms{shard}.gamespy.com` | TCP 28910 | [`browser::spawn_with_listener`] |
-//! | GP presence | `gpcm.gamespy.com` | TCP 29900 | [`gp::spawn_with_listener`] |
-//! | NAT negotiation | `{game}.natneg1.gamespy.com`, `{game}.natneg2.gamespy.com`, `{game}.natneg3.gamespy.com` | UDP 27901 | [`natneg::spawn_with_sockets`], or [`natneg::spawn_with_socket`] for one port |
-//! | AuthService | `{game}.auth.pubsvs.gamespy.com` | HTTPS / TCP 443 | `auth::handle_request` (`soap` feature), application-owned TLS |
+//! | Availability | `{game}.available.gamespy.com` | UDP 27900 | [`availability::Server::new`] |
+//! | QR2 registration | `{game}.master.gamespy.com` | UDP 27900 | [`availability::Server::new`] / [`qr2::handle`], or [`availability::Server::verified`] / [`qr2::handle_with_challenges`] to list a host only after it answers a challenge |
+//! | Browser list | `{game}.ms{shard}.gamespy.com` | TCP 28910 | [`browser::SessionSocket`] |
+//! | GP presence | `gpcm.gamespy.com` | TCP 29900 | [`gp::SessionSocket`] |
+//! | NAT negotiation | `{game}.natneg1.gamespy.com`, `{game}.natneg2.gamespy.com`, `{game}.natneg3.gamespy.com` | UDP 27901 | [`natneg::Server::with_sockets`], or [`natneg::Server::new`] for one port |
+//! | AuthService | `{game}.auth.pubsvs.gamespy.com` | HTTPS / TCP 443 | `auth::Runtime::handle_request` (`soap` feature), mandatory RSA authority and application-owned TLS |
 //! | SAKE storage and file downloads | `{game}.sake.gamespy.com` | HTTP / TCP 80 | `sake::serve_connection` (`soap` feature) / [`sake_file::handle_download`] |
 //!
 //! Port constants are available in [`gamespy_proto::ports`]; the supplied socket
@@ -67,8 +79,8 @@
 //! | AuthService callbacks/result types (`soap`) | Request handling behind the application's authentication transport. |
 //! | SAKE backend/diagnostics (`soap`), [`sake_file::File`] | Storage and downloads share the SAKE endpoint; no separate news hostname is required by these APIs. |
 //! | [`http`] readers and SOAP serving | Generic framing on supplied streams; no default hostname, listener or TLS implementation. |
-//! | [`tcp::Connection`], [`tcp::ShutdownConfig`], TCP spawn functions | Generic transport; no service hostname or default port. |
-//! | [`listener::Listener`], [`listener::StopSignal`] | Lifecycle controls for existing listeners, not additional endpoints. |
+//! | [`tcp::Connection`], [`tcp::ManagedListener`] | Generic transport; no service hostname or default port. |
+//! | [`listener::StopSignal`] | Lifecycle controls for existing listeners, not additional endpoints. |
 //! | [`qr2::Challenges`], [`qr2::handle_with_challenges`] | Pending QR2 registrations on the registration endpoint above. Entries are not sessions: nothing pending is listable or reaches [`discovery::Backend::heartbeat`]. No socket or DNS ownership. |
 //! | [`discovery::DiscoveryTitle`], [`discovery::DiscoveryRoute`] | One title's protocol identity and secret, validated at startup, from which browser and QR2 configuration are derived. A title name is a protocol field, not a hostname. |
 //! | [`discovery`], [`registry`] | Registration/discovery state and policy; stored host addresses identify game hosts, not DNS service names. |
@@ -78,8 +90,10 @@
 //! Game-host query/gameplay addresses advertised by browser and QR2 data are
 //! separate from these backend service names. In particular,
 //! [`discovery::Backend::query_port`] does not bind another backend listener.
-//! `gamespy-proto` also exposes Competition codecs, but this runtime does not
-//! implement a Competition listener; codecs alone do not establish an endpoint.
+//! Competition (`soap`) exposes `competition::handle_request` on an existing
+//! binary-preserving HTTP transport at `/CompetitionService/CompetitionService.asmx`.
+//! The application supplies its host/TLS policy, verifier, session store and
+//! report policy; the dispatcher does not bind a listener or establish DNS.
 //!
 //! ## Public source provenance
 //!
@@ -97,15 +111,19 @@
 //! [SAKE storage](https://github.com/nitrocaster/GameSpy/blob/d1deb2d1a951cf77933dda040b8d311cc09815a7/src/GameSpy/sake/sakeRequest.c)
 //! and [file URLs](https://github.com/nitrocaster/GameSpy/blob/d1deb2d1a951cf77933dda040b8d311cc09815a7/src/GameSpy/sake/sakeMain.c).
 pub mod natneg;
+pub(crate) mod net;
 pub mod observe;
 
 #[cfg(feature = "soap")]
 pub mod auth;
 pub mod availability;
 pub mod browser;
+#[cfg(feature = "soap")]
+pub mod competition;
 pub mod discovery;
 pub mod gp;
 pub mod http;
+pub mod lifecycle;
 pub mod listener;
 pub mod qr2;
 pub mod registry;
@@ -155,3 +173,6 @@ pub(crate) fn distinct_titles<'a>(
 
 #[cfg(test)]
 mod lib_tests;
+
+#[cfg(test)]
+mod test_support;

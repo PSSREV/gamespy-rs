@@ -207,3 +207,39 @@ fn the_frame_cap_includes_the_full_rules_terminator() {
         assert!(server_info_message([10, 0, 0, 220], port, &values, &rules).is_none());
     }
 }
+
+#[test]
+fn server_info_with_nat_preserves_flags_and_counts_private_bytes_against_frame_cap() {
+    let values = values();
+    let nat = EntryNat {
+        connect_negotiate: true,
+        private_ip: Some([192, 168, 1, 50]),
+        private_port: Some(6500),
+    };
+    let message =
+        server_info_message_with_nat([203, 0, 113, 20], Some(7777), nat, &values, &[]).unwrap();
+    let length = u16::from_be_bytes(message[0..2].try_into().unwrap()) as usize;
+    assert_eq!(length, message.len());
+    assert_eq!(message[2], PUSH_SERVER_INFO);
+    assert_eq!(
+        message[3],
+        ENTRY_HAS_KEYS
+            | ENTRY_HAS_PORT
+            | ENTRY_CONNECT_NEGOTIATE
+            | ENTRY_HAS_PRIVATE_IP
+            | ENTRY_HAS_PRIVATE_PORT
+    );
+    assert_eq!(&message[4..8], &[203, 0, 113, 20]);
+    assert_eq!(&message[8..10], &7777u16.to_be_bytes());
+    assert_eq!(&message[10..14], &[192, 168, 1, 50]);
+    assert_eq!(&message[14..16], &6500u16.to_be_bytes());
+    assert_eq!(message[16], VALUE_LITERAL);
+
+    // Frame cap accounts for the extra 6 bytes (4 private IP + 2 private port).
+    let mut big = ["x".repeat(4096 - 18)];
+    let exact =
+        server_info_message_with_nat([203, 0, 113, 20], Some(7777), nat, &big, &[]).unwrap();
+    assert_eq!(exact.len(), 4096);
+    big[0].push('x');
+    assert!(server_info_message_with_nat([203, 0, 113, 20], Some(7777), nat, &big, &[]).is_none());
+}

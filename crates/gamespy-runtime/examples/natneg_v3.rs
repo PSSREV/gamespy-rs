@@ -32,11 +32,12 @@ impl Observer for Printer {
     }
 }
 
-fn main() -> Result<(), String> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), String> {
     let socket = UdpSocket::bind(BIND).map_err(|error| format!("bind {BIND}: {error}"))?;
 
     // Version 3 only, with the reply shapes, readiness rule, control endpoint,
-    // rebinding rule, partner timeout and capacity bound a version 3
+    // rebinding rule and partner timeout a version 3
     // deployment established. `.accepting(natneg::BOTH_VERSIONS)` below is the
     // one change needed to serve version 4 on the same socket and registry.
     let policy = Policy::v3_compatible()
@@ -56,16 +57,14 @@ fn main() -> Result<(), String> {
     };
     let _ = &both;
 
-    // Dropping the handle requests shutdown and joins the thread, so it has to
-    // outlive the service.
-    let listener = natneg::spawn_with_policy(socket, Printer, policy)?;
-
-    println!("serving version 3 negotiation on {BIND}; press ctrl-c to stop");
-    // A real application would park here on its own shutdown signal. This one
-    // runs for a moment so the example terminates.
-    std::thread::sleep(Duration::from_secs(1));
-
-    listener
-        .shutdown()
-        .map_err(|_| "listener panicked".to_owned())
+    let mut server = natneg::Server::with_policy(socket, Printer, policy)?;
+    let stop = server.stop_signal();
+    println!("serving version 3 negotiation on {BIND}");
+    // The application drives the service and its shutdown policy together.
+    let (result, ()) = tokio::join!(server.run(), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.stop();
+    });
+    drop(server);
+    result
 }

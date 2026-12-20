@@ -1,6 +1,9 @@
 //! Competition.
 
 use crate::http::escape_xml;
+use crate::xml::{
+    SOAP_ENVELOPE_NS, decode_hex_fixed, is_container, only_element, scalar_text, single_child_ns,
+};
 
 pub const PATH: &str = "/CompetitionService/CompetitionService.asmx";
 pub const ATLAS_PATH: &str = "/AtlasDataServices/GameConfig.asmx";
@@ -40,7 +43,6 @@ pub enum Error {
     UnsupportedDimeChunk,
     MissingReport,
     InvalidReportHeader,
-    UnsupportedTeams,
     InvalidChecksum,
     Truncated,
     InvalidSection,
@@ -50,11 +52,11 @@ pub enum Error {
     InvalidProof,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request<'a> {
     pub operation: Operation,
     pub game_id: Option<i64>,
-    /// Competition CreateSession platformid (native value 2).
+    /// Optional title-specific platform identifier; not required by all clients.
     pub platform_id: Option<u32>,
     /// Atlas HostProfileId / HostPlatformId claims; not platform identifiers.
     pub target_profile_id: Option<u64>,
@@ -71,6 +73,28 @@ pub struct Request<'a> {
     pub report: Option<&'a [u8]>,
 }
 
+impl std::fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("operation", &self.operation)
+            .field("game_id", &self.game_id)
+            .field("platform_id", &self.platform_id)
+            .field("target_profile_id", &self.target_profile_id)
+            .field("target_platform_id", &self.target_platform_id)
+            .field("session_id", &self.session_id)
+            .field("connection_id", &self.connection_id)
+            .field("authoritative", &self.authoritative)
+            .field("certificate_profile_id", &self.certificate_profile_id)
+            .field("proof", &self.proof.as_ref().map(|_| "[redacted]"))
+            .field(
+                "certificate_xml",
+                &self.certificate_xml.map(|_| "[redacted]"),
+            )
+            .field("report_bytes", &self.report.map(<[u8]>::len))
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DimeRecord<'a> {
     pub type_format: u8,
@@ -83,7 +107,13 @@ pub struct DimeRecord<'a> {
 /// record and an application/bin attachment; unknown/chunked shapes remain
 /// explicit errors so a caller can archive rather than partially accept them.
 pub fn parse_dime(body: &[u8]) -> Result<Vec<DimeRecord<'_>>, Error> {
-    if body.len() > MAX_REQUEST_BYTES {
+    parse_dime_with_limit(body, MAX_REQUEST_BYTES)
+}
+
+/// Like [`parse_dime`] with an explicit body size cap (for proxies/daemons
+/// enforcing per-title request limits larger than [`MAX_REQUEST_BYTES`]).
+pub fn parse_dime_with_limit(body: &[u8], max_bytes: usize) -> Result<Vec<DimeRecord<'_>>, Error> {
+    if body.len() > max_bytes {
         return Err(Error::TooLarge);
     }
     let mut cursor = Cursor::new(body);
@@ -161,15 +191,14 @@ pub fn parse_request<'a>(content_type: Option<&str>, body: &'a [u8]) -> Result<R
     let xml = std::str::from_utf8(xml).map_err(|_| Error::MalformedXml)?;
     let document = roxmltree::Document::parse(xml).map_err(|_| Error::MalformedXml)?;
     let root = document.root_element();
-    if root.tag_name().name() != "Envelope" {
+    if !root.has_tag_name((SOAP_ENVELOPE_NS, "Envelope")) {
         return Err(Error::MalformedXml);
     }
-    let soap_body = child(root, "Body").ok_or(Error::MalformedXml)?;
-    let mut operations = soap_body.children().filter(|n| n.is_element());
-    let op = operations.next().ok_or(Error::MalformedXml)?;
-    if operations.next().is_some() {
+    let soap_body = only_element(root).ok_or(Error::MalformedXml)?;
+    if !soap_body.has_tag_name((SOAP_ENVELOPE_NS, "Body")) {
         return Err(Error::MalformedXml);
     }
+    let op = only_element(soap_body).ok_or(Error::MalformedXml)?;
     let operation = match op.tag_name().name() {
         "CreateSession" => Operation::CreateSession,
         "CreateMatchlessSession" => Operation::CreateMatchlessSession,
@@ -178,57 +207,88 @@ pub fn parse_request<'a>(content_type: Option<&str>, body: &'a [u8]) -> Result<R
         "SubmitReport" => Operation::SubmitReport,
         _ => return Err(Error::UnsupportedOperation),
     };
-    let text = |name| child(op, name).and_then(|n| n.text()).map(str::trim);
+    // Retain unqualified legacy fixtures, but never interpret a foreign
+    // namespace or duplicate/aliased field as an absent optional value.
+    let op_ns = op.tag_name().namespace();
+    if op_ns.is_some_and(|ns| ns != NAMESPACE) || !is_container(op) {
+        return Err(Error::MalformedXml);
+    }
+    let mut names = std::collections::HashSet::new();
+    for field in op.children().filter(|n| n.is_element()) {
+        let name = match field.tag_name().name() {
+            "GameId" => "gameid",
+            "Proof" => "proof",
+            name => name,
+        };
+        if field.tag_name().namespace() != op_ns || !names.insert(name) {
+            return Err(Error::MalformedXml);
+        }
+        if ![
+            "certificate",
+            "proof",
+            "gameid",
+            "platformid",
+            "csid",
+            "ccid",
+            "authoritative",
+            "HostProfileId",
+            "HostPlatformId",
+        ]
+        .contains(&name)
+        {
+            return Err(Error::MalformedXml);
+        }
+        if name != "certificate" && scalar_text(field).is_none_or(|s| s.len() > 4096) {
+            return Err(Error::MalformedXml);
+        }
+    }
+    let text = |name| single_child_ns(op, op_ns, name).map(|n| n.text().unwrap_or("").trim());
     if operation == Operation::SubmitReport && report.is_none() {
         return Err(Error::MissingReport);
     }
-    let certificate = child(op, "certificate");
+    if operation != Operation::SubmitReport && report.is_some() {
+        return Err(Error::MalformedDime);
+    }
+    let certificate = single_child_ns(op, op_ns, "certificate");
     let certificate_profile_id = certificate
-        .and_then(|cert| child(cert, "profileid"))
-        .and_then(|n| n.text())
+        .and_then(|cert| single_child_ns(cert, cert.tag_name().namespace(), "profileid"))
+        .and_then(scalar_text)
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|v| v.parse().ok());
     let proof = text("proof")
         .or_else(|| text("Proof"))
-        .map(|v| decode_hex::<16>(v).map_err(|_| Error::InvalidProof))
+        .map(|v| decode_hex_fixed::<16>(v).ok_or(Error::InvalidProof))
         .transpose()?;
     Ok(Request {
         operation,
         game_id: text("gameid")
             .or_else(|| text("GameId"))
-            .and_then(|n| n.parse().ok()),
-        platform_id: text("platformid").and_then(|n| n.parse().ok()),
-        target_profile_id: text("HostProfileId").and_then(|n| n.parse().ok()),
-        target_platform_id: text("HostPlatformId").and_then(|n| n.parse().ok()),
+            .map(|n| n.parse().map_err(|_| Error::MalformedXml))
+            .transpose()?,
+        platform_id: text("platformid")
+            .map(|n| n.parse().map_err(|_| Error::MalformedXml))
+            .transpose()?,
+        target_profile_id: text("HostProfileId")
+            .map(|n| n.parse().map_err(|_| Error::MalformedXml))
+            .transpose()?,
+        target_platform_id: text("HostPlatformId")
+            .map(|n| n.parse().map_err(|_| Error::MalformedXml))
+            .transpose()?,
         session_id: text("csid").map(str::to_owned),
         connection_id: text("ccid").map(str::to_owned),
-        authoritative: text("authoritative").and_then(|v| match v {
-            "0" => Some(false),
-            "1" => Some(true),
-            _ => None,
-        }),
+        authoritative: text("authoritative")
+            .map(|v| match v {
+                "0" => Ok(false),
+                "1" => Ok(true),
+                _ => Err(Error::MalformedXml),
+            })
+            .transpose()?,
         certificate_profile_id,
         proof,
         certificate_xml: certificate.map(|cert| &xml[cert.range()]),
         report,
     })
-}
-
-fn decode_hex<const N: usize>(value: &str) -> Result<[u8; N], Error> {
-    if value.len() != N * 2 {
-        return Err(Error::InvalidString);
-    }
-    let mut bytes = [0; N];
-    for (out, pair) in bytes.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
-        let digit = |v: u8| match v {
-            b'0'..=b'9' => Some(v - b'0'),
-            b'a'..=b'f' => Some(v - b'a' + 10),
-            b'A'..=b'F' => Some(v - b'A' + 10),
-            _ => None,
-        };
-        *out = digit(pair[0]).ok_or(Error::InvalidString)? * 16
-            + digit(pair[1]).ok_or(Error::InvalidString)?;
-    }
-    Ok(bytes)
 }
 
 /// Native 0xaeeae8..0xaeecd8 writes textual hex groups in byte order.
@@ -239,7 +299,7 @@ pub fn parse_guid(value: &str) -> Result<[u8; 16], Error> {
         return Err(Error::InvalidGuid);
     }
     let compact: String = value.chars().filter(|&c| c != '-').collect();
-    decode_hex(&compact).map_err(|_| Error::InvalidGuid)
+    decode_hex_fixed(&compact).ok_or(Error::InvalidGuid)
 }
 
 pub fn format_guid(value: &[u8; 16]) -> String {
@@ -294,7 +354,10 @@ pub fn build_intention_response(result: u32, ccid: &str) -> String {
     )
 }
 
-/// 0xaefe00..0xaefe48 accepts 0..=6 as SDK success; use 7 for refusal.
+/// Result interpretation is title-specific. One inspected client accepts
+/// 0..=6; F.E.A.R. 2 BLUS30251/01.03 callback 0x169518 accepts only 0,
+/// maps 1 to SDK result 11, 2 to 12, and all others to 8.
+/// Result 7 is a refusal in both inspected callbacks.
 /// Return 0 only after the backend has durably accepted the report transaction.
 pub fn build_submit_response(result: u32) -> String {
     response(
@@ -311,14 +374,6 @@ pub fn build_ban_response(result: u32, profile_id: u64, platform_id: u64, banned
             "<result>{result}</result><UserConfig><ProfileID>{profile_id}</ProfileID><PlatformID>{platform_id}</PlatformID><IsBanned>{banned}</IsBanned></UserConfig>"
         ),
     )
-}
-
-fn child<'a, 'b>(node: roxmltree::Node<'a, 'b>, name: &str) -> Option<roxmltree::Node<'a, 'b>> {
-    let mut matching = node
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == name);
-    let found = matching.next()?;
-    matching.next().is_none().then_some(found)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +403,17 @@ pub struct PlayerReport {
     pub values: Vec<KeyValue>,
 }
 
+/// One team's decoded result and key/value data from an SC v2 report.
+///
+/// Team entries do not carry a separate wire `team_id` field; team index `i`
+/// corresponds to the `i`-th distinct [`PlayerReport::team_id`] registered
+/// in the report's player roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamReport {
+    pub result: u32,
+    pub values: Vec<KeyValue>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub protocol_version: u32,
@@ -357,11 +423,13 @@ pub struct Report {
     pub flags: u32,
     pub global_values: Vec<KeyValue>,
     pub players: Vec<PlayerReport>,
+    pub teams: Vec<TeamReport>,
 }
 
-/// Decode the report shape this game's caller constructs (zero teams).
-/// Refuse inconsistent section sizes/counts, bad MD5, unsupported scalar
-/// types and trailing bytes. This is decoding, not report authentication.
+/// Decode an SC v2 binary report, including optional team results and team
+/// key/value sections. Refuse inconsistent section sizes/counts, bad MD5,
+/// unsupported scalar types and trailing bytes. This is decoding, not report
+/// authentication.
 pub fn parse_report(bytes: &[u8]) -> Result<Report, Error> {
     if bytes.len() > MAX_REPORT_BYTES {
         return Err(Error::TooLarge);
@@ -390,23 +458,23 @@ pub fn parse_report(bytes: &[u8]) -> Result<Report, Error> {
         header.u32()?,
     ]
     .map(|n| n as usize);
-    if protocol_version != 2 || player_count > 64 {
+    if protocol_version != 2 || player_count > 64 || team_count > 64 {
         return Err(Error::InvalidReportHeader);
     }
-    if team_count != 0 || team_keys != 0 || lengths[5] != 0 {
-        return Err(Error::UnsupportedTeams);
+    if team_count == 0 && (team_keys != 0 || lengths[5] != 0) {
+        return Err(Error::InvalidSection);
     }
     // The declared lengths are six attacker-chosen u32 values and only three
-    // of them are pinned by `player_count`, so a plain sum can exceed usize on
-    // a 32-bit target. `overflow-checks` is on in release, so that would be a
-    // panic reached before the checksum is even computed. Fail the section
-    // instead: an unrepresentable total cannot match a real body length.
+    // of them are pinned by `player_count`/`team_count`, so a plain sum can
+    // exceed usize on a 32-bit target. `overflow-checks` is on in release, so
+    // that would be a panic reached before the checksum is even computed. Fail
+    // the section instead: an unrepresentable total cannot match a real body.
     let declared_total = lengths
         .iter()
         .try_fold(0usize, |total, length| total.checked_add(*length));
     if lengths[0] != player_count * 20
         || lengths[1] != player_count * 16
-        || lengths[2] != player_count * 4
+        || lengths[2] != (player_count + team_count) * 4
         || declared_total != Some(bytes.len() - REPORT_HEADER_BYTES)
     {
         return Err(Error::InvalidSection);
@@ -426,20 +494,19 @@ pub fn parse_report(bytes: &[u8]) -> Result<Report, Error> {
     let mut results = Cursor::new(all.take(lengths[2])?);
     let mut globals = Cursor::new(all.take(lengths[3])?);
     let mut player_data = Cursor::new(all.take(lengths[4])?);
+    let team_data_bytes = all.take(lengths[5])?;
     let global_values = fields(&mut globals, game_keys)?;
     if !globals.done() {
         return Err(Error::InvalidSection);
     }
-    let mut players = Vec::new();
+    let mut players = Vec::with_capacity(player_count);
     let mut total_keys = 0usize;
     for _ in 0..player_count {
         let connection_id = roster.take(16)?.try_into().unwrap();
         let team_id = roster.u32()?;
         let auth_hash = auth.take(16)?.try_into().unwrap();
         let result = results.u32()?;
-        let count = player_data.u16()? as usize;
-        total_keys += count;
-        let values = fields(&mut player_data, count)?;
+        let values = counted_fields(&mut player_data, &mut total_keys)?;
         players.push(PlayerReport {
             connection_id,
             team_id,
@@ -451,6 +518,40 @@ pub fn parse_report(bytes: &[u8]) -> Result<Report, Error> {
     if total_keys != player_keys || !player_data.done() {
         return Err(Error::InvalidSection);
     }
+    let mut team_results = Vec::with_capacity(team_count);
+    for _ in 0..team_count {
+        team_results.push(results.u32()?);
+    }
+    let mut teams = Vec::with_capacity(team_count);
+    if team_count > 0 {
+        if team_keys == 0 {
+            // Some SDK callers omit scReportBeginNewTeam when teams carry no
+            // key/value pairs (lengths[5] == 0), while others call it once per
+            // player instead of once per team (producing N zero u16 counts).
+            if !team_data_bytes.len().is_multiple_of(2)
+                || team_data_bytes.len() > 64 * 2
+                || team_data_bytes.iter().any(|&byte| byte != 0)
+            {
+                return Err(Error::InvalidSection);
+            }
+            for result in team_results {
+                teams.push(TeamReport {
+                    result,
+                    values: Vec::new(),
+                });
+            }
+        } else {
+            let mut team_data = Cursor::new(team_data_bytes);
+            let mut total_team_keys = 0usize;
+            for result in team_results {
+                let values = counted_fields(&mut team_data, &mut total_team_keys)?;
+                teams.push(TeamReport { result, values });
+            }
+            if total_team_keys != team_keys || !team_data.done() {
+                return Err(Error::InvalidSection);
+            }
+        }
+    }
     Ok(Report {
         protocol_version,
         developer_version,
@@ -459,7 +560,14 @@ pub fn parse_report(bytes: &[u8]) -> Result<Report, Error> {
         flags,
         global_values,
         players,
+        teams,
     })
+}
+
+fn counted_fields(cursor: &mut Cursor<'_>, total: &mut usize) -> Result<Vec<KeyValue>, Error> {
+    let count = cursor.u16()? as usize;
+    *total = total.checked_add(count).ok_or(Error::InvalidSection)?;
+    fields(cursor, count)
 }
 
 fn fields(cursor: &mut Cursor<'_>, count: usize) -> Result<Vec<KeyValue>, Error> {
@@ -529,7 +637,7 @@ impl<'a> Cursor<'a> {
         let mut result = 0u32;
         for shift in [0, 7, 14, 21, 28] {
             let byte = self.take(1)?[0];
-            if shift == 28 && byte & 0xf0 != 0 {
+            if (shift == 28 && byte & 0xf0 != 0) || (shift > 0 && byte == 0) {
                 return Err(Error::InvalidString);
             }
             result |= u32::from(byte & 0x7f) << shift;
@@ -539,6 +647,15 @@ impl<'a> Cursor<'a> {
         }
         Err(Error::InvalidString)
     }
+}
+
+#[cfg(test)]
+fn child<'a, 'b>(node: roxmltree::Node<'a, 'b>, name: &str) -> Option<roxmltree::Node<'a, 'b>> {
+    let mut matching = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == name);
+    let found = matching.next()?;
+    matching.next().is_none().then_some(found)
 }
 
 #[cfg(test)]

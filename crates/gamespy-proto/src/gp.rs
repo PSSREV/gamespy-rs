@@ -46,70 +46,111 @@ pub enum GpError {
     InvalidField(&'static str),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginRequest {
-    pub user_challenge: String,
-    pub auth_token: String,
-    pub client_response: Option<String>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LoginRequest<'a> {
+    pub user_challenge: &'a str,
+    pub auth_token: &'a str,
+    pub client_response: Option<&'a str>,
     pub partner_id: Option<i32>,
     pub product_id: Option<i32>,
     pub namespace_id: Option<i32>,
     pub sdk_revision: Option<i32>,
     pub quiet: Option<i32>,
     pub port: Option<u16>,
-    pub game_name: Option<String>,
-    pub user: Option<String>,
-    pub unique_nick: Option<String>,
+    pub game_name: Option<&'a str>,
+    pub user: Option<&'a str>,
+    pub unique_nick: Option<&'a str>,
+}
+
+impl std::fmt::Debug for LoginRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("user_challenge", &self.user_challenge)
+            .field("auth_token", &"[redacted]")
+            .field(
+                "client_response",
+                &self.client_response.map(|_| "[redacted]"),
+            )
+            .field("partner_id", &self.partner_id)
+            .field("product_id", &self.product_id)
+            .field("namespace_id", &self.namespace_id)
+            .field("sdk_revision", &self.sdk_revision)
+            .field("quiet", &self.quiet)
+            .field("port", &self.port)
+            .field("game_name", &self.game_name)
+            .field("user", &self.user)
+            .field("unique_nick", &self.unique_nick)
+            .finish()
+    }
 }
 
 /// Parse the pre-authenticated `\login\...\final\` message. Unknown fields are
 /// ignored because the shipped client adds platform-specific ones; known
 /// fields are length- and syntax-checked.
-pub fn parse_login(message: &str) -> Result<LoginRequest, GpError> {
-    let message = parse_fields(message)?;
-    for key in [
-        "gamename",
-        "authtoken",
-        "productid",
-        "namespaceid",
-        "partnerid",
-    ] {
-        if message
-            .values
-            .iter()
-            .filter(|(name, _)| *name == key)
-            .count()
-            > 1
-        {
-            return Err(GpError::InvalidField(key));
-        }
-    }
-    if message.command != "login" {
+pub fn parse_login(message: &str) -> Result<LoginRequest<'_>, GpError> {
+    let (command, mut tokens) = split_fields(message)?;
+    if command != "login" {
         return Err(GpError::UnexpectedCommand);
     }
 
-    let user_challenge = required(&message, "challenge", MAX_USER_CHALLENGE_BYTES)?;
+    let mut user_challenge: Option<&str> = None;
+    let mut auth_token: Option<&str> = None;
+    let mut client_response: Option<&str> = None;
+    let mut partner_id: Option<&str> = None;
+    let mut product_id: Option<&str> = None;
+    let mut namespace_id: Option<&str> = None;
+    let mut sdk_revision: Option<&str> = None;
+    let mut quiet: Option<&str> = None;
+    let mut port: Option<&str> = None;
+    let mut game_name: Option<&str> = None;
+    let mut user: Option<&str> = None;
+    let mut unique_nick: Option<&str> = None;
+
+    while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
+        let slot: Option<(&mut Option<&str>, &'static str)> = match key {
+            "challenge" => Some((&mut user_challenge, "challenge")),
+            "authtoken" => Some((&mut auth_token, "authtoken")),
+            "response" => Some((&mut client_response, "response")),
+            "partnerid" => Some((&mut partner_id, "partnerid")),
+            "productid" => Some((&mut product_id, "productid")),
+            "namespaceid" => Some((&mut namespace_id, "namespaceid")),
+            "sdkrevision" => Some((&mut sdk_revision, "sdkrevision")),
+            "quiet" => Some((&mut quiet, "quiet")),
+            "port" => Some((&mut port, "port")),
+            "gamename" => Some((&mut game_name, "gamename")),
+            "user" => Some((&mut user, "user")),
+            "uniquenick" => Some((&mut unique_nick, "uniquenick")),
+            _ => None,
+        };
+        if let Some((slot, field_name)) = slot
+            && slot.replace(val).is_some()
+        {
+            return Err(GpError::InvalidField(field_name));
+        }
+    }
+
+    let user_challenge = required_str(user_challenge, "challenge", MAX_USER_CHALLENGE_BYTES)?;
     if !is_safe_value(user_challenge) {
         return Err(GpError::InvalidField("challenge"));
     }
-    let auth_token = required(&message, "authtoken", MAX_AUTH_TOKEN_BYTES)?;
+    let auth_token = required_str(auth_token, "authtoken", MAX_AUTH_TOKEN_BYTES)?;
     if !is_safe_value(auth_token) {
         return Err(GpError::InvalidField("authtoken"));
     }
 
     Ok(LoginRequest {
-        user_challenge: user_challenge.to_owned(),
-        auth_token: auth_token.to_owned(),
-        client_response: optional_owned(&message, "response"),
-        partner_id: optional_number(&message, "partnerid")?,
-        product_id: optional_number(&message, "productid")?,
-        namespace_id: optional_number(&message, "namespaceid")?,
-        sdk_revision: optional_number(&message, "sdkrevision")?,
-        quiet: optional_number(&message, "quiet")?,
-        port: optional_number(&message, "port")?,
-        game_name: optional_owned(&message, "gamename"),
-        user: optional_owned(&message, "user"),
-        unique_nick: optional_owned(&message, "uniquenick"),
+        user_challenge,
+        auth_token,
+        client_response: non_empty(client_response),
+        partner_id: parse_optional_number(partner_id, "partnerid")?,
+        product_id: parse_optional_number(product_id, "productid")?,
+        namespace_id: parse_optional_number(namespace_id, "namespaceid")?,
+        sdk_revision: parse_optional_number(sdk_revision, "sdkrevision")?,
+        quiet: parse_optional_number(quiet, "quiet")?,
+        port: parse_optional_number(port, "port")?,
+        game_name: non_empty(game_name),
+        user: non_empty(user),
+        unique_nick: non_empty(unique_nick),
     })
 }
 
@@ -129,26 +170,41 @@ pub struct GetProfileRequest {
 /// The game's stats callback queues this lookup for row display names.
 /// Native request: 0x00ac1158..0x00ac11f8; response parser: 0x00ac0280.
 pub fn parse_get_profile(message: &str) -> Result<GetProfileRequest, GpError> {
-    let fields = parse_fields(message)?;
-    if fields.command != "getprofile" {
+    let (command, mut tokens) = split_fields(message)?;
+    if command != "getprofile" {
         return Err(GpError::UnexpectedCommand);
     }
-    let number = |name| {
-        if fields.values.iter().filter(|(key, _)| *key == name).count() != 1 {
+    let mut profile_id: Option<&str> = None;
+    let mut session_key: Option<&str> = None;
+    let mut operation_id: Option<&str> = None;
+    while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
+        let slot: Option<(&mut Option<&str>, &'static str)> = match key {
+            "profileid" => Some((&mut profile_id, "profileid")),
+            "sesskey" => Some((&mut session_key, "sesskey")),
+            "id" => Some((&mut operation_id, "id")),
+            _ => None,
+        };
+        if let Some((slot, field_name)) = slot
+            && slot.replace(val).is_some()
+        {
+            return Err(GpError::InvalidField(field_name));
+        }
+    }
+    let parse_id = |found: Option<&str>, name: &'static str| -> Result<u32, GpError> {
+        let raw = required_str(found, name, 10)?;
+        if !raw.bytes().all(|b| b.is_ascii_digit()) {
             return Err(GpError::InvalidField(name));
         }
-        let number: u32 = required(&fields, name, 10)?
-            .parse()
-            .map_err(|_| GpError::InvalidField(name))?;
-        if number == 0 || number > i32::MAX as u32 {
+        let number: u32 = raw.parse().map_err(|_| GpError::InvalidField(name))?;
+        if number == 0 {
             return Err(GpError::InvalidField(name));
         }
         Ok(number)
     };
     Ok(GetProfileRequest {
-        profile_id: number("profileid")?,
-        session_key: number("sesskey")?,
-        operation_id: number("id")?,
+        profile_id: parse_id(profile_id, "profileid")?,
+        session_key: parse_id(session_key, "sesskey")?,
+        operation_id: parse_id(operation_id, "id")?,
     })
 }
 
@@ -190,15 +246,7 @@ pub fn profile_info_error(operation_id: u32, message: &str) -> String {
 
 /// Server challenge message. The connect operation is always id 1 in the SDK.
 pub fn challenge_message(server_challenge: &str) -> Result<String, GpError> {
-    if server_challenge.is_empty() {
-        return Err(GpError::MissingField("challenge"));
-    }
-    if server_challenge.len() > MAX_SERVER_CHALLENGE_BYTES {
-        return Err(GpError::FieldTooLong("challenge"));
-    }
-    if !is_safe_value(server_challenge) {
-        return Err(GpError::InvalidField("challenge"));
-    }
+    check_text(server_challenge, "challenge", MAX_SERVER_CHALLENGE_BYTES)?;
     Ok(format!(
         "\\lc\\1\\challenge\\{server_challenge}\\id\\1\\final\\"
     ))
@@ -235,24 +283,16 @@ pub fn login_response(success: &LoginSuccess<'_>) -> Result<String, GpError> {
     if success.profile_id == 0 {
         return Err(GpError::InvalidField("profileid"));
     }
-    if success.unique_nick.is_empty() {
-        return Err(GpError::MissingField("uniquenick"));
-    }
-    if success.unique_nick.len() > MAX_UNIQUE_NICK_BYTES {
-        return Err(GpError::FieldTooLong("uniquenick"));
-    }
-    if !is_safe_value(success.unique_nick) {
-        return Err(GpError::InvalidField("uniquenick"));
-    }
+    check_text(success.unique_nick, "uniquenick", MAX_UNIQUE_NICK_BYTES)?;
     if !success.login_ticket.is_empty() {
-        if success.login_ticket.len() > MAX_LOGIN_TICKET_BYTES {
-            return Err(GpError::FieldTooLong("lt"));
-        }
-        if !is_safe_value(success.login_ticket) {
-            return Err(GpError::InvalidField("lt"));
-        }
+        check_text(success.login_ticket, "lt", MAX_LOGIN_TICKET_BYTES)?;
     }
-    if success.proof.len() != 32 || !success.proof.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if success.proof.len() != 32
+        || !success
+            .proof
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(GpError::InvalidField("proof"));
     }
 
@@ -297,16 +337,22 @@ pub fn error_message_non_fatal(code: u16, message: &str) -> String {
 }
 
 fn error_with(code: u16, fatal: bool, message: &str) -> String {
-    let message: String = message
-        .chars()
-        .map(|character| match character {
+    let mut sanitized = String::with_capacity(message.len().min(128));
+    for character in message.chars() {
+        let ch = match character {
             '\\' | '\r' | '\n' | '\0' => ' ',
             other => other,
-        })
-        .take(128)
-        .collect();
+        };
+        if sanitized.len() + ch.len_utf8() > 128 {
+            break;
+        }
+        sanitized.push(ch);
+    }
+    if sanitized.eq_ignore_ascii_case("final") {
+        sanitized.push('.');
+    }
     let fatal = if fatal { "\\fatal\\" } else { "" };
-    format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{message}\\final\\")
+    format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{sanitized}\\final\\")
 }
 
 /// Keep-alive the client answers on its presence connection.
@@ -366,19 +412,228 @@ fn challenge_hash(
     format!("{:x}", input.finalize())
 }
 
-/// Offset one past the first `\final\` terminator, if the buffer contains one.
-pub fn find_message_end(data: &[u8]) -> Option<usize> {
-    data.windows(MESSAGE_END.len())
-        .position(|window| window == MESSAGE_END)
-        .map(|position| position + MESSAGE_END.len())
+const FINAL_TOKEN: &[u8; 5] = b"final";
+
+/// Result of feeding a chunk of wire bytes into [`FrameDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStep {
+    /// Consumed the entire input chunk; more bytes are required to reach `\final\`.
+    Incomplete,
+    /// Reached the terminal `Final` state after consuming `usize` bytes from the
+    /// provided chunk. Any remaining bytes belong to the next frame.
+    Complete(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameState {
+    /// Expecting the opening `\` of a GP frame.
+    Start,
+    /// Opening `\` read; expecting the first (non-`\`) byte of the command word.
+    CommandStart,
+    /// Reading the command word until `\`.
+    Command,
+    /// Reading the command's value (may be empty) until `\`, which enters [`Self::Slash`].
+    CommandValue,
+    /// Delimiter state immediately following a complete `(command, command_value)` or
+    /// `(key, value)` pair.
+    ///
+    /// Only this state may transition into matching the `final\` terminator.
+    Slash,
+    /// Matching the `final\` terminator strictly after [`Self::Slash`] (`1..=5` bytes matched).
+    /// Any diverging non-`\` byte demotes to [`Self::Key`]; `\` before byte 5 finishes a
+    /// short key (`f`, `fi`, `fin`, `fina`) and enters [`Self::Value`].
+    FinalPrefix(u8),
+    /// Reading an ordinary key name until `\`.
+    Key,
+    /// Reading a field value (may be empty) until `\`, which returns to [`Self::Slash`].
+    /// Cannot transition into [`Self::Final`].
+    Value,
+    /// Terminal state: `\final\` matched strictly following [`Self::Slash`].
+    Final,
+    /// Latched error state; remains failed until [`FrameDecoder::reset`].
+    Failed(GpError),
+}
+
+/// Incremental byte-stepped state machine for framing GP wire messages
+/// (`\<command>\<cmd_value>(\<key>\<value>)*\final\`).
+///
+/// Enforces [`MAX_MESSAGE_BYTES`], rejects forbidden control bytes (`\r`, `\n`, `\0`),
+/// enforces key/value parity, and allows entering the terminal `Final` state **only**
+/// immediately following a pair-closing `Slash` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameDecoder {
+    state: FrameState,
+    bytes_read: usize,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameDecoder {
+    pub const fn new() -> Self {
+        Self {
+            state: FrameState::Start,
+            bytes_read: 0,
+        }
+    }
+
+    pub const fn reset(&mut self) {
+        self.state = FrameState::Start;
+        self.bytes_read = 0;
+    }
+
+    /// Total wire bytes consumed for the current frame so far.
+    pub const fn bytes_read(&self) -> usize {
+        self.bytes_read
+    }
+
+    /// Whether the decoder has reached the terminal `Final` state.
+    pub const fn is_final(&self) -> bool {
+        matches!(self.state, FrameState::Final)
+    }
+
+    /// Advance the state machine by exactly one wire byte.
+    ///
+    /// Returns `Ok(true)` on the byte that completes the frame (transitioning into
+    /// `Final`), `Ok(false)` when more bytes are needed, or `Err(GpError)` on any
+    /// framing violation or length overflow.
+    pub fn step(&mut self, byte: u8) -> Result<bool, GpError> {
+        if let FrameState::Failed(err) = self.state {
+            return Err(err);
+        }
+        if matches!(self.state, FrameState::Final) {
+            return self.fail(GpError::NotDelimited);
+        }
+        self.bytes_read += 1;
+        if self.bytes_read > MAX_MESSAGE_BYTES {
+            return self.fail(GpError::MessageTooLong);
+        }
+        if matches!(byte, b'\r' | b'\n' | 0) {
+            return self.fail(GpError::NotDelimited);
+        }
+
+        match self.state {
+            FrameState::Start => {
+                if byte == b'\\' {
+                    self.state = FrameState::CommandStart;
+                    Ok(false)
+                } else {
+                    self.fail(GpError::NotDelimited)
+                }
+            }
+            FrameState::CommandStart => {
+                if byte == b'\\' {
+                    self.fail(GpError::OddFieldCount)
+                } else {
+                    self.state = FrameState::Command;
+                    Ok(false)
+                }
+            }
+            FrameState::Command => {
+                if byte == b'\\' {
+                    self.state = FrameState::CommandValue;
+                }
+                Ok(false)
+            }
+            FrameState::CommandValue => {
+                if byte == b'\\' {
+                    self.state = FrameState::Slash;
+                }
+                Ok(false)
+            }
+            FrameState::Slash => match byte {
+                b'f' => {
+                    self.state = FrameState::FinalPrefix(1);
+                    Ok(false)
+                }
+                b'\\' => self.fail(GpError::NotDelimited),
+                _ => {
+                    self.state = FrameState::Key;
+                    Ok(false)
+                }
+            },
+            FrameState::FinalPrefix(matched) => {
+                if matched == 5 {
+                    if byte == b'\\' {
+                        self.state = FrameState::Final;
+                        Ok(true)
+                    } else {
+                        self.state = FrameState::Key;
+                        Ok(false)
+                    }
+                } else if byte == b'\\' {
+                    self.state = FrameState::Value;
+                    Ok(false)
+                } else if byte == FINAL_TOKEN[matched as usize] {
+                    self.state = FrameState::FinalPrefix(matched + 1);
+                    Ok(false)
+                } else {
+                    self.state = FrameState::Key;
+                    Ok(false)
+                }
+            }
+            FrameState::Key => {
+                if byte == b'\\' {
+                    self.state = FrameState::Value;
+                }
+                Ok(false)
+            }
+            FrameState::Value => {
+                if byte == b'\\' {
+                    self.state = FrameState::Slash;
+                }
+                Ok(false)
+            }
+            FrameState::Final | FrameState::Failed(_) => unreachable!(),
+        }
+    }
+
+    /// Feed a chunk of wire bytes into the state machine.
+    ///
+    /// Stops immediately upon reaching the terminal `Final` state, returning the
+    /// exact byte count consumed from `chunk`.
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<FrameStep, GpError> {
+        if let FrameState::Failed(err) = self.state {
+            return Err(err);
+        }
+        if matches!(self.state, FrameState::Final) {
+            return Ok(FrameStep::Complete(0));
+        }
+        for (index, &byte) in chunk.iter().enumerate() {
+            if self.step(byte)? {
+                return Ok(FrameStep::Complete(index + 1));
+            }
+        }
+        Ok(FrameStep::Incomplete)
+    }
+
+    fn fail(&mut self, err: GpError) -> Result<bool, GpError> {
+        self.state = FrameState::Failed(err);
+        Err(err)
+    }
+}
+
+/// Offset one past the first complete GP frame terminated by `\final\` at a
+/// valid key/pair `Slash` boundary, if `data` contains one.
+pub fn find_message_end(data: &[u8]) -> Option<usize> {
+    let mut decoder = FrameDecoder::new();
+    match decoder.feed(data) {
+        Ok(FrameStep::Complete(end)) => Some(end),
+        Ok(FrameStep::Incomplete) | Err(_) => None,
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 struct Fields<'a> {
     command: &'a str,
     values: Vec<(&'a str, &'a str)>,
 }
 
+#[cfg(test)]
 fn parse_fields(message: &str) -> Result<Fields<'_>, GpError> {
     let (command, mut tokens) = split_fields(message)?;
     let values = std::iter::from_fn(|| Some((tokens.next()?, tokens.next()?))).collect();
@@ -386,28 +641,35 @@ fn parse_fields(message: &str) -> Result<Fields<'_>, GpError> {
 }
 
 fn split_fields(message: &str) -> Result<(&str, std::str::Split<'_, char>), GpError> {
-    if message.len() > MAX_MESSAGE_BYTES {
+    let bytes = message.as_bytes();
+    if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(GpError::MessageTooLong);
     }
-    let body = message
-        .strip_suffix("\\final\\")
-        .unwrap_or(message)
-        .strip_prefix('\\')
-        .ok_or(GpError::NotDelimited)?;
-    let mut tokens = body.split('\\');
-    let command = tokens.next().ok_or(GpError::OddFieldCount)?;
-    if command.is_empty() || tokens.next().is_none() || !tokens.clone().count().is_multiple_of(2) {
-        return Err(GpError::OddFieldCount);
-    }
-    if body.contains(['\r', '\n', '\0']) {
-        return Err(GpError::NotDelimited);
+    let mut decoder = FrameDecoder::new();
+    match decoder.feed(bytes)? {
+        FrameStep::Complete(consumed) if consumed == bytes.len() => {}
+        FrameStep::Complete(_) => return Err(GpError::NotDelimited),
+        FrameStep::Incomplete => {
+            // A `\final\` that landed in a value/command-value position advances back
+            // to `Slash` instead of `Final`, indicating an odd token count before the
+            // intended terminator.
+            if matches!(decoder.state, FrameState::Slash) && bytes.ends_with(MESSAGE_END) {
+                return Err(GpError::OddFieldCount);
+            }
+            return Err(GpError::NotDelimited);
+        }
     }
 
-    // The wire form is `\command\command-value\key\value...`: token 0 is the
-    // command and token 1 its (usually empty) value.
+    // Validated by `FrameDecoder`: starts with `\`, ends with `\final\` after a
+    // complete `(command, command_value)` plus zero or more `(key, value)` pairs.
+    let body = &message[1..message.len() - MESSAGE_END.len()];
+    let mut tokens = body.split('\\');
+    let command = tokens.next().expect("FrameDecoder validated command");
+    let _command_value = tokens.next().expect("FrameDecoder validated command value");
     Ok((command, tokens))
 }
 
+#[cfg(test)]
 fn value<'a>(message: &Fields<'a>, key: &str) -> Option<&'a str> {
     message
         .values
@@ -416,12 +678,12 @@ fn value<'a>(message: &Fields<'a>, key: &str) -> Option<&'a str> {
         .map(|(_, value)| *value)
 }
 
-fn required<'a>(
-    message: &'a Fields<'a>,
+fn required_str<'a>(
+    found: Option<&'a str>,
     key: &'static str,
     max: usize,
 ) -> Result<&'a str, GpError> {
-    let found = value(message, key).ok_or(GpError::MissingField(key))?;
+    let found = found.ok_or(GpError::MissingField(key))?;
     if found.is_empty() {
         return Err(GpError::MissingField(key));
     }
@@ -431,29 +693,42 @@ fn required<'a>(
     Ok(found)
 }
 
-fn optional_owned(message: &Fields<'_>, key: &str) -> Option<String> {
-    value(message, key)
-        .filter(|found| !found.is_empty())
-        .map(str::to_owned)
+fn non_empty(found: Option<&str>) -> Option<&str> {
+    found.filter(|value| !value.is_empty())
 }
 
 /// An absent or empty field is `None`; present but unparseable in the target
 /// type (a negative `port`, say) is rejected rather than defaulted.
-fn optional_number<T: std::str::FromStr>(
-    message: &Fields<'_>,
+fn parse_optional_number<T: std::str::FromStr>(
+    found: Option<&str>,
     key: &'static str,
 ) -> Result<Option<T>, GpError> {
-    match value(message, key).filter(|found| !found.is_empty()) {
-        Some(found) => found
+    match non_empty(found) {
+        Some(found) if !found.starts_with('+') => found
             .parse()
             .map(Some)
             .map_err(|_| GpError::InvalidField(key)),
+        Some(_) => Err(GpError::InvalidField(key)),
         None => Ok(None),
     }
 }
 
+fn check_text(value: &str, key: &'static str, max: usize) -> Result<(), GpError> {
+    if value.is_empty() {
+        return Err(GpError::MissingField(key));
+    }
+    if value.len() > max {
+        return Err(GpError::FieldTooLong(key));
+    }
+    if !is_safe_value(value) {
+        return Err(GpError::InvalidField(key));
+    }
+    Ok(())
+}
+
 fn is_safe_value(value: &str) -> bool {
     !value.is_empty()
+        && !value.eq_ignore_ascii_case("final")
         && value
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && byte != b'\\')

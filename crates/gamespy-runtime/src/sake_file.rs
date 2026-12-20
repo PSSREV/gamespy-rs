@@ -34,7 +34,7 @@ pub fn handle_download<'a>(
     if !request.body.is_empty() {
         return Some(response(400, "Bad Request", b"Unexpected body", None));
     }
-    let Some((file_id, sent_game, profile_id)) = query(&request.target) else {
+    let Some((file_id, sent_game, profile_id)) = query(request.target) else {
         return Some(response(400, "Bad Request", b"Invalid query", None));
     };
     if i64::from(sent_game) != game_id {

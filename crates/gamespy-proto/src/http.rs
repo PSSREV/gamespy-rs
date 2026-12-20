@@ -44,22 +44,31 @@ pub struct Request {
 /// which must not pass through the SOAP services' UTF-8 body conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawRequest<'a> {
-    pub method: String,
-    pub target: String,
-    pub host: Option<String>,
-    pub soap_action: Option<String>,
+    pub method: &'a str,
+    pub target: &'a str,
+    pub host: Option<&'a str>,
+    pub soap_action: Option<&'a str>,
     pub keep_alive: bool,
-    pub content_type: Option<String>,
+    pub content_type: Option<&'a str>,
     pub body: &'a [u8],
 }
 
 pub fn parse_raw_request(data: &[u8]) -> Result<RawRequest<'_>, HttpError> {
-    if data.len() > MAX_REQUEST_BYTES {
+    parse_raw_request_with_limit(data, MAX_REQUEST_BYTES, MAX_BODY_BYTES)
+}
+
+/// Parse a raw HTTP request with explicit total and body size limits.
+pub fn parse_raw_request_with_limit(
+    data: &[u8],
+    max_request_bytes: usize,
+    max_body_bytes: usize,
+) -> Result<RawRequest<'_>, HttpError> {
+    if data.len() > max_request_bytes {
         return Err(HttpError::TooLarge);
     }
     let end = header_end(data).ok_or(HttpError::MalformedRequestLine)?;
     let headers = std::str::from_utf8(&data[..end]).map_err(|_| HttpError::NotUtf8)?;
-    let length = content_length(headers)?.unwrap_or(0);
+    let length = content_length_with_limit(headers, max_body_bytes)?.unwrap_or(0);
     if data.len() - end != length {
         return Err(HttpError::BadContentLength);
     }
@@ -91,7 +100,9 @@ pub fn header_end(data: &[u8]) -> Option<usize> {
         let at = index + data[index..].iter().position(|byte| *byte == b'\n')?;
         match data.get(at + 1) {
             Some(b'\n') => return Some(at + 2),
-            Some(b'\r') if data.get(at + 2) == Some(&b'\n') => return Some(at + 3),
+            Some(b'\r') if at > 0 && data[at - 1] == b'\r' && data.get(at + 2) == Some(&b'\n') => {
+                return Some(at + 3);
+            }
             _ => index = at + 1,
         }
     }
@@ -105,26 +116,48 @@ fn is_token(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-/// Header lines of a complete block, as name and trimmed value.
-///
-/// The request line is skipped, and the empty line left by the terminator is
-/// dropped; an interior empty line cannot occur, because it would have been the
-/// terminator [`header_end`] stopped at. A line with no colon, or a name that
-/// is not a token, is an error rather than a line to skip: `Content-Length : 5`
-/// and a space-folded continuation are both shapes another reader of the same
-/// bytes could attribute differently, and the only client never sends either.
-fn header_lines(headers: &str) -> impl Iterator<Item = Result<(&str, &str), HttpError>> {
-    headers
-        .lines()
-        .skip(1)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (name, value) = line.split_once(':').ok_or(HttpError::MalformedHeader)?;
-            if !is_token(name) {
+fn strip_header_terminator(headers: &str) -> Result<(&str, &str), HttpError> {
+    let bytes = headers.as_bytes();
+    if let Some(stripped) = headers.strip_suffix("\r\n\r\n") {
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
                 return Err(HttpError::MalformedHeader);
             }
-            Ok((name, value.trim()))
-        })
+            if byte == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                return Err(HttpError::MalformedHeader);
+            }
+        }
+        Ok((stripped, "\r\n"))
+    } else if let Some(stripped) = headers.strip_suffix("\n\n") {
+        if bytes.contains(&b'\r') {
+            return Err(HttpError::MalformedHeader);
+        }
+        Ok((stripped, "\n"))
+    } else {
+        Err(HttpError::MalformedHeader)
+    }
+}
+
+/// Header lines of a complete block, as name and trimmed value.
+///
+/// The request line is skipped and the terminating empty line is stripped by
+/// `strip_header_terminator`, so any interior empty line, non-token header
+/// name, or control byte inside a value fails cleanly with `MalformedHeader`.
+fn header_lines<'a>(
+    stripped: &'a str,
+    sep: &'a str,
+) -> impl Iterator<Item = Result<(&'a str, &'a str), HttpError>> {
+    stripped.split(sep).skip(1).map(|line| {
+        let (name, value) = line.split_once(':').ok_or(HttpError::MalformedHeader)?;
+        if !is_token(name)
+            || value
+                .bytes()
+                .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+        {
+            return Err(HttpError::MalformedHeader);
+        }
+        Ok((name, value.trim_matches([' ', '\t'])))
+    })
 }
 
 /// Length of the body a complete header block declares, or `None` for none.
@@ -144,19 +177,19 @@ fn header_lines(headers: &str) -> impl Iterator<Item = Result<(&str, &str), Http
 /// value, for the same reason: two different declared lengths are precisely the
 /// disagreement an intermediary could be made to settle the other way.
 pub fn content_length(headers: &str) -> Result<Option<usize>, HttpError> {
-    // A bare LF inside a CRLF-framed block ends the headers for some readers
-    // and not others, so it is never allowed to mean anything here.
-    if headers.ends_with("\r\n\r\n") {
-        let mut previous = 0u8;
-        for byte in headers.bytes() {
-            if byte == b'\n' && previous != b'\r' {
-                return Err(HttpError::MalformedHeader);
-            }
-            previous = byte;
-        }
-    }
+    content_length_with_limit(headers, MAX_BODY_BYTES)
+}
+
+/// Apply the same strict framing rules with an explicit body bound, for private
+/// transports whose envelopes are larger than the public GameSpy requests.
+/// This does not change the limits used by the public request parsers.
+pub fn content_length_with_limit(
+    headers: &str,
+    max_body_bytes: usize,
+) -> Result<Option<usize>, HttpError> {
+    let (stripped, sep) = strip_header_terminator(headers)?;
     let mut length = None;
-    for pair in header_lines(headers) {
+    for pair in header_lines(stripped, sep) {
         let (name, value) = pair?;
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(HttpError::UnsupportedTransferEncoding);
@@ -170,7 +203,7 @@ pub fn content_length(headers: &str) -> Result<Option<usize>, HttpError> {
             return Err(HttpError::BadContentLength);
         }
         let parsed: usize = value.parse().map_err(|_| HttpError::BadContentLength)?;
-        if parsed > MAX_BODY_BYTES {
+        if parsed > max_body_bytes {
             return Err(HttpError::TooLarge);
         }
         length = Some(parsed);
@@ -179,21 +212,22 @@ pub fn content_length(headers: &str) -> Result<Option<usize>, HttpError> {
 }
 
 /// Everything both request types read out of a header block.
-struct Head {
-    method: String,
-    target: String,
-    host: Option<String>,
-    soap_action: Option<String>,
+struct Head<'a> {
+    method: &'a str,
+    target: &'a str,
+    host: Option<&'a str>,
+    soap_action: Option<&'a str>,
     keep_alive: bool,
-    content_type: Option<String>,
+    content_type: Option<&'a str>,
 }
 
 /// Parse a complete header block. The body is the caller's business, because
 /// the two public entry points disagree about what a body may contain: one
 /// requires UTF-8, the other carries DIME bytes.
-fn parse_head(headers: &str) -> Result<Head, HttpError> {
-    let first = headers
-        .lines()
+fn parse_head<'a>(headers: &'a str) -> Result<Head<'a>, HttpError> {
+    let (stripped, sep) = strip_header_terminator(headers)?;
+    let first = stripped
+        .split(sep)
         .next()
         .ok_or(HttpError::MalformedRequestLine)?;
     let (method, target, keep_alive) = parse_request_line(first)?;
@@ -205,17 +239,46 @@ fn parse_head(headers: &str) -> Result<Head, HttpError> {
         keep_alive,
         content_type: None,
     };
-    for pair in header_lines(headers) {
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    for pair in header_lines(stripped, sep) {
         let (name, value) = pair?;
         if name.eq_ignore_ascii_case("host") {
-            head.host = Some(value.to_owned());
+            if head.host.is_some() {
+                return Err(HttpError::MalformedHeader);
+            }
+            head.host = Some(value);
         } else if name.eq_ignore_ascii_case("soapaction") {
-            head.soap_action = Some(value.trim_matches('"').to_owned());
+            if head.soap_action.is_some() {
+                return Err(HttpError::MalformedHeader);
+            }
+            head.soap_action = Some(value.trim_matches('"'));
         } else if name.eq_ignore_ascii_case("connection") {
-            head.keep_alive = value.eq_ignore_ascii_case("keep-alive");
+            for raw_token in value.split(',') {
+                let token = raw_token.trim_matches([' ', '\t']);
+                if token.is_empty() {
+                    continue;
+                }
+                if !is_token(token) {
+                    return Err(HttpError::MalformedHeader);
+                }
+                if token.eq_ignore_ascii_case("close") {
+                    saw_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
+            }
         } else if name.eq_ignore_ascii_case("content-type") {
-            head.content_type = Some(value.to_owned());
+            if head.content_type.is_some() {
+                return Err(HttpError::MalformedHeader);
+            }
+            head.content_type = Some(value);
         }
+    }
+    if saw_close {
+        head.keep_alive = false;
+    } else if saw_keep_alive {
+        head.keep_alive = true;
     }
     Ok(head)
 }
@@ -227,7 +290,7 @@ fn parse_head(headers: &str) -> Result<Head, HttpError> {
 /// right default when that header is absent. The version is read from the third
 /// field rather than searched for anywhere in the line, so a target such as
 /// `/x?v=HTTP/1.1` on an HTTP/1.0 request can no longer turn keep-alive on.
-fn parse_request_line(line: &str) -> Result<(String, String, bool), HttpError> {
+fn parse_request_line(line: &str) -> Result<(&str, &str, bool), HttpError> {
     let mut fields = line.split(' ');
     let method = fields.next().unwrap_or_default();
     let target = fields.next().unwrap_or_default();
@@ -245,30 +308,19 @@ fn parse_request_line(line: &str) -> Result<(String, String, bool), HttpError> {
         "HTTP/1.0" => false,
         _ => return Err(HttpError::MalformedRequestLine),
     };
-    Ok((method.to_owned(), target.to_owned(), keep_alive))
+    Ok((method, target, keep_alive))
 }
 
 /// Parse a complete request: header block plus exactly `Content-Length` bytes.
 pub fn parse_request(data: &[u8]) -> Result<Request, HttpError> {
-    if data.len() > MAX_REQUEST_BYTES {
-        return Err(HttpError::TooLarge);
-    }
-    let end = header_end(data).ok_or(HttpError::MalformedRequestLine)?;
-    let headers = std::str::from_utf8(&data[..end]).map_err(|_| HttpError::NotUtf8)?;
-    let body = std::str::from_utf8(&data[end..]).map_err(|_| HttpError::NotUtf8)?;
-
-    // The same gate the framing layer uses, so this entry point cannot be the
-    // one that accepts a chunked or doubly-declared body.
-    if body.len() != content_length(headers)?.unwrap_or(0) {
-        return Err(HttpError::BadContentLength);
-    }
-    let head = parse_head(headers)?;
+    let raw = parse_raw_request(data)?;
+    let body = std::str::from_utf8(raw.body).map_err(|_| HttpError::NotUtf8)?;
     Ok(Request {
-        method: head.method,
-        target: head.target,
-        host: head.host,
-        soap_action: head.soap_action,
-        keep_alive: head.keep_alive,
+        method: raw.method.to_owned(),
+        target: raw.target.to_owned(),
+        host: raw.host.map(str::to_owned),
+        soap_action: raw.soap_action.map(str::to_owned),
+        keep_alive: raw.keep_alive,
         body: body.to_owned(),
     })
 }
@@ -301,6 +353,16 @@ pub fn soap_response(body: &str, keep_alive: bool) -> Vec<u8> {
 }
 
 pub fn escape_xml(value: &str) -> String {
+    escape_xml_cow(value).into_owned()
+}
+
+pub(crate) fn escape_xml_cow(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return std::borrow::Cow::Borrowed(value);
+    }
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -312,41 +374,75 @@ pub fn escape_xml(value: &str) -> String {
             other => escaped.push(other),
         }
     }
-    escaped
+    std::borrow::Cow::Owned(escaped)
+}
+
+/// Scan from the `<` at `start` to the byte offset immediately after the
+/// closing delimiter of a comment, CDATA section, PI, declaration, or tag.
+/// Returns `None` on unterminated constructs.
+fn scan_markup(xml: &str, start: usize) -> Option<usize> {
+    let rest = &xml[start..];
+    for (open, close_delim) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
+        if let Some(after_open) = rest.strip_prefix(open) {
+            let close = after_open.find(close_delim)?;
+            return Some(start + open.len() + close + close_delim.len());
+        }
+    }
+    let mut quote: Option<u8> = None;
+    for (offset, byte) in rest.as_bytes().iter().enumerate().skip(1) {
+        match quote {
+            Some(q) if *byte == q => quote = None,
+            Some(_) => {}
+            None if *byte == b'"' || *byte == b'\'' => quote = Some(*byte),
+            None if *byte == b'>' => return Some(start + offset + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+fn tag_local_name(tag: &str) -> &str {
+    let trimmed = tag.trim_end_matches('/').trim();
+    let name_end = trimmed
+        .find(|character: char| character.is_whitespace())
+        .unwrap_or(trimmed.len());
+    local_name(&trimmed[..name_end])
 }
 
 /// Elements with this local name, in document order, as inner text.
 ///
 /// Prefixes are ignored, so `ns1:gameid` matches `gameid`, and a self-closing
-/// element yields an empty string. Iteration stops at the first unterminated
-/// tag or unclosed match rather than guessing what a truncated document meant,
-/// so a caller cannot tell "no such element" from "nothing readable left" —
-/// which is what both wrappers below already assumed.
+/// element yields an empty string. Comments, CDATA, processing instructions,
+/// and `>` inside quoted attribute values are skipped properly. Iteration stops
+/// at the first unterminated construct or unclosed match.
 fn elements<'a>(xml: &'a str, local: &str) -> impl Iterator<Item = &'a str> {
     let mut cursor = 0;
     std::iter::from_fn(move || {
         loop {
             let relative = xml[cursor..].find('<')?;
             let start = cursor + relative;
-            let end = start + xml[start..].find('>')?;
-            let tag = &xml[start + 1..end];
-            cursor = end + 1;
-            if tag.starts_with(['/', '?', '!']) {
+            let after = scan_markup(xml, start)?;
+            let raw = &xml[start..after];
+            cursor = after;
+            if raw.starts_with("<!--")
+                || raw.starts_with("<![CDATA[")
+                || raw.starts_with("<?")
+                || raw.starts_with("<!")
+                || raw.starts_with("</")
+            {
                 continue;
             }
+            let tag = &xml[start + 1..after - 1];
             if tag.ends_with('/') {
-                if local_name(tag.trim_end_matches('/').trim()) == local {
+                if tag_local_name(tag) == local {
                     return Some("");
                 }
                 continue;
             }
-            let name_end = tag
-                .find(|character: char| character.is_whitespace())
-                .unwrap_or(tag.len());
-            if local_name(&tag[..name_end]) == local {
-                let close = find_close(xml, cursor, local)?;
+            if tag_local_name(tag) == local {
+                let (close, after_close) = find_close(xml, cursor, local)?;
                 let inner = &xml[cursor..close];
-                cursor = close;
+                cursor = after_close;
                 return Some(inner);
             }
         }
@@ -370,16 +466,35 @@ pub fn find_all_elements<'a>(xml: &'a str, local: &str) -> Vec<&'a str> {
     elements(xml, local).collect()
 }
 
-fn find_close(xml: &str, from: usize, local: &str) -> Option<usize> {
+fn find_close(xml: &str, from: usize, local: &str) -> Option<(usize, usize)> {
     let mut cursor = from;
-    while let Some(relative) = xml[cursor..].find("</") {
+    let mut depth = 1usize;
+    while let Some(relative) = xml[cursor..].find('<') {
         let start = cursor + relative;
-        let end = start + xml[start..].find('>')?;
-        let name = xml[start + 2..end].trim();
-        if local_name(name) == local {
-            return Some(start);
+        let after = scan_markup(xml, start)?;
+        let raw = &xml[start..after];
+        if raw.starts_with("<!--")
+            || raw.starts_with("<![CDATA[")
+            || raw.starts_with("<?")
+            || raw.starts_with("<!")
+        {
+            cursor = after;
+            continue;
         }
-        cursor = end + 1;
+        if let Some(close_name) = raw.strip_prefix("</").and_then(|s| s.strip_suffix('>')) {
+            if local_name(close_name.trim()) == local {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((start, after));
+                }
+            }
+        } else {
+            let tag = &xml[start + 1..after - 1];
+            if !tag.ends_with('/') && tag_local_name(tag) == local {
+                depth += 1;
+            }
+        }
+        cursor = after;
     }
     None
 }

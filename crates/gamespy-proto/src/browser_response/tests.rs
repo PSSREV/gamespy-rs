@@ -31,11 +31,16 @@ fn the_message_payload_takes_the_other_branch() {
 fn the_header_lengths_decode_the_way_the_client_computes_them() {
     let payload = empty_list_payload([1, 2, 3, 4], 6500);
     let block2 = [0xAAu8; 6];
-    let reply = encode([b'h'; 8], b"ABC123", [0x5A, 0x00], &block2, &payload).unwrap();
+    let reply = encode([b'h'; 8], b"ABC123", [0x5A, 0xA5], &block2, &payload).unwrap();
 
     // Exactly the client's arithmetic at 0x00aebdec and 0x00aebe0c.
     let len1 = (reply[0] ^ browser_crypt::LEN1_XOR).wrapping_add(2) as usize;
-    assert_eq!(len1, 3, "the length byte plus two block-1 bytes");
+    assert_eq!(len1, 4, "both length bytes plus two block-1 bytes");
+    assert_eq!(
+        &reply[1..1 + BLOCK1_LEN],
+        &[0x5A, 0xA5],
+        "both block-1 flag bytes survive intact before len2_byte"
+    );
     let len2 = (reply[len1 - 1] ^ browser_crypt::LEN2_XOR) as usize;
     assert_eq!(len2, block2.len());
     assert_eq!(&reply[len1..len1 + len2], &block2);

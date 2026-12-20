@@ -13,24 +13,50 @@
 //! its own rules, and no request shape is rewritten or normalised here.
 use gamespy_proto::http;
 use std::io::{Read, Write};
-// Shared framing and bounds checks for blocking TLS and async TCP readers.
-fn take_raw(buffered: &mut Vec<u8>, max_bytes: usize) -> Result<Option<Vec<u8>>, ()> {
-    if let Some(end) = http::header_end(buffered) {
-        let length = http::content_length(std::str::from_utf8(&buffered[..end]).map_err(|_| ())?)
-            .map_err(|_| ())?
-            .unwrap_or(0);
-        let total = end.checked_add(length).ok_or(())?;
-        if total > max_bytes {
-            return Err(());
+// Incremental framing state shared by blocking and async readers so neither
+// rescans headers from byte 0 nor re-parses Content-Length on every body chunk.
+#[derive(Default)]
+struct FrameState {
+    scanned: usize,
+    total: Option<usize>,
+}
+
+impl FrameState {
+    fn poll(
+        &mut self,
+        buffered: &mut Vec<u8>,
+        max_bytes: usize,
+        max_body_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ()> {
+        if self.total.is_none() {
+            if let Some(rel_end) = http::header_end(&buffered[self.scanned..]) {
+                let end = self.scanned + rel_end;
+                let length = http::content_length_with_limit(
+                    std::str::from_utf8(&buffered[..end]).map_err(|_| ())?,
+                    max_body_bytes,
+                )
+                .map_err(|_| ())?
+                .unwrap_or(0);
+                let total = end.checked_add(length).ok_or(())?;
+                if total > max_bytes {
+                    return Err(());
+                }
+                self.total = Some(total);
+            } else {
+                // Keep 3 bytes back so a `\r\n\r\n` split across reads is still found.
+                self.scanned = buffered.len().saturating_sub(3);
+            }
         }
-        if buffered.len() >= total {
+        if let Some(total) = self.total
+            && buffered.len() >= total
+        {
             return Ok(Some(buffered.drain(..total).collect()));
         }
+        if buffered.len() >= max_bytes {
+            return Err(());
+        }
+        Ok(None)
     }
-    if buffered.len() >= max_bytes {
-        return Err(());
-    }
-    Ok(None)
 }
 
 /// Read a bounded HTTP request from an existing stream; performs no DNS lookup.
@@ -39,18 +65,32 @@ pub fn read_raw(
     buffered: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
+    read_raw_with_body_limit(stream, buffered, max_bytes, http::MAX_BODY_BYTES)
+}
+
+/// Read strict HTTP framing with explicit total and body limits. Intended for
+/// private envelopes; public game endpoints should keep using [`read_raw`].
+pub fn read_raw_with_body_limit(
+    stream: &mut impl Read,
+    buffered: &mut Vec<u8>,
+    max_bytes: usize,
+    max_body_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut chunk = [0u8; 4096];
+    let mut state = FrameState::default();
     loop {
-        match take_raw(buffered, max_bytes) {
+        match state.poll(buffered, max_bytes, max_body_bytes) {
             Ok(Some(message)) => return Some(message),
             Ok(None) => {}
             Err(()) => return None,
         }
         let capacity = (max_bytes - buffered.len()).min(chunk.len());
-        let read = stream.read(&mut chunk[..capacity]).ok()?;
-        if read == 0 {
-            return None;
-        }
+        let read = match stream.read(&mut chunk[..capacity]) {
+            Ok(0) => return None,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         buffered.extend_from_slice(&chunk[..read]);
     }
 }
@@ -61,18 +101,32 @@ pub async fn read_raw_async(
     buffered: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
+    read_raw_async_with_body_limit(stream, buffered, max_bytes, http::MAX_BODY_BYTES).await
+}
+
+/// Read strict HTTP framing from an async runtime connection with explicit
+/// total and body size limits.
+pub async fn read_raw_async_with_body_limit(
+    stream: &mut crate::tcp::Connection,
+    buffered: &mut Vec<u8>,
+    max_bytes: usize,
+    max_body_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut chunk = [0u8; 4096];
+    let mut state = FrameState::default();
     loop {
-        match take_raw(buffered, max_bytes) {
+        match state.poll(buffered, max_bytes, max_body_bytes) {
             Ok(Some(message)) => return Some(message),
             Ok(None) => {}
             Err(()) => return None,
         }
         let capacity = (max_bytes - buffered.len()).min(chunk.len());
-        let read = stream.read(&mut chunk[..capacity]).await.ok()?;
-        if read == 0 {
-            return None;
-        }
+        let read = match stream.read(&mut chunk[..capacity]).await {
+            Ok(0) => return None,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         buffered.extend_from_slice(&chunk[..read]);
     }
 }

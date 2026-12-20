@@ -155,24 +155,20 @@ fn an_empty_value_is_data_and_an_empty_key_is_the_terminator() {
     assert_eq!(keys.pairs().count(), 3);
 }
 
-/// A block is truncated only when its last key has no value element at
-/// all, which on the wire means the datagram does not end with a NUL. A
-/// block ending `key NUL` is a host reporting an empty value, and the two
-/// are not distinguishable any other way.
+/// Truncated key blocks — mid-key, post-key-NUL without a value NUL, or
+/// mid-value without a terminating NUL — are all refused.
 #[test]
 fn a_block_whose_last_key_has_no_value_element_is_refused() {
-    let mut bytes = vec![packet_type::HEARTBEAT, 1, 2, 3, 4];
-    for part in ["gamename", "samplegamex"] {
-        bytes.extend_from_slice(part.as_bytes());
-        bytes.push(0);
+    for truncated in [
+        &b"\x03\x01\x02\x03\x04gamename\0samplegamex\0publicport"[..],
+        &b"\x03\x01\x02\x03\x04gamename\0samplegamex\0publicport\0"[..],
+        &b"\x03\x01\x02\x03\x04gamename\0samplegamex"[..],
+    ] {
+        let HostPacket::Heartbeat { keys, .. } = parse_host_packet(truncated).unwrap() else {
+            panic!()
+        };
+        assert_eq!(keys.validate(), Err(Qr2Error::DanglingKey), "{truncated:?}");
     }
-    // Cut mid-key: no terminating NUL after it.
-    bytes.extend_from_slice("publicport".as_bytes());
-
-    let HostPacket::Heartbeat { keys, .. } = parse_host_packet(&bytes).unwrap() else {
-        panic!()
-    };
-    assert_eq!(keys.validate(), Err(Qr2Error::DanglingKey));
 }
 
 #[test]

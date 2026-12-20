@@ -1,20 +1,36 @@
 [package]
 name = "gamespy-runtime"
-version = "0.1.3"
+version.workspace = true
 description = "Embeddable GameSpy service runtime"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "README.md"
 
 [features]
 default = []
-soap = ["gamespy-proto/soap"]
+soap = ["gamespy-proto/soap", "dep:md5", "dep:rsa", "dep:subtle", "dep:zeroize"]
 
 [dependencies]
 gamespy-proto = { workspace = true }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+md5 = { workspace = true, optional = true }
+rsa = { version = "0.10", features = ["pkcs1v15"], optional = true }
+subtle = { version = "2.6", optional = true }
+zeroize = { version = "1.8", optional = true }
+tokio = { version = "1.54", features = ["net", "time", "sync", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "io-util"] }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "auth"
+required-features = ["soap"]

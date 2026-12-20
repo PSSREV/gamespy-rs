@@ -187,10 +187,15 @@ pub mod packet_type {
     /// The value is `NN_INITACK` from the SDK's own `nninternal.h`, the
     /// header the [crate docs](crate) already cite for the negotiation
     /// labels. The client reads `porttype` out of the body, refuses the
-    /// packet if that value exceeds [`port_type::NEGOTIATION_3`], and marks
+    /// packet if that value exceeds [`super::port_type::NEGOTIATION_3`], and marks
     /// that one port type acknowledged; it leaves its retry loop only once
     /// every port type it probed has been.
     pub const INIT_ACK: u8 = 1;
+    /// `NN_ERTTEST`: external reachability test reply sent by the NATNeg
+    /// server during NATify (`NATify.c`) or reachability probing.
+    pub const ERT_TEST: u8 = 2;
+    /// `NN_ERTACK`: client reply echoing `NN_ERTTEST`.
+    pub const ERT_ACK: u8 = 3;
     /// What the negotiation server sends to each peer with the other's
     /// public address, once both sides have announced the same cookie.
     pub const CONNECT: u8 = 5;
@@ -199,11 +204,21 @@ pub mod packet_type {
     ///
     /// `NN_CONNECT_ACK` from the same header. The client sends it only for a
     /// CONNECT whose `finished` byte is `FINISHED_NOERROR`, which is why
-    /// [`connect`] must send that byte as zero.
+    /// [`super::connect`] must send that byte as zero.
     pub const CONNECT_ACK: u8 = 6;
     /// Handled alongside CONNECT (`0x00ae34b4`), same minimum size. Exchanged
     /// between the peers themselves rather than with this service.
     pub const CONNECT_PING: u8 = 7;
+    /// `NN_ADDRESS_CHECK`: sent by `NNStartNatDetection` (`NATify.c`) to ask a
+    /// NATNeg server for the client's observed public IPv4 address and port.
+    pub const ADDRESS_CHECK: u8 = 10;
+    /// `NN_ADDRESS_REPLY`: server reply to [`ADDRESS_CHECK`] carrying the
+    /// client's observed public IPv4 address and port in `InitPacket.localip`
+    /// and `InitPacket.localport`.
+    pub const ADDRESS_REPLY: u8 = 11;
+    /// `NN_NATIFY_REQUEST`: sent by `NNStartNatDetection` (`NATify.c`) to
+    /// request [`ERT_TEST`] replies testing NAT IP and port restriction.
+    pub const NATIFY_REQUEST: u8 = 12;
     /// What a peer sends the negotiation server when its negotiation ends,
     /// win or lose, and **keeps resending until it is acknowledged**.
     ///
@@ -250,7 +265,7 @@ pub mod packet_type {
     ///   minutes rather than the roughly five seconds an INIT budget allows;
     /// - reads the packet's own `state` byte at offset 13 and calls
     ///   `SendInitPackets` (`0x00865b18`) **only when it is
-    ///   [`preinit_state::READY`]** (`cmpwi`/`crorc` at
+    ///   [`super::preinit_state::READY`]** (`cmpwi`/`crorc` at
     ///   `0x00866304`-`0x00866310`).
     ///
     /// `SendInitPackets` has exactly two callers in that binary, this handler
@@ -261,19 +276,18 @@ pub mod packet_type {
     pub const PREINIT_ACK: u8 = 0x10;
 }
 
-/// The `state` byte at offset 13 of a [`packet_type::PREINIT`] exchange.
-///
-/// Read from the Homefront PS3 EBOOT's handler at
-/// `0x00866300`-`0x00866318`, which releases the peer into the INIT phase on
-/// [`READY`](preinit_state::READY) and parks it on anything else. The names
-/// are this project's; only the two values and their effects are observed.
+/// The `state` byte at offset 13 of a [`packet_type::PREINIT`] exchange,
+/// matching `NN_PREINIT_*` in the official v4 SDK `nninternal.h`.
 pub mod preinit_state {
-    /// Observed effect: the peer advances to its second preinit state, fires
-    /// the title's progress callback, and waits on a 10-second timer with 12
-    /// attempts. Use this to hold a peer whose partner has not arrived.
-    pub const WAITING: u8 = 1;
-    /// Observed effect: the peer calls `SendInitPackets`. This is the byte
-    /// that starts a negotiation.
+    /// `NN_PREINIT_WAITING_FOR_CLIENT`: partner has not yet pre-initialized.
+    /// Parks the peer in `ns_preinitack` on its 10-second timer (12 retries).
+    pub const WAITING_FOR_CLIENT: u8 = 0;
+    /// `NN_PREINIT_WAITING_FOR_MATCHUP`: waiting for matchup readiness.
+    /// Parks the peer in `ns_preinitack` on its 10-second timer (12 retries).
+    pub const WAITING_FOR_MATCHUP: u8 = 1;
+    /// Backwards-compatible alias for [`WAITING_FOR_MATCHUP`].
+    pub const WAITING: u8 = WAITING_FOR_MATCHUP;
+    /// `NN_PREINIT_READY`: releases the peer into the INIT phase (`SendInitPackets`).
     pub const READY: u8 = 2;
 }
 
@@ -447,6 +461,31 @@ pub struct Preinit {
     pub client_id: [u8; 4],
 }
 
+/// A NATify public-address discovery probe (`NN_ADDRESS_CHECK`).
+///
+/// Sent by `DiscoverMapping` (`NATify.c`) with `cookie` identifying the probe
+/// slot (`0`..=`3`) and `porttype` at offset 12 naming the matchup endpoint.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AddressCheck {
+    pub version: Version,
+    pub cookie: u32,
+    pub port_type: u8,
+}
+
+/// A NATify external-reachability probe (`NN_NATIFY_REQUEST`).
+///
+/// Sent by `DiscoverReachability` (`NATify.c`) with `cookie` (`NATIFY_COOKIE`,
+/// 777) and `porttype` at offset 12 selecting which reachability reply to send:
+/// `NN_PT_NN1` (solicited, same IP/port), `NN_PT_NN2` (unsolicited IP), or
+/// `NN_PT_NN3` (unsolicited port, preferring same IP + different port so
+/// Address-Restricted Cone NAT passes).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NatifyRequest {
+    pub version: Version,
+    pub cookie: u32,
+    pub port_type: u8,
+}
+
 /// A parsed negotiation packet.
 ///
 /// Every type the protocol defines parses to one of these variants, so a
@@ -462,8 +501,9 @@ pub enum Packet {
     /// See [`packet_type::PREINIT`].
     Preinit(Preinit),
     /// A peer acknowledging the CONNECT it was sent. Only the cookie is read:
-    /// it is what names the negotiation being acknowledged, and the body has
-    /// not been traced in this project.
+    /// it is what names the negotiation being acknowledged; use
+    /// [`connect_ack_client_index`] if the optional `clientindex` byte at
+    /// offset 13 is needed.
     ConnectAck {
         version: Version,
         cookie: u32,
@@ -472,11 +512,18 @@ pub enum Packet {
     /// acknowledged with [`report_ack`] or the peer stalls; see
     /// [`packet_type::REPORT`].
     Report(Report),
+    /// A NATify public-mapping check (`NN_ADDRESS_CHECK`), answered with
+    /// [`address_reply`].
+    AddressCheck(AddressCheck),
+    /// A NATify reachability request (`NN_NATIFY_REQUEST`), answered with
+    /// [`ert_test`].
+    NatifyRequest(NatifyRequest),
     /// A type this protocol defines that a negotiation server receives but
     /// acts on none of: its own [`packet_type::INIT_ACK`],
-    /// [`packet_type::CONNECT`] or [`packet_type::REPORT_ACK`] reflected
-    /// back, a [`packet_type::CONNECT_PING`] the peers exchange between
-    /// themselves, or a [`packet_type::PREINIT_ACK`].
+    /// [`packet_type::CONNECT`], [`packet_type::REPORT_ACK`],
+    /// [`packet_type::ERT_TEST`], [`packet_type::ERT_ACK`],
+    /// [`packet_type::ADDRESS_REPLY`] or [`packet_type::PREINIT_ACK`], or a
+    /// [`packet_type::CONNECT_PING`] the peers exchange between themselves.
     ///
     /// Recognised rather than refused so a listener records it as protocol
     /// traffic instead of as a malformed datagram.
@@ -500,6 +547,8 @@ impl Packet {
             Self::Init(init) => init.version,
             Self::Preinit(preinit) => preinit.version,
             Self::Report(report) => report.version,
+            Self::AddressCheck(check) => check.version,
+            Self::NatifyRequest(request) => request.version,
             Self::ConnectAck { version, .. } | Self::Unacted { version, .. } => *version,
         }
     }
@@ -510,6 +559,8 @@ impl Packet {
             Self::Init(init) => init.cookie,
             Self::Preinit(preinit) => preinit.cookie,
             Self::Report(report) => report.cookie,
+            Self::AddressCheck(check) => check.cookie,
+            Self::NatifyRequest(request) => request.cookie,
             Self::ConnectAck { cookie, .. } | Self::Unacted { cookie, .. } => *cookie,
         }
     }
@@ -534,6 +585,12 @@ const REPORT_NAME_OFFSET: usize = REPORT_NAT_OFFSET + 8;
 /// waiting for an acknowledgement, and refusing to parse one would mean
 /// refusing to release it. Absent fields are reported absent.
 pub fn report_of(datagram: &[u8]) -> Option<Report> {
+    if datagram.len() < HEADER_LEN
+        || !datagram.starts_with(&MAGIC)
+        || datagram[7] != packet_type::REPORT
+    {
+        return None;
+    }
     let cookie = cookie_of(datagram)?;
     let version = Version::from_byte(datagram[6])?;
     let game_name = datagram
@@ -541,7 +598,7 @@ pub fn report_of(datagram: &[u8]) -> Option<Report> {
         .and_then(|field| {
             let end = field.iter().position(|byte| *byte == 0)?;
             let name = std::str::from_utf8(&field[..end]).ok()?;
-            (!name.is_empty()).then(|| name.to_owned())
+            (!name.is_empty() && name.bytes().all(is_routing_name_byte)).then(|| name.to_owned())
         });
     Some(Report {
         version,
@@ -670,8 +727,21 @@ pub fn parse_accepting(
         packet_type::REPORT => Ok(Packet::Report(
             report_of(datagram).ok_or(NatNegError::TooShort)?,
         )),
+        packet_type::ADDRESS_CHECK => Ok(Packet::AddressCheck(AddressCheck {
+            version,
+            cookie,
+            port_type: *datagram.get(12).ok_or(NatNegError::TooShort)?,
+        })),
+        packet_type::NATIFY_REQUEST => Ok(Packet::NatifyRequest(NatifyRequest {
+            version,
+            cookie,
+            port_type: *datagram.get(12).ok_or(NatNegError::TooShort)?,
+        })),
         packet_type::INIT_ACK
+        | packet_type::ERT_TEST
+        | packet_type::ERT_ACK
         | packet_type::REPORT_ACK
+        | packet_type::ADDRESS_REPLY
         | packet_type::CONNECT
         | packet_type::CONNECT_PING
         | packet_type::PREINIT_ACK => Ok(Packet::Unacted {
@@ -704,11 +774,11 @@ pub fn parse_accepting(
 /// acknowledgement whose type exceeds [`port_type::NEGOTIATION_3`].
 ///
 /// The version byte is echoed rather than set to [`VERSION`] because echoing
-/// is free and cannot disagree with the peer. It is **not** load-bearing:
-/// `NNProcessData` checks the magic and nothing else, and `NN_PROTVER` is
-/// never compared on receive in the referenced SDK, which is also why
-/// [`parse`] does not gate on it and why [`connect`] can send [`VERSION`]
-/// outright.
+/// is free and cannot disagree with the peer. It is **not** load-bearing on
+/// the client side: `NNProcessData` checks the magic and nothing else, and
+/// `NN_PROTVER` is never compared on receive in the referenced SDK (though
+/// [`parse`] still gates on [`Version::SUPPORTED`] so unrecognised versions
+/// are refused cleanly).
 ///
 /// `None` when the datagram is shorter than a header, which is not an INIT.
 pub fn init_ack(init: &[u8]) -> Option<Vec<u8>> {
@@ -742,9 +812,30 @@ pub enum InitAckShape {
     Fields,
 }
 
+fn packet_with_header(version: u8, kind: u8, cookie: [u8; 4], len: usize) -> Vec<u8> {
+    let mut packet = vec![0u8; len];
+    packet[..MAGIC.len()].copy_from_slice(&MAGIC);
+    packet[6] = version;
+    packet[7] = kind;
+    packet[8..HEADER_LEN].copy_from_slice(&cookie);
+    packet
+}
+
+fn echo_packet(src: &[u8], min_len: usize, kind: u8, target_len: usize) -> Option<Vec<u8>> {
+    if src.len() < min_len || !src.starts_with(&MAGIC) {
+        return None;
+    }
+    let cookie: [u8; 4] = src[8..HEADER_LEN].try_into().ok()?;
+    let mut packet = packet_with_header(src[6], kind, cookie, target_len);
+    let copy_len = src.len().min(target_len).saturating_sub(HEADER_LEN);
+    packet[HEADER_LEN..HEADER_LEN + copy_len]
+        .copy_from_slice(&src[HEADER_LEN..HEADER_LEN + copy_len]);
+    Some(packet)
+}
+
 /// [`init_ack`] with the body shape chosen explicitly.
 pub fn init_ack_shaped(init: &[u8], shape: InitAckShape) -> Option<Vec<u8>> {
-    if init.len() < HEADER_LEN {
+    if init.len() < HEADER_LEN || !init.starts_with(&MAGIC) {
         return None;
     }
     if let InitAckShape::Fields = shape {
@@ -755,35 +846,27 @@ pub fn init_ack_shaped(init: &[u8], shape: InitAckShape) -> Option<Vec<u8>> {
             init.get(13).copied().unwrap_or(0),
         ));
     }
-    let mut packet = Vec::with_capacity(INIT_WITH_ADDRESS_LEN);
-    packet.extend_from_slice(&MAGIC);
-    packet.push(init[6]);
-    packet.push(packet_type::INIT_ACK);
-    packet.extend_from_slice(&init[8..HEADER_LEN]);
-    let body = init
-        .get(HEADER_LEN..INIT_WITH_ADDRESS_LEN)
-        .unwrap_or(&init[HEADER_LEN..]);
-    packet.extend_from_slice(body);
-    packet.resize(INIT_WITH_ADDRESS_LEN, 0);
-    debug_assert_eq!(packet.len(), INIT_WITH_ADDRESS_LEN);
-    Some(packet)
+    echo_packet(init, HEADER_LEN, packet_type::INIT_ACK, INIT_WITH_ADDRESS_LEN)
 }
 
 /// Build an INIT_ACK from fields rather than from the INIT's bytes.
-///
-/// [`INIT_WITH_ADDRESS_LEN`] bytes, the SDK's `INITPACKET_SIZE`, with the port
-/// type and client index set and the rest of the body zero. See
-/// [`InitAckShape::Fields`] for when that is the right shape; [`init_ack`] is
-/// the better default because it cannot disagree with the peer.
 pub fn init_ack_fields(version: Version, cookie: u32, port_type: u8, client_index: u8) -> Vec<u8> {
-    let mut packet = vec![0u8; INIT_WITH_ADDRESS_LEN];
-    packet[..MAGIC.len()].copy_from_slice(&MAGIC);
-    packet[6] = version.as_byte();
-    packet[7] = packet_type::INIT_ACK;
-    packet[8..HEADER_LEN].copy_from_slice(&cookie.to_be_bytes());
+    let mut packet = packet_with_header(
+        version.as_byte(),
+        packet_type::INIT_ACK,
+        cookie.to_be_bytes(),
+        INIT_WITH_ADDRESS_LEN,
+    );
     packet[12] = port_type;
     packet[13] = client_index;
     packet
+}
+
+/// Build the `NN_PREINIT_ACK` that answers `preinit`, carrying `state`.
+pub fn preinit_ack(preinit: &[u8], state: u8) -> Option<Vec<u8>> {
+    let mut packet = echo_packet(preinit, PREINIT_LEN, packet_type::PREINIT_ACK, PREINIT_LEN)?;
+    packet[13] = state;
+    Some(packet)
 }
 
 /// Build the REPORT_ACK that releases a peer from `ns_reportsent`.
@@ -801,33 +884,6 @@ pub fn init_ack_fields(version: Version, cookie: u32, port_type: u8, client_inde
 /// not interpret.
 ///
 /// `None` when the datagram is shorter than a header, which is not a report.
-/// Build the `NN_PREINIT_ACK` that answers `preinit`, carrying `state`.
-///
-/// Echoes the request's header and body and overwrites offset 13 with
-/// `state`, the same shape rule [`init_ack_shaped`] and [`report_ack_shaped`]
-/// use for their echoed forms: every other field is the peer's own, so
-/// nothing is invented. `None` when the input is shorter than
-/// [`PREINIT_LEN`], which the client would refuse anyway.
-///
-/// Pass [`preinit_state::READY`] to release the peer into the INIT phase, or
-/// [`preinit_state::WAITING`] to park it on its 10-second timer while its
-/// partner is still missing. **A peer that is sent neither sends no INIT**;
-/// see [`packet_type::PREINIT_ACK`].
-pub fn preinit_ack(preinit: &[u8], state: u8) -> Option<Vec<u8>> {
-    if preinit.len() < PREINIT_LEN {
-        return None;
-    }
-    let mut packet = Vec::with_capacity(PREINIT_LEN);
-    packet.extend_from_slice(&MAGIC);
-    // The recipient's own version, for the reason given on `Version`.
-    packet.push(preinit[6]);
-    packet.push(packet_type::PREINIT_ACK);
-    packet.extend_from_slice(&preinit[8..PREINIT_LEN]);
-    packet[13] = state;
-    debug_assert_eq!(packet.len(), PREINIT_LEN);
-    Some(packet)
-}
-
 pub fn report_ack(report: &[u8]) -> Option<Vec<u8>> {
     report_ack_shaped(report, ReportAckShape::Echoed)
 }
@@ -858,7 +914,7 @@ pub enum ReportAckShape {
 
 /// [`report_ack`] with the length and body shape chosen explicitly.
 pub fn report_ack_shaped(report: &[u8], shape: ReportAckShape) -> Option<Vec<u8>> {
-    if report.len() < HEADER_LEN {
+    if report.len() < HEADER_LEN || !report.starts_with(&MAGIC) {
         return None;
     }
     if let ReportAckShape::InitBody = shape {
@@ -871,18 +927,7 @@ pub fn report_ack_shaped(report: &[u8], shape: ReportAckShape) -> Option<Vec<u8>
         packet[7] = packet_type::REPORT_ACK;
         return Some(packet);
     }
-    let mut packet = Vec::with_capacity(REPORT_LEN);
-    packet.extend_from_slice(&MAGIC);
-    packet.push(report[6]);
-    packet.push(packet_type::REPORT_ACK);
-    packet.extend_from_slice(&report[8..HEADER_LEN]);
-    let body = report
-        .get(HEADER_LEN..REPORT_LEN)
-        .unwrap_or(&report[HEADER_LEN..]);
-    packet.extend_from_slice(body);
-    packet.resize(REPORT_LEN, 0);
-    debug_assert_eq!(packet.len(), REPORT_LEN);
-    Some(packet)
+    echo_packet(report, HEADER_LEN, packet_type::REPORT_ACK, REPORT_LEN)
 }
 
 /// Build the CONNECT that introduces a peer to its counterpart.
@@ -927,17 +972,60 @@ pub fn connect_versioned(
     peer_port: u16,
     outcome: Outcome,
 ) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(CONNECT_LEN);
-    packet.extend_from_slice(&MAGIC);
-    packet.push(version.as_byte());
-    packet.push(packet_type::CONNECT);
-    packet.extend_from_slice(&cookie.to_be_bytes());
-    packet.extend_from_slice(&peer_address);
-    packet.extend_from_slice(&peer_port.to_be_bytes());
-    packet.push(0); // got-your-data
-    packet.push(outcome.finished_byte());
-    debug_assert_eq!(packet.len(), CONNECT_LEN);
+    let mut packet = packet_with_header(
+        version.as_byte(),
+        packet_type::CONNECT,
+        cookie.to_be_bytes(),
+        CONNECT_LEN,
+    );
+    packet[12..16].copy_from_slice(&peer_address);
+    packet[16..18].copy_from_slice(&peer_port.to_be_bytes());
+    packet[18] = 0; // got-your-data
+    packet[19] = outcome.finished_byte();
     packet
+}
+
+/// Read the `clientindex` byte from a `NN_CONNECT_ACK` datagram, when present.
+pub fn connect_ack_client_index(datagram: &[u8]) -> Option<u8> {
+    (datagram.len() >= HEADER_LEN + 2
+        && datagram.starts_with(&MAGIC)
+        && datagram[7] == packet_type::CONNECT_ACK)
+        .then(|| datagram[13])
+}
+
+/// Build an `NN_ADDRESS_REPLY` answering a NATify [`packet_type::ADDRESS_CHECK`].
+pub fn address_reply(request: &[u8], observed_ip: [u8; 4], observed_port: u16) -> Option<Vec<u8>> {
+    if request.len() <= HEADER_LEN || !request.starts_with(&MAGIC) {
+        return None;
+    }
+    let cookie: [u8; 4] = request[8..HEADER_LEN].try_into().ok()?;
+    let mut packet = packet_with_header(
+        request[6],
+        packet_type::ADDRESS_REPLY,
+        cookie,
+        INIT_WITH_ADDRESS_LEN,
+    );
+    packet[12] = request[12];
+    packet[LOCAL_ADDRESS_OFFSET..LOCAL_ADDRESS_OFFSET + 4].copy_from_slice(&observed_ip);
+    packet[LOCAL_ADDRESS_OFFSET + 4..INIT_WITH_ADDRESS_LEN]
+        .copy_from_slice(&observed_port.to_be_bytes());
+    Some(packet)
+}
+
+/// Build an `NN_ERTTEST` answering a NATify [`packet_type::NATIFY_REQUEST`].
+pub fn ert_test(request: &[u8]) -> Option<Vec<u8>> {
+    if request.len() <= HEADER_LEN || !request.starts_with(&MAGIC) {
+        return None;
+    }
+    let cookie: [u8; 4] = request[8..HEADER_LEN].try_into().ok()?;
+    let mut packet = packet_with_header(
+        request[6],
+        packet_type::ERT_TEST,
+        cookie,
+        INIT_WITH_ADDRESS_LEN,
+    );
+    packet[12] = request[12];
+    Some(packet)
 }
 
 #[cfg(test)]
@@ -1028,7 +1116,7 @@ pub fn parse_named_init_accepting<'a>(
     datagram: &'a [u8],
     accepted: &'static [Version],
 ) -> Result<(Init, &'a str), NamedInitRefusal> {
-    if datagram.len() < 23 {
+    if datagram.len() < HEADER_LEN {
         return Err(NamedInitRefusal::TooShort(datagram.len()));
     }
     let parsed = parse_accepting(datagram, accepted).map_err(NamedInitRefusal::NotInit)?;
@@ -1037,6 +1125,9 @@ pub fn parse_named_init_accepting<'a>(
             datagram[7],
         )));
     };
+    if datagram.len() < 23 {
+        return Err(NamedInitRefusal::TooShort(datagram.len()));
+    }
     Ok((init, routing_name(datagram)?))
 }
 

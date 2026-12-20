@@ -2,6 +2,11 @@
 
 use crate::http;
 
+mod certificate;
+pub use certificate::{CertificateError, MAX_CERTIFICATE_XML_BYTES, parse_certificate};
+mod strict;
+pub use strict::parse_request_strict;
+
 pub const SOAP_NAMESPACE: &str = "http://gamespy.net/AuthService/";
 pub const CERT_LOGIN_METHOD: &str = "LoginPs3Cert";
 pub const REMOTE_AUTH_METHOD: &str = "LoginRemoteAuth";
@@ -11,13 +16,13 @@ pub const SOAP_ACTION_REMOTE_AUTH: &str = "http://gamespy.net/AuthService/LoginR
 pub const STRING_FIELD_MAX: usize = 255;
 
 /// Which AuthService method a request body is asking for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthRequest {
     CertLogin(CertLoginRequest),
     RemoteAuth(RemoteAuthRequest),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct CertLoginRequest {
     pub version: Option<i64>,
     pub game_id: Option<i64>,
@@ -28,7 +33,7 @@ pub struct CertLoginRequest {
     pub account_ticket_base64: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct RemoteAuthRequest {
     pub version: Option<i64>,
     pub partner_code: Option<i64>,
@@ -39,7 +44,7 @@ pub struct RemoteAuthRequest {
     pub challenge: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CertLoginResponse {
     pub auth_token: String,
     pub partner_challenge: String,
@@ -50,27 +55,49 @@ pub enum AuthError {
     UnknownMethod,
     InvalidInteger(&'static str),
     FieldTooLong(&'static str),
+    TooLarge,
+    MalformedXml,
+    InvalidEnvelope,
+    InvalidField(&'static str),
+    MissingField(&'static str),
 }
+
+macro_rules! redacted_debug {
+    ($($ty:ty),+ $(,)?) => { $(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($ty), "([redacted])"))
+            }
+        }
+    )+ };
+}
+redacted_debug!(
+    AuthRequest,
+    CertLoginRequest,
+    RemoteAuthRequest,
+    CertLoginResponse,
+    LoginCertificate
+);
 
 /// Identify and parse an AuthService request body.
 pub fn parse_request(xml: &str) -> Result<AuthRequest, AuthError> {
-    if http::find_element(xml, CERT_LOGIN_METHOD).is_some() {
+    if let Some(inner) = http::find_element(xml, CERT_LOGIN_METHOD) {
         return Ok(AuthRequest::CertLogin(CertLoginRequest {
-            version: int_element(xml, "version")?,
-            game_id: int_element(xml, "gameid")?,
-            partner_code: int_element(xml, "partnercode")?,
-            namespace_id: int_element(xml, "namespaceid")?,
-            account_ticket_base64: http::find_element(xml, "Value")
+            version: int_element(inner, "version")?,
+            game_id: int_element(inner, "gameid")?,
+            partner_code: int_element(inner, "partnercode")?,
+            namespace_id: int_element(inner, "namespaceid")?,
+            account_ticket_base64: http::find_element(inner, "Value")
                 .map(|value| value.trim().to_owned()),
         }));
     }
-    if http::find_element(xml, REMOTE_AUTH_METHOD).is_some() {
-        let auth_token = string_element(xml, "authtoken")?;
-        let challenge = string_element(xml, "challenge")?;
+    if let Some(inner) = http::find_element(xml, REMOTE_AUTH_METHOD) {
+        let auth_token = string_element(inner, "authtoken")?;
+        let challenge = string_element(inner, "challenge")?;
         return Ok(AuthRequest::RemoteAuth(RemoteAuthRequest {
-            version: int_element(xml, "version")?,
-            partner_code: int_element(xml, "partnercode")?,
-            namespace_id: int_element(xml, "namespaceid")?,
+            version: int_element(inner, "version")?,
+            partner_code: int_element(inner, "partnercode")?,
+            namespace_id: int_element(inner, "namespaceid")?,
             auth_token,
             challenge,
         }));
@@ -78,20 +105,25 @@ pub fn parse_request(xml: &str) -> Result<AuthRequest, AuthError> {
     Err(AuthError::UnknownMethod)
 }
 
+fn result_envelope(method: &str, body: &str) -> String {
+    format!(
+        "{ENVELOPE_OPEN}<{method}Result xmlns=\"{SOAP_NAMESPACE}\">{body}</{method}Result>{ENVELOPE_CLOSE}"
+    )
+}
+
 /// Build the `LoginPs3Cert` success body. This is the call that has to work:
 /// its `authToken` and `partnerChallenge` are what the client then uses as the
 /// GP pre-authenticated user and password.
 pub fn build_cert_login_response(response: &CertLoginResponse) -> String {
-    format!(
-        "{}<LoginPs3CertResult xmlns=\"{SOAP_NAMESPACE}\">\
-         <responseCode>0</responseCode>\
-         <authToken>{}</authToken>\
-         <partnerChallenge>{}</partnerChallenge>\
-         </LoginPs3CertResult>{}",
-        ENVELOPE_OPEN,
-        http::escape_xml(&response.auth_token),
-        http::escape_xml(&response.partner_challenge),
-        ENVELOPE_CLOSE
+    result_envelope(
+        CERT_LOGIN_METHOD,
+        &format!(
+            "<responseCode>0</responseCode>\
+             <authToken>{}</authToken>\
+             <partnerChallenge>{}</partnerChallenge>",
+            http::escape_xml_cow(&response.auth_token),
+            http::escape_xml_cow(&response.partner_challenge),
+        ),
     )
 }
 
@@ -101,8 +133,7 @@ pub fn build_cert_login_response(response: &CertLoginResponse) -> String {
 /// a capture.
 pub mod response_code {
     pub const SUCCESS: i64 = 0;
-    /// Generic failure returned by this service for `LoginRemoteAuth`: the
-    /// signing key for this title's trust anchor is not held here.
+    /// Generic server refusal; no successful credential is included.
     pub const SERVER_ERROR: i64 = 1;
 }
 
@@ -119,37 +150,30 @@ pub mod response_code {
 /// has a defined result for it, so it can fail its login cleanly instead of
 /// waiting out a transport error.
 pub fn build_cert_login_error(code: i64) -> String {
-    format!(
-        "{ENVELOPE_OPEN}<LoginPs3CertResult xmlns=\"{SOAP_NAMESPACE}\">\
-         <responseCode>{code}</responseCode>\
-         </LoginPs3CertResult>{ENVELOPE_CLOSE}"
-    )
+    result_envelope(CERT_LOGIN_METHOD, &format!("<responseCode>{code}</responseCode>"))
 }
 
 /// Build a non-zero-code `LoginRemoteAuth` body: a well-formed answer that
-/// carries no certificate. The client's recorded behaviour on the no-certificate
-/// path is to keep its GP session and continue without certificate-dependent
-/// features.
+/// carries no certificate. Continuation is title-specific: one recorded client
+/// keeps its GP session, but this is not a universal fallback. F.E.A.R. 2's
+/// authenticated path requires a valid certificate before GP setup.
 pub fn build_remote_auth_error(code: i64) -> String {
-    format!(
-        "{ENVELOPE_OPEN}<LoginRemoteAuthResult xmlns=\"{SOAP_NAMESPACE}\">\
-         <responseCode>{code}</responseCode>\
-         </LoginRemoteAuthResult>{ENVELOPE_CLOSE}"
-    )
+    result_envelope(REMOTE_AUTH_METHOD, &format!("<responseCode>{code}</responseCode>"))
 }
 
 /// Login certificate fields, named as the client reads them at `0x00adc860`.
 ///
 /// `signature` must be produced over the other fields by the key the client
 /// trusts. For a stock client that key is GameSpy's and is not held here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoginCertificate {
-    pub length: i64,
-    pub version: i64,
-    pub partner_code: i64,
+    pub length: u32,
+    pub version: u32,
+    pub partner_code: u32,
+    pub namespace_id: u32,
     pub user_id: u32,
     pub profile_id: u32,
-    pub expire_time: i64,
+    pub expire_time: u32,
     pub profile_nick: String,
     pub unique_nick: String,
     pub cdkey_hash: String,
@@ -159,48 +183,50 @@ pub struct LoginCertificate {
     pub signature: String,
 }
 
-/// Build a `LoginRemoteAuth` success body for a client whose trust anchor the
-/// operator controls. Not usable against the shipped the client build.
+/// Serialize a `LoginRemoteAuth` success body for a client whose trust anchor
+/// the operator controls. This codec helper does not validate fields, sign or
+/// authenticate a caller; use the runtime authority for issuance.
 pub fn build_remote_auth_response(
     certificate: &LoginCertificate,
     peer_key_private: &str,
 ) -> String {
-    format!(
-        "{}<LoginRemoteAuthResult xmlns=\"{SOAP_NAMESPACE}\">\
-         <responseCode>0</responseCode>\
-         <certificate>\
-         <length>{}</length>\
-         <version>{}</version>\
-         <partnercode>{}</partnercode>\
-         <userid>{}</userid>\
-         <profileid>{}</profileid>\
-         <expiretime>{}</expiretime>\
-         <profilenick>{}</profilenick>\
-         <uniquenick>{}</uniquenick>\
-         <cdkeyhash>{}</cdkeyhash>\
-         <peerkeymodulus>{}</peerkeymodulus>\
-         <peerkeyexponent>{}</peerkeyexponent>\
-         <serverdata>{}</serverdata>\
-         <signature>{}</signature>\
-         </certificate>\
-         <peerkeyprivate>{}</peerkeyprivate>\
-         </LoginRemoteAuthResult>{}",
-        ENVELOPE_OPEN,
-        certificate.length,
-        certificate.version,
-        certificate.partner_code,
-        certificate.user_id,
-        certificate.profile_id,
-        certificate.expire_time,
-        http::escape_xml(&certificate.profile_nick),
-        http::escape_xml(&certificate.unique_nick),
-        http::escape_xml(&certificate.cdkey_hash),
-        http::escape_xml(&certificate.peer_key_modulus),
-        http::escape_xml(&certificate.peer_key_exponent),
-        http::escape_xml(&certificate.server_data),
-        http::escape_xml(&certificate.signature),
-        http::escape_xml(peer_key_private),
-        ENVELOPE_CLOSE
+    result_envelope(
+        REMOTE_AUTH_METHOD,
+        &format!(
+            "<responseCode>0</responseCode>\
+             <certificate>\
+             <length>{}</length>\
+             <version>{}</version>\
+             <partnercode>{}</partnercode>\
+             <namespaceid>{}</namespaceid>\
+             <userid>{}</userid>\
+             <profileid>{}</profileid>\
+             <expiretime>{}</expiretime>\
+             <profilenick>{}</profilenick>\
+             <uniquenick>{}</uniquenick>\
+             <cdkeyhash>{}</cdkeyhash>\
+             <peerkeymodulus>{}</peerkeymodulus>\
+             <peerkeyexponent>{}</peerkeyexponent>\
+             <serverdata>{}</serverdata>\
+             <signature>{}</signature>\
+             </certificate>\
+             <peerkeyprivate>{}</peerkeyprivate>",
+            certificate.length,
+            certificate.version,
+            certificate.partner_code,
+            certificate.namespace_id,
+            certificate.user_id,
+            certificate.profile_id,
+            certificate.expire_time,
+            http::escape_xml_cow(&certificate.profile_nick),
+            http::escape_xml_cow(&certificate.unique_nick),
+            http::escape_xml_cow(&certificate.cdkey_hash),
+            http::escape_xml_cow(&certificate.peer_key_modulus),
+            http::escape_xml_cow(&certificate.peer_key_exponent),
+            http::escape_xml_cow(&certificate.server_data),
+            http::escape_xml_cow(&certificate.signature),
+            http::escape_xml_cow(peer_key_private),
+        ),
     )
 }
 

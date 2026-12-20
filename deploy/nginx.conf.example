@@ -1,0 +1,153 @@
+# Example nginx reverse-proxy configuration for gamespy-server.
+#
+# Full deployment guide (client IP headers, AuthService TLS enforcement,
+# strict HTTP/1.1 framing, and legacy SSL 3.0 / RC4-MD5 OpenSSL requirements):
+#   docs/reverse-proxy.md
+#
+# Place inside an nginx `http { ... }` block (for example, /etc/nginx/conf.d/gamespy.conf).
+# Pair with `[http]` in gamespy-server's server.toml:
+#
+#   [http]
+#   bind = "127.0.0.1:8080"
+#
+# IMPORTANT:
+# - Keep gamespy-server's `[http] bind` on loopback or a firewall-isolated
+#   private network so clients cannot bypass this proxy and spoof IP headers.
+# - Do NOT share this legacy SSLv3 / RC4-MD5 listener with modern web sites.
+# - Never reuse gamespy-server's `authority.pem` or `frontend-service-key.pem`
+#   as the HTTPS certificate/key below.
+
+upstream gamespy_http {
+    server 127.0.0.1:8080;
+
+    # gamespy-server currently handles one HTTP request per TCP connection and
+    # closes it (`Connection: close`). Do not enable upstream `keepalive`.
+}
+
+# -----------------------------------------------------------------------------
+# Public port 80: plain HTTP (SAKE, SAKE file downloads, Competition, custom HTTP)
+# -----------------------------------------------------------------------------
+server {
+    listen 80;
+    listen [::]:80;
+    # Replace `_` with your redirected GameSpy domains if you want nginx to
+    # pre-filter Host headers in addition to gamespy-server's per-title `http_hosts`.
+    server_name _;
+
+    # Match gamespy-server's upper `[http]` limit (1 MiB, enforced per-title via
+    # `max_request_bytes`); lower to `192k` if titles stay within gamespy-proto's
+    # default MAX_BODY_BYTES (192 KiB).
+    client_max_body_size 1m;
+
+    # Legacy GameSpy HTTP readers expect Content-Length, not chunked or gzipped replies.
+    gzip off;
+    chunked_transfer_encoding off;
+
+    # Strict HTTP/1.1 framing to gamespy-server (see docs/reverse-proxy.md):
+    # - `proxy_request_buffering on` preserves Content-Length and avoids
+    #   sending `Transfer-Encoding: chunked` upstream (which gamespy-server rejects).
+    # - `Host` is preserved for per-title routing and validation.
+    # - Binary bodies (such as Competition `application/dime`) pass verbatim.
+    proxy_http_version 1.1;
+    proxy_request_buffering on;
+    proxy_buffering on;
+    proxy_redirect off;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 15s;
+    proxy_read_timeout 15s;
+
+    proxy_set_header Connection        "close";
+    proxy_set_header Host              $http_host;
+    proxy_set_header Accept-Encoding   "";
+
+    # Strip every client-supplied forwarding header that gamespy-server inspects,
+    # then overwrite with the real TCP peer address (do NOT append with
+    # `$proxy_add_x_forwarded_for`). If another trusted proxy sits in front of
+    # nginx, configure `ngx_http_realip_module` (`set_real_ip_from` / `real_ip_header`).
+    proxy_set_header Forwarded         "";
+    proxy_set_header X-Client-IP       "";
+    proxy_set_header True-Client-IP    "";
+    proxy_set_header CF-Connecting-IP  "";
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto http;
+
+    # Never expose AuthService over plaintext HTTP. LoginPs3Cert carries
+    # platform tickets and returns preauth tokens; LoginRemoteAuth returns
+    # `<peerkeyprivate>` in the SOAP body.
+    location ~* ^/AuthService/ {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://gamespy_http;
+    }
+}
+
+# -----------------------------------------------------------------------------
+# Public port 443: TLS-terminated HTTPS (AuthService, plus any HTTPS game routes)
+# -----------------------------------------------------------------------------
+server {
+    # Do NOT enable `http2`; legacy GameSpy clients speak HTTP/1.1 over SSL 3.0.
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name _;
+
+    # Dedicated HTTPS certificate and key (separate from `authority.pem` and
+    # `frontend-service-key.pem`). Legacy GameSpy SDK clients typically do not
+    # validate the TLS certificate chain, so a self-signed certificate works.
+    ssl_certificate     /etc/nginx/certs/gamespy-legacy-cert.pem;
+    ssl_certificate_key /etc/nginx/certs/gamespy-legacy-key.pem;
+
+    # Legacy GameSpy PS3 clients require SSL 3.0 + RC4-MD5.
+    # Requires nginx linked against an OpenSSL build compiled with:
+    #   enable-ssl3 enable-ssl3-method enable-weak-ssl-ciphers
+    # and OpenSSL's `legacy` provider loaded in openssl.cnf (see docs/reverse-proxy.md).
+    # Add TLSv1/TLSv1.1/TLSv1.2 and corresponding ciphers only if needed by other clients.
+    ssl_protocols             SSLv3;
+    ssl_ciphers               RC4-MD5:@SECLEVEL=0;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache         shared:GAMESPY_SSL:10m;
+    ssl_session_timeout       10m;
+
+    # AuthService uses gamespy-proto's MAX_BODY_BYTES (192 KiB). Raise up to 1m
+    # only if forwarding larger non-AuthService HTTPS game routes on port 443.
+    client_max_body_size 192k;
+    gzip off;
+    chunked_transfer_encoding off;
+
+    proxy_http_version 1.1;
+    proxy_request_buffering on;
+    proxy_buffering on;
+    proxy_redirect off;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 15s;
+    proxy_read_timeout 15s;
+
+    proxy_set_header Connection        "close";
+    proxy_set_header Host              $http_host;
+    proxy_set_header Accept-Encoding   "";
+
+    # Strip untrusted client forwarding headers and supply the real client IP.
+    # Critical for AuthService <-> GP <-> Competition IP binding.
+    proxy_set_header Forwarded         "";
+    proxy_set_header X-Client-IP       "";
+    proxy_set_header True-Client-IP    "";
+    proxy_set_header CF-Connecting-IP  "";
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+
+    location = /AuthService/AuthService.asmx {
+        if ($request_method != POST) {
+            return 405;
+        }
+        proxy_pass http://gamespy_http;
+    }
+
+    # Forward other TLS-terminated requests to the unified gamespy-server HTTP port.
+    # Change to `return 404;` if your deployment only serves AuthService on port 443.
+    location / {
+        proxy_pass http://gamespy_http;
+    }
+}

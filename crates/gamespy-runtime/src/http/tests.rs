@@ -1,5 +1,28 @@
 use super::*;
 #[test]
+fn private_envelopes_can_be_larger_without_relaxing_public_limits() {
+    let length = http::MAX_BODY_BYTES + 1;
+    let mut input =
+        format!("POST /private/v1 HTTP/1.1\r\nContent-Length: {length}\r\n\r\n").into_bytes();
+    input.resize(input.len() + length, b'x');
+    let total = input.len();
+    assert!(read_raw(&mut input.as_slice(), &mut Vec::new(), total).is_none());
+    assert_eq!(
+        read_raw_with_body_limit(&mut input.as_slice(), &mut Vec::new(), total, length),
+        Some(input.clone())
+    );
+    assert!(
+        read_raw_with_body_limit(&mut input.as_slice(), &mut Vec::new(), total, length - 1)
+            .is_none()
+    );
+    let ambiguous =
+        b"POST /private/v1 HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert!(
+        read_raw_with_body_limit(&mut ambiguous.as_slice(), &mut Vec::new(), total, length)
+            .is_none()
+    );
+}
+#[test]
 fn preserves_coalesced_requests_and_binary_bodies() {
     let first = b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n\x00\xff";
     let second = b"GET / HTTP/1.1\r\n\r\n";

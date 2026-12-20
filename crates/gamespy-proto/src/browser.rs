@@ -58,12 +58,12 @@ pub mod options {
     /// Keep the connection open and push updates as sessions change.
     pub const PUSH_UPDATES: u32 = 4;
     /// A four-byte source address follows `options`; see
-    /// [`ListRequest::source_ip`].
+    /// [`super::ListRequest::source_ip`].
     pub const ALTERNATE_SOURCE_IP: u32 = 8;
     pub const SEND_GROUPS: u32 = 32;
     pub const NO_LIST_CACHE: u32 = 64;
     /// A four-byte little-endian maximum follows; see
-    /// [`ListRequest::max_servers`].
+    /// [`super::ListRequest::max_servers`].
     pub const LIMIT_RESULT_COUNT: u32 = 128;
 }
 
@@ -72,8 +72,9 @@ pub const CHALLENGE_LEN: usize = 8;
 pub const REQUEST_TYPE_LIST: u8 = 0;
 /// Refuse anything larger rather than trusting a length prefix.
 pub const MAX_REQUEST_BYTES: usize = 4096;
-/// Smallest syntactically possible request.
-const MIN_REQUEST_BYTES: usize = 2 + 1 + 1 + 1 + 4 + 2 + CHALLENGE_LEN + 2;
+/// Smallest syntactically possible request: 2-byte len + 7-byte header +
+/// 2 NUL game names + 8-byte challenge + 2 NUL filter/fields + 4-byte options.
+const MIN_REQUEST_BYTES: usize = 2 + 1 + 1 + 1 + 4 + 2 + CHALLENGE_LEN + 2 + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -107,7 +108,9 @@ impl<'a> ListRequest<'a> {
             });
         }
 
-        let mut reader = Reader { bytes, position: 2 };
+        let mut reader = Reader {
+            remaining: &bytes[2..],
+        };
         let request_type = reader.byte()?;
         let protocol_version = reader.byte()?;
         let encoding_version = reader.byte()?;
@@ -170,59 +173,49 @@ pub fn declared_len(bytes: &[u8]) -> Option<usize> {
 }
 
 struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
+    remaining: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ParseError> {
+        let (head, tail) = self
+            .remaining
+            .split_at_checked(n)
+            .ok_or(ParseError::TooShort)?;
+        self.remaining = tail;
+        Ok(head)
+    }
+
     fn byte(&mut self) -> Result<u8, ParseError> {
-        let value = *self.bytes.get(self.position).ok_or(ParseError::TooShort)?;
-        self.position += 1;
-        Ok(value)
+        Ok(self.take(1)?[0])
     }
 
     fn be_u32(&mut self) -> Result<u32, ParseError> {
-        let slice = self
-            .bytes
-            .get(self.position..self.position + 4)
-            .ok_or(ParseError::TooShort)?;
-        self.position += 4;
-        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        self.array::<4>().map(u32::from_be_bytes)
     }
 
-    /// The one little-endian integer in this request; see
-    /// [`ListRequest::max_servers`].
+    /// The one little-endian integer in this request; see [`ListRequest::max_servers`].
     fn le_u32(&mut self) -> Result<u32, ParseError> {
         self.array::<4>().map(u32::from_le_bytes)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ParseError> {
-        let slice = self
-            .bytes
-            .get(self.position..self.position + N)
-            .ok_or(ParseError::TooShort)?;
-        self.position += N;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
+        Ok(self.take(N)?.try_into().unwrap())
     }
 
     fn cstr(&mut self) -> Result<&'a str, ParseError> {
-        let tail = self
-            .bytes
-            .get(self.position..)
-            .ok_or(ParseError::TooShort)?;
-        let end = tail
+        let end = self
+            .remaining
             .iter()
             .position(|byte| *byte == 0)
             .ok_or(ParseError::UnterminatedString)?;
-        let text = std::str::from_utf8(&tail[..end]).map_err(|_| ParseError::NotUtf8)?;
-        self.position += end + 1;
+        let text = std::str::from_utf8(&self.remaining[..end]).map_err(|_| ParseError::NotUtf8)?;
+        self.remaining = &self.remaining[end + 1..];
         Ok(text)
     }
 
     fn rest(&self) -> &'a [u8] {
-        self.bytes.get(self.position..).unwrap_or(&[])
+        self.remaining
     }
 }
 
@@ -243,11 +236,10 @@ pub enum FollowUp {
     /// payload carries the negotiation magic and cookie and is relayed
     /// **verbatim**, so nothing here has to understand it.
     ///
-    /// **The type number is inferred, not read.** No console capture of this
-    /// request exists yet — a real one sent only type 1 before stalling — so
-    /// a listener must log what it actually receives. The relaying itself
-    /// needs no interpretation of the payload, which is why it is worth
-    /// serving before the number is confirmed.
+    /// Confirmed statically in the PS3 F.E.A.R. 2 BLUS30251 01.03 client:
+    /// function 0x16563c writes type 2, the big-endian total length, address
+    /// and port before the opaque payload. This is not a console capture;
+    /// actual host/join compatibility still requires runtime validation.
     SendMessage {
         address: [u8; 4],
         port: u16,
@@ -261,31 +253,50 @@ pub enum FollowUp {
 /// Request type for a server-info request.
 pub const REQUEST_TYPE_SERVER_INFO: u8 = 1;
 
-/// Request type for a message a client wants relayed to a host. Inferred;
-/// see [`FollowUp::SendMessage`].
+/// Request type for a message a client wants relayed to a host.
+/// See [`FollowUp::SendMessage`] for static client evidence.
 pub const REQUEST_TYPE_SEND_MESSAGE: u8 = 2;
+
+/// Maximum length of a follow-up request frame (matching the SDK's `0x1000` cap).
+pub const MAX_FOLLOW_UP_BYTES: usize = 0x1000;
+
+/// Framing error for a malformed or oversized follow-up request on a browser stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowUpError {
+    /// Declared 16-bit big-endian frame length is outside `3..=MAX_FOLLOW_UP_BYTES`.
+    InvalidLength(usize),
+}
+
+impl core::fmt::Display for FollowUpError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidLength(length) => write!(
+                formatter,
+                "follow-up frame length {length} is outside 3..={MAX_FOLLOW_UP_BYTES}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FollowUpError {}
 
 /// Parse one follow-up request, returning it and how many bytes it consumed.
 ///
-/// `None` means "not a whole message yet", which is not an error: these
-/// arrive on a stream.
-pub fn parse_follow_up(bytes: &[u8]) -> Option<(FollowUp, usize)> {
-    if bytes.len() < 3 {
-        return None;
+/// `Ok(None)` means "not a whole message yet", which is not an error: these
+/// arrive on a stream. `Err(FollowUpError)` means the frame's declared length
+/// is invalid (`< 3` or `> 0x1000`), so stream framing cannot recover and the
+/// caller must close the connection.
+pub fn parse_follow_up(bytes: &[u8]) -> Result<Option<(FollowUp, usize)>, FollowUpError> {
+    if bytes.len() < 2 {
+        return Ok(None);
     }
     let length = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
     // The client caps what it accepts at 0x1000 and so does this.
-    if !(3..=0x1000).contains(&length) {
-        return Some((
-            FollowUp::Other {
-                request_type: bytes[2],
-                payload: Vec::new(),
-            },
-            bytes.len(),
-        ));
+    if !(3..=MAX_FOLLOW_UP_BYTES).contains(&length) {
+        return Err(FollowUpError::InvalidLength(length));
     }
     if bytes.len() < length {
-        return None;
+        return Ok(None);
     }
     let request_type = bytes[2];
     let payload = &bytes[3..length];
@@ -304,7 +315,7 @@ pub fn parse_follow_up(bytes: &[u8]) -> Option<(FollowUp, usize)> {
             payload: payload.to_vec(),
         },
     };
-    Some((message, length))
+    Ok(Some((message, length)))
 }
 
 #[cfg(test)]

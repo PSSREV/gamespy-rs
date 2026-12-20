@@ -29,9 +29,15 @@ pub async fn serve_connection(
         return;
     };
     observer.peer_event("sake", peer, "HTTP connection accepted");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let mut buffered = Vec::new();
-    let Some(raw) = crate::http::read_raw_async(&mut stream, &mut buffered, max_bytes).await else {
+    let Ok(Some(raw)) = tokio::time::timeout(
+        IO_TIMEOUT,
+        crate::http::read_raw_async(&mut stream, &mut buffered, max_bytes),
+    )
+    .await
+    else {
         observer.peer_event(
             "sake",
             peer,
@@ -41,11 +47,11 @@ pub async fn serve_connection(
     };
     if sake_file::is_endpoint(&raw) {
         if let Some(reply) = backend.download(&raw, peer) {
-            let result = stream.write_all(&reply).await;
+            let result = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&reply)).await;
             observer.peer_event(
                 "news",
                 peer,
-                if result.is_ok() {
+                if matches!(result, Ok(Ok(()))) {
                     "file response sent; delivery does not prove settings application"
                 } else {
                     "file response send failed"
@@ -67,7 +73,10 @@ pub async fn serve_connection(
         return;
     };
     let reply = http::soap_response(&body, false);
-    if stream.write_all(&reply).await.is_err() {
+    if !matches!(
+        tokio::time::timeout(IO_TIMEOUT, stream.write_all(&reply)).await,
+        Ok(Ok(()))
+    ) {
         observer.peer_event("sake", peer, "reply send failed");
         return;
     }
@@ -83,7 +92,6 @@ pub fn non_storage_summary(raw: &[u8]) -> String {
             let path = request.target.split('?').next().unwrap_or_default();
             let action = request
                 .soap_action
-                .as_deref()
                 .unwrap_or("none")
                 .split('?')
                 .next()

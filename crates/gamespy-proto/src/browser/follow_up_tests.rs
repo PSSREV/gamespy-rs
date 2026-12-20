@@ -6,7 +6,9 @@ const CAPTURED: [u8; 9] = [0x00, 0x09, 0x01, 0x0a, 0x00, 0x00, 0xdc, 0x19, 0x64]
 
 #[test]
 fn the_captured_server_info_request_parses() {
-    let (message, consumed) = parse_follow_up(&CAPTURED).expect("the real capture parses");
+    let (message, consumed) = parse_follow_up(&CAPTURED)
+        .expect("valid frame length")
+        .expect("the real capture parses");
     assert_eq!(consumed, 9);
     assert_eq!(
         message,
@@ -21,8 +23,9 @@ fn the_captured_server_info_request_parses() {
 #[test]
 fn a_partial_message_is_not_an_error() {
     for length in 0..CAPTURED.len() {
-        assert!(
-            parse_follow_up(&CAPTURED[..length]).is_none(),
+        assert_eq!(
+            parse_follow_up(&CAPTURED[..length]),
+            Ok(None),
             "{length} bytes is not a whole message yet"
         );
     }
@@ -32,16 +35,16 @@ fn a_partial_message_is_not_an_error() {
 fn two_messages_in_one_read_are_parsed_in_turn() {
     let mut stream = CAPTURED.to_vec();
     stream.extend_from_slice(&CAPTURED);
-    let (first, consumed) = parse_follow_up(&stream).unwrap();
+    let (first, consumed) = parse_follow_up(&stream).unwrap().unwrap();
     assert_eq!(consumed, 9);
-    let (second, _) = parse_follow_up(&stream[consumed..]).unwrap();
+    let (second, _) = parse_follow_up(&stream[consumed..]).unwrap().unwrap();
     assert_eq!(first, second);
 }
 
 #[test]
 fn an_unserved_type_keeps_its_payload_for_the_log() {
     let message = [0x00, 0x06, 0x04, 0xaa, 0xbb, 0xcc];
-    let (parsed, consumed) = parse_follow_up(&message).unwrap();
+    let (parsed, consumed) = parse_follow_up(&message).unwrap().unwrap();
     assert_eq!(consumed, 6);
     assert_eq!(
         parsed,
@@ -50,4 +53,22 @@ fn an_unserved_type_keeps_its_payload_for_the_log() {
             payload: vec![0xaa, 0xbb, 0xcc],
         }
     );
+}
+
+#[test]
+fn undersized_and_oversized_frame_lengths_are_framing_errors() {
+    for bad_len in [0u16, 1, 2, 0x1001, u16::MAX] {
+        let mut frame = bad_len.to_be_bytes().to_vec();
+        assert_eq!(
+            parse_follow_up(&frame),
+            Err(FollowUpError::InvalidLength(bad_len as usize)),
+            "two-byte prefix alone must fail immediately for length {bad_len}"
+        );
+        frame.extend_from_slice(&CAPTURED);
+        assert_eq!(
+            parse_follow_up(&frame),
+            Err(FollowUpError::InvalidLength(bad_len as usize)),
+            "coalesced trailing bytes must not be misframed for length {bad_len}"
+        );
+    }
 }

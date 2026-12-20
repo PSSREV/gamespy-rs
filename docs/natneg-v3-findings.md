@@ -24,17 +24,21 @@ Applied in the review pass, as provable corrections against the C reference:
   `a_connect_leaves_from_the_socket_that_observed_its_endpoint`.
 - Finding 4's doc claims, which were the stated justification for the default
   and were false. Replaced with the quoted gate and the real trade.
-- Finding 4's wasted re-arm. `arm_connect` no longer re-arms a CONNECT for a
-  side that has acknowledged one. Covered by
-  `an_acknowledged_connect_is_not_re_armed_for_a_new_address`.
 - `acknowledge_connect`'s wrong claim about which socket a CONNECT_ACK leaves
   from.
 - `usable_local` now rejects `169.254.0.0/16`.
+- Updated in `0.2.0`: NATify (`NN_ADDRESS_CHECK`, `NN_ADDRESS_REPLY`,
+  `NN_NATIFY_REQUEST`, `NN_ERTTEST`, `NN_ERTACK`) and multi-socket incremental
+  symmetric NAT port prediction (`predict_symmetric_port`) were added; see the
+  updated ceiling section below.
 
 Deliberately **not** applied, because they are trades rather than corrections
 and want log or console evidence first: the `Readiness` default (see finding 4),
-the same-subnet gate on private-address substitution (finding 3), and the
-diagnostics under findings 1 and 2.
+the same-subnet gate on private-address substitution (finding 3), the
+diagnostics under findings 1 and 2, and suppressing `arm_connect` re-arms on
+acknowledged connects when the partner address changes (intentionally retained
+so a restarted peer on the same cookie is not stranded; see
+`re_arming_a_connect_depends_on_the_address_not_the_acknowledgement`).
 
 ## Sources
 
@@ -241,10 +245,12 @@ because two preinit states are inserted at the front of the enum. See
       deployment whose natneg2/natneg3 names do not reach it works today under
       `OnFirstInit` and would deadlock silently under `AllRegistrations`. Decide
       once a capture shows whether port types 2 and 3 arrive.
-- [x] **Fixed.** `arm_connect` declines to re-arm once a side has acknowledged
-      a CONNECT, so a settled delivery is no longer reopened and up to
-      `CONNECT_ATTEMPTS` packets are no longer sent for an introduction the
-      peer discards.
+- [ ] **TODO (trade, intentionally open).** `arm_connect` continues to re-arm
+      on a *different* partner address even after an acknowledgement so a peer
+      that restarted on the same cookie is not stranded (see
+      `re_arming_a_connect_depends_on_the_address_not_the_acknowledgement`).
+      Same-cookie restarts after `NN_REPORT` are separately handled by
+      `complete_side`.
 
 ## 5. `NegotiationMapping` pairs a target address with the wrong socket
 
@@ -300,16 +306,13 @@ single-socket.
 
 ## Ceiling, not a defect
 
-This service implements no NAT type detection. `NATify.c` is in the reference
-set and the SDK's own `NNStartNatDetection` uses the three matchup addresses to
-classify the NAT and derive a mapping scheme; this service records all three
-mappings but only ever advertises one and performs no reachability or mapping
-probe, which `prepare`'s capability trace already states.
+At the time of the 2026-11-06 review, this service implemented no NAT type
+detection or symmetric NAT port prediction.
 
-A console behind a symmetric NAT therefore cannot be introduced, whatever else
-is fixed. If failures turn out to be specific to one player's network rather
-than universal, this is the likelier explanation than any finding above.
-
-- [ ] **TODO (scope).** Decide whether NAT type detection and port prediction
-      are in scope at all. If not, say so in the crate docs, so a symmetric-NAT
-      failure is not re-debugged as a bug.
+**Updated in `0.2.0`:** `gamespy-proto::natneg` and `gamespy-runtime::natneg`
+now implement NATify probes (`NN_ADDRESS_CHECK` / `NN_ADDRESS_REPLY`,
+`NN_NATIFY_REQUEST` / `NN_ERTTEST` / `NN_ERTACK`) and incremental symmetric
+NAT port prediction (`predict_symmetric_port`) when `NN1..NN3` reach three
+distinct bound server endpoints. A single-socket deployment, or a peer behind a
+random-port symmetric NAT, still cannot be predicted and requires multi-endpoint
+deployment or direct reachability from the partner.

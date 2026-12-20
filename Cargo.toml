@@ -1,18 +1,21 @@
 [workspace]
-members = ["crates/gamespy-proto", "crates/gamespy-runtime"]
+members = ["crates/gamespy-proto", "crates/gamespy-runtime", "crates/gamespy-server", "crates/gamespy-frontend-proto"]
 resolver = "3"
 
 [workspace.package]
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 publish = true
 repository = "https://github.com/fakeshadow/gamespy-rs"
 authors = ["fakeshadow <everestshadow@gmail.com>"]
-readme = "README.md"
 
 [workspace.dependencies]
-md5 = "=0.8.0"
-gamespy-proto = { path = "crates/gamespy-proto", version = "0.1.3" }
+md5 = "0.8"
+gamespy-proto = { path = "crates/gamespy-proto", version = "0.2.0" }
+gamespy-runtime = { path = "crates/gamespy-runtime", version = "0.2.0" }
+gamespy-frontend-proto = { path = "crates/gamespy-frontend-proto", version = "0.2.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

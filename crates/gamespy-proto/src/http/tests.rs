@@ -5,10 +5,10 @@ fn binary_competition_envelopes_preserve_bytes_and_require_the_declared_length()
     let mut raw = b"POST /CompetitionService/CompetitionService.asmx HTTP/1.1\r\nHost: service.example.invalid\r\nContent-Type: application/dime\r\nContent-Length: 4\r\nSOAPAction: \"http://gamespy.net/competition/SubmitReport\"\r\n\r\n".to_vec();
     raw.extend_from_slice(&[0x0c, 0x20, 0xff, 0x00]);
     let request = parse_raw_request(&raw).unwrap();
-    assert_eq!(request.content_type.as_deref(), Some("application/dime"));
+    assert_eq!(request.content_type, Some("application/dime"));
     assert_eq!(request.body, &[0x0c, 0x20, 0xff, 0x00]);
     assert_eq!(
-        request.soap_action.as_deref(),
+        request.soap_action,
         Some("http://gamespy.net/competition/SubmitReport")
     );
     assert!(parse_request(&raw).is_err());
@@ -267,5 +267,115 @@ fn a_body_must_match_its_declared_length() {
             .unwrap()
             .body,
         "abcd"
+    );
+}
+
+#[test]
+fn hybrid_terminators_bare_cr_mixed_eol_and_non_ows_whitespace_are_refused() {
+    // Hybrid LF+CRLF is not a valid header terminator.
+    assert_eq!(header_end(b"POST / HTTP/1.1\nHost: a\n\r\nbody"), None);
+    // Mixed CRLF inside an LF-terminated block is refused.
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nHost: a\nContent-Length: 5\n\n"),
+        Err(HttpError::MalformedHeader)
+    );
+    // Bare CR anywhere in the header block is refused (smuggling vector).
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nX-Foo: a\rContent-Length: 5\r\n\r\n"),
+        Err(HttpError::MalformedHeader)
+    );
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nH: a\r\r\n\r\n"),
+        Err(HttpError::MalformedHeader)
+    );
+    // Control bytes (including vertical tab and NUL) are refused in all header values.
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nContent-Length:\x0b5\r\n\r\n"),
+        Err(HttpError::MalformedHeader)
+    );
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nHost: a\0b\r\n\r\n"),
+        Err(HttpError::MalformedHeader)
+    );
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nHost: a\r\n\r\nContent-Length: 5\r\n\r\n"),
+        Err(HttpError::MalformedHeader)
+    );
+    assert_eq!(
+        content_length("POST / HTTP/1.1\r\nContent-Length:\t 5 \t\r\n\r\n"),
+        Ok(Some(5))
+    );
+}
+
+#[test]
+fn element_scanner_ignores_comments_cdata_pis_and_quoted_angles() {
+    let xml = concat!(
+        "<?pi ><gameid>111</gameid>?>",
+        "<root attr=\"><gameid>222</gameid>\">",
+        "<!-- ><gameid>333</gameid> -->",
+        "<![CDATA[><gameid>444</gameid>]]>",
+        "<gameid>555</gameid>",
+        "</root>"
+    );
+    assert_eq!(find_all_elements(xml, "gameid"), vec!["555"]);
+    assert_eq!(find_element("<a><!-- unterminated <gameid>1</gameid>", "gameid"), None);
+    // Framing error takes precedence over non-UTF-8 body in parse_request.
+    assert_eq!(
+        parse_request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\xff"),
+        Err(HttpError::UnsupportedTransferEncoding)
+    );
+}
+
+#[test]
+fn self_closing_elements_with_attributes_or_xmlns_still_match() {
+    assert_eq!(
+        find_element(
+            r#"<root><loginTicket xsi:nil="true"/></root>"#,
+            "loginTicket"
+        ),
+        Some("")
+    );
+    assert_eq!(
+        find_element(
+            r#"<ns1:LoginPs3Cert xmlns:ns1="http://gamespy.net/AuthService/"/>"#,
+            "LoginPs3Cert"
+        ),
+        Some("")
+    );
+    assert_eq!(
+        find_all_elements(
+            r#"<root><item a="1"/><ns:item xmlns:ns="urn:x"/>text<item>v</item></root>"#,
+            "item"
+        ),
+        vec!["", "", "v"]
+    );
+}
+
+#[test]
+fn duplicate_routing_headers_are_refused_and_connection_tokens_follow_rfc9110() {
+    for raw in [
+        b"POST / HTTP/1.1\r\nHost: a.invalid\r\nHost: b.invalid\r\n\r\n".as_slice(),
+        b"POST / HTTP/1.1\r\nContent-Type: text/xml\r\nContent-Type: application/dime\r\n\r\n"
+            .as_slice(),
+        b"POST / HTTP/1.1\r\nSOAPAction: \"a\"\r\nSOAPAction: \"b\"\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nConnection: bad token\r\n\r\n".as_slice(),
+    ] {
+        assert_eq!(parse_raw_request(raw), Err(HttpError::MalformedHeader));
+    }
+
+    // `close` in any token or across repeated Connection headers wins over `keep-alive`.
+    for closing in [
+        b"GET / HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nConnection: close, keep-alive\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n".as_slice(),
+    ] {
+        assert!(!parse_request(closing).unwrap().keep_alive);
+    }
+
+    // Multi-token Connection without `close` preserves `keep-alive`.
+    assert!(
+        parse_request(b"GET / HTTP/1.0\r\nConnection: Upgrade, keep-alive\r\n\r\n")
+            .unwrap()
+            .keep_alive
     );
 }
