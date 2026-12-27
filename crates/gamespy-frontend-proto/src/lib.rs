@@ -141,7 +141,10 @@ macro_rules! result_responses {
 }
 
 fn validate_account(account: Account) -> Result<Account, WireError> {
-    account.valid().then_some(account).ok_or(WireError::InvalidAccount)
+    account
+        .valid()
+        .then_some(account)
+        .ok_or(WireError::InvalidAccount)
 }
 
 fn validate_hosts(hosts: Hosts) -> Result<Vec<Host>, WireError> {

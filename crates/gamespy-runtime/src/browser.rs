@@ -72,13 +72,18 @@ struct OutstandingRelay {
     key: ScopedRelayKey,
     identity: Arc<()>,
 }
+impl OutstandingRelay {
+    fn is_active_in(&self, table: &std::collections::HashMap<ScopedRelayKey, Arc<()>>) -> bool {
+        table
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.identity))
+    }
+}
+
 impl Drop for OutstandingRelay {
     fn drop(&mut self) {
         let mut table = crate::net::lock_unpoisoned(&self.table);
-        if table
-            .get(&self.key)
-            .is_some_and(|entry| Arc::ptr_eq(entry, &self.identity))
-        {
+        if self.is_active_in(&table) {
             table.remove(&self.key);
         }
     }
@@ -143,6 +148,13 @@ impl Relay {
         })
     }
 
+    fn with_scope(&self, scope: Option<crate::lifecycle::ScopeHandle>) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            scope,
+        }
+    }
+
     /// Drive retries on the caller's executor. The first copy is sent by the
     /// browser session; subsequent copies require this loop to be polled.
     /// Only one clone may run the loop at a time (`AlreadyExists` otherwise).
@@ -161,26 +173,17 @@ impl Relay {
         loop {
             ticks.tick().await;
             let jobs = std::mem::take(&mut *crate::net::lock_unpoisoned(&self.shared.pending));
+            let mut requeue = Vec::new();
             for mut job in jobs {
-                if job
-                    .lease
-                    .as_ref()
-                    .is_some_and(|lease| !lease.handle().is_active())
-                {
+                if !crate::lifecycle::is_active_opt(job.lease.as_ref().map(|l| l.handle())) {
                     continue;
                 }
-                if !self
-                    .lock()
-                    .get(&job.outstanding.key)
-                    .is_some_and(|entry| Arc::ptr_eq(entry, &job.outstanding.identity))
-                {
+                if !job.outstanding.is_active_in(&self.lock()) {
                     continue;
                 }
                 if Instant::now() >= job.next {
-                    let relay = Self {
-                        shared: self.shared.clone(),
-                        scope: job.lease.as_ref().map(|lease| lease.handle().clone()),
-                    };
+                    let relay =
+                        self.with_scope(job.lease.as_ref().map(|lease| lease.handle().clone()));
                     send_relay_copy(
                         &job.registry,
                         &relay,
@@ -193,8 +196,11 @@ impl Relay {
                     job.next = Instant::now() + RELAY_RETRY;
                 }
                 if job.attempt <= RELAY_ATTEMPTS {
-                    self.enqueue(job);
+                    requeue.push(job);
                 }
+            }
+            if !requeue.is_empty() {
+                crate::net::lock_unpoisoned(&self.shared.pending).extend(requeue);
             }
         }
     }
@@ -253,11 +259,7 @@ impl Relay {
     /// Hand one packet to the kernel. Success is not delivery: UDP reports
     /// nothing, and a host's NAT may drop what this accepted.
     fn send_to(&self, packet: &[u8], host: SocketAddr) -> std::io::Result<usize> {
-        let _lease = self
-            .scope
-            .as_ref()
-            .map(|scope| scope.admit())
-            .transpose()
+        let _lease = crate::lifecycle::admit_opt(self.scope.as_ref())
             .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
         self.shared.socket.send_to(packet, host)
     }
@@ -507,56 +509,53 @@ async fn serve_scoped_connection(
     // one the frame trace above used: until a route is selected there is no
     // title-specific observer to use, and a dropped request with no trace is
     // indistinguishable from a client that never connected.
-    let mut candidates = routes.iter().filter(|route| {
+    let selected_route = match crate::unique_match(routes.iter().filter(|route| {
         request
             .for_game
             .eq_ignore_ascii_case(&route.config.game_name)
-            && route.scope.as_ref().is_none_or(|scope| scope.is_active())
-    });
-    let Some(selected_route) = candidates.next() else {
-        registry.peer_event(
-            "browser",
-            peer,
-            &format!(
-                "drop trace: request searches title {:?}, which this listener does not serve \
-                 (serving {})",
-                request.for_game,
-                routes
-                    .iter()
-                    .map(|route| route.config.game_name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
-        );
-        return Ok(());
+            && crate::lifecycle::is_active_opt(route.scope.as_ref())
+    })) {
+        crate::UniqueMatch::One(route) => route,
+        crate::UniqueMatch::None => {
+            registry.peer_event(
+                "browser",
+                peer,
+                &format!(
+                    "drop trace: request searches title {:?}, which this listener does not serve \
+                     (serving {})",
+                    request.for_game,
+                    routes
+                        .iter()
+                        .map(|route| route.config.game_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            );
+            return Ok(());
+        }
+        crate::UniqueMatch::Ambiguous => {
+            // Rejected at startup by `distinct_titles`, so reaching this means a
+            // route list changed underneath that check rather than a client doing
+            // anything unusual.
+            registry.peer_event(
+                "browser",
+                peer,
+                &format!(
+                    "drop trace: request searches title {:?}, which matches more than one \
+                     configured route; refusing rather than guessing which registry to answer from",
+                    request.for_game,
+                ),
+            );
+            return Ok(());
+        }
     };
-    if candidates.next().is_some() {
-        // Rejected at startup by `distinct_titles`, so reaching this means a
-        // route list changed underneath that check rather than a client doing
-        // anything unusual.
-        registry.peer_event(
-            "browser",
-            peer,
-            &format!(
-                "drop trace: request searches title {:?}, which matches more than one \
-                 configured route; refusing rather than guessing which registry to answer from",
-                request.for_game,
-            ),
-        );
-        return Ok(());
-    }
     let scope = selected_route.scope.as_ref();
-    if let Some(scope) = scope {
-        *lease = Some(scope.admit()?);
-    }
+    *lease = crate::lifecycle::admit_opt(scope)?;
     // The session owns its generation lease until it is dropped or closed.
     let selected_session = async move {
         let registry = &selected_route.registry;
         let config = &selected_route.config;
-        let mut relay = relay.clone();
-        if let Some(scope) = scope {
-            relay.scope = Some(scope.clone());
-        }
+        let relay = relay.with_scope(scope.cloned().or_else(|| relay.scope.clone()));
 
         registry.peer_event(
             "browser",
@@ -577,14 +576,8 @@ async fn serve_scoped_connection(
                 request.has_option(browser::options::SEND_GROUPS),
                 request.has_option(browser::options::NO_LIST_CACHE),
                 request.has_option(browser::options::SEND_FIELDS_FOR_ALL),
-                match request.source_ip {
-                    Some([a, b, c, d]) => format!("{a}.{b}.{c}.{d}"),
-                    None => "absent".into(),
-                },
-                match request.max_servers {
-                    Some(max) => max.to_string(),
-                    None => "absent".into(),
-                },
+                crate::OrAbsent(request.source_ip.map(std::net::Ipv4Addr::from)),
+                crate::OrAbsent(request.max_servers),
                 observe::hex(request.trailing),
                 request.fields,
             ),
@@ -661,11 +654,65 @@ async fn serve_scoped_connection(
         )
         .await;
     };
-    if let Some(scope) = scope {
-        scope.run(selected_session).await
-    } else {
-        selected_session.await;
-        Ok(())
+    crate::lifecycle::run_opt(scope, selected_session).await
+}
+
+async fn handle_follow_up(
+    stream: &mut crate::tcp::Connection,
+    peer: SocketAddr,
+    cipher: &mut browser_crypt::Cipher,
+    context: &FollowUpContext<'_>,
+    message: browser::FollowUp,
+) -> bool {
+    let registry = context.registry;
+    match message {
+        browser::FollowUp::ServerInfo { address, port } => {
+            registry.peer_event(
+                "browser",
+                peer,
+                &format!(
+                    "server-info request for {}:{port}",
+                    std::net::Ipv4Addr::from(address)
+                ),
+            );
+            answer_server_info(stream, peer, cipher, context, address, port).await
+        }
+        browser::FollowUp::SendMessage {
+            address,
+            port,
+            message,
+        } => {
+            registry.peer_event(
+                "browser",
+                peer,
+                &format!(
+                    "relay request for {}:{port}, {} bytes",
+                    std::net::Ipv4Addr::from(address),
+                    message.len()
+                ),
+            );
+            // Recorded in full: this request has never been
+            // captured from a console, so its bytes are the
+            // evidence for whether the type number is right.
+            registry.bytes("browser", peer, "relay payload", &message, 256);
+            relay_to_host(peer, context, address, port, &message);
+            true
+        }
+        browser::FollowUp::Other {
+            request_type,
+            payload,
+        } => {
+            // Logged with its bytes rather than guessed at.
+            registry.peer_event(
+                "browser",
+                peer,
+                &format!("follow-up request type {request_type} is not served"),
+            );
+            if !payload.is_empty() {
+                registry.bytes("browser", peer, "unserved follow-up payload", &payload, 512);
+            }
+            true
+        }
     }
 }
 
@@ -696,6 +743,11 @@ async fn serve_follow_ups(
     let mut pending: Vec<u8> = Vec::new();
     let mut scratch = [0u8; 512];
     let mut frame_deadline: Option<tokio::time::Instant> = None;
+    let log_incomplete = |pending: &[u8], label: &str| {
+        if !pending.is_empty() {
+            registry.bytes("browser", peer, label, pending, 512);
+        }
+    };
 
     loop {
         let read_result = if let Some(deadline) = frame_deadline {
@@ -709,141 +761,15 @@ async fn serve_follow_ups(
         } else {
             stream.read(&mut scratch).await
         };
-        match read_result {
+        let read = match read_result {
             Ok(0) => {
-                if !pending.is_empty() {
-                    registry.bytes(
-                        "browser",
-                        peer,
-                        "incomplete follow-up at EOF",
-                        &pending,
-                        512,
-                    );
-                }
+                log_incomplete(&pending, "incomplete follow-up at EOF");
                 registry.peer_event("browser", peer, "client closed the connection");
                 return;
             }
-            Ok(read) => {
-                if pending.is_empty() && read > 0 {
-                    frame_deadline = Some(tokio::time::Instant::now() + READ_TIMEOUT);
-                }
-                pending.extend_from_slice(&scratch[..read]);
-                // One message may arrive split, and several may arrive
-                // together.
-                loop {
-                    let (message, consumed) = match browser::parse_follow_up(&pending) {
-                        Ok(Some(parsed)) => parsed,
-                        Ok(None) => break,
-                        Err(error) => {
-                            registry.bytes(
-                                "browser",
-                                peer,
-                                "invalid follow-up frame",
-                                &pending,
-                                512,
-                            );
-                            registry.peer_event(
-                                "browser",
-                                peer,
-                                &format!("invalid follow-up frame ({error}); closing connection"),
-                            );
-                            return;
-                        }
-                    };
-                    if ip_limiter.is_some_and(|allow| !allow(peer.ip())) {
-                        registry.peer_event(
-                            "browser",
-                            peer,
-                            "follow-up rate limited; closing connection",
-                        );
-                        return;
-                    }
-                    registry.bytes(
-                        "browser",
-                        peer,
-                        "follow-up frame",
-                        &pending[..consumed],
-                        512,
-                    );
-                    registry.peer_event("browser", peer, &frame_trace(&pending[..consumed]));
-                    pending.drain(..consumed);
-                    frame_deadline = if pending.is_empty() {
-                        None
-                    } else {
-                        Some(tokio::time::Instant::now() + READ_TIMEOUT)
-                    };
-                    match message {
-                        browser::FollowUp::ServerInfo { address, port } => {
-                            registry.peer_event(
-                                "browser",
-                                peer,
-                                &format!(
-                                    "server-info request for {}.{}.{}.{}:{port}",
-                                    address[0], address[1], address[2], address[3]
-                                ),
-                            );
-                            if !answer_server_info(stream, peer, cipher, &context, address, port)
-                                .await
-                            {
-                                return;
-                            }
-                        }
-                        browser::FollowUp::SendMessage {
-                            address,
-                            port,
-                            message,
-                        } => {
-                            registry.peer_event(
-                                "browser",
-                                peer,
-                                &format!(
-                                    "relay request for {}.{}.{}.{}:{port}, {} bytes",
-                                    address[0],
-                                    address[1],
-                                    address[2],
-                                    address[3],
-                                    message.len()
-                                ),
-                            );
-                            // Recorded in full: this request has never been
-                            // captured from a console, so its bytes are the
-                            // evidence for whether the type number is right.
-                            registry.bytes("browser", peer, "relay payload", &message, 256);
-                            relay_to_host(peer, &context, address, port, &message);
-                        }
-                        browser::FollowUp::Other {
-                            request_type,
-                            payload,
-                        } => {
-                            // Logged with its bytes rather than guessed at.
-                            registry.peer_event(
-                                "browser",
-                                peer,
-                                &format!("follow-up request type {request_type} is not served"),
-                            );
-                            if !payload.is_empty() {
-                                registry.bytes(
-                                    "browser",
-                                    peer,
-                                    "unserved follow-up payload",
-                                    &payload,
-                                    512,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            Ok(read) => read,
             Err(error) => {
-                if !pending.is_empty() {
-                    registry.bytes(
-                        "browser",
-                        peer,
-                        "incomplete follow-up at read error",
-                        &pending,
-                        512,
-                    );
-                }
+                log_incomplete(&pending, "incomplete follow-up at read error");
                 registry.peer_event(
                     "browser",
                     peer,
@@ -852,6 +778,49 @@ async fn serve_follow_ups(
                         pending.len()
                     ),
                 );
+                return;
+            }
+        };
+        if pending.is_empty() {
+            frame_deadline = Some(tokio::time::Instant::now() + READ_TIMEOUT);
+        }
+        pending.extend_from_slice(&scratch[..read]);
+        // One message may arrive split, and several may arrive
+        // together.
+        loop {
+            let (message, consumed) = match browser::parse_follow_up(&pending) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => break,
+                Err(error) => {
+                    registry.bytes("browser", peer, "invalid follow-up frame", &pending, 512);
+                    registry.peer_event(
+                        "browser",
+                        peer,
+                        &format!("invalid follow-up frame ({error}); closing connection"),
+                    );
+                    return;
+                }
+            };
+            if ip_limiter.is_some_and(|allow| !allow(peer.ip())) {
+                registry.peer_event(
+                    "browser",
+                    peer,
+                    "follow-up rate limited; closing connection",
+                );
+                return;
+            }
+            registry.bytes(
+                "browser",
+                peer,
+                "follow-up frame",
+                &pending[..consumed],
+                512,
+            );
+            registry.peer_event("browser", peer, &frame_trace(&pending[..consumed]));
+            pending.drain(..consumed);
+            frame_deadline =
+                (!pending.is_empty()).then(|| tokio::time::Instant::now() + READ_TIMEOUT);
+            if !handle_follow_up(stream, peer, cipher, &context, message).await {
                 return;
             }
         }
@@ -900,10 +869,7 @@ fn relay_to_host(
         Some(found) => ("address_and_port", Some(found)),
         None => ("address_only_fallback", registry.locate(address, None, now)),
     };
-    let target =
-        target.map(|(id, data)| (id.instance_key, data.source, data.natneg, data.local_port));
-
-    let Some((instance_key, source, natneg, local_port)) = target else {
+    let Some((id, data)) = target else {
         registry.peer_event(
             "browser",
             peer,
@@ -911,6 +877,8 @@ fn relay_to_host(
         );
         return;
     };
+    let instance_key = id.instance_key;
+    let source = data.source;
 
     // The id the host dedupes and acknowledges on. It is a header field the
     // host strips before the game sees the message, not part of the payload,
@@ -936,14 +904,12 @@ fn relay_to_host(
         peer,
         &format!(
             "relay trace: instance={} message_id={} target={source} requested_port={port} \
-             matched_on={matched_on} natneg_key={natneg} localport={} payload={}; \
+             matched_on={matched_on} natneg_key={} localport={} payload={}; \
              up to {RELAY_ATTEMPTS} copies every {} ms until the host's client_message_ack",
             crate::observe::hex(&instance_key),
             crate::observe::hex(&message_id),
-            match local_port {
-                Some(port) => port.to_string(),
-                None => "absent".into(),
-            },
+            data.natneg,
+            crate::OrAbsent(data.local_port),
             crate::observe::hex(message),
             RELAY_RETRY.as_millis(),
         ),
@@ -951,11 +917,11 @@ fn relay_to_host(
 
     let packet = qr2::client_message(instance_key, message_id, message);
     let relay = context.relay;
-    let Ok(lease) = relay.scope.as_ref().map(|scope| scope.admit()).transpose() else {
+    let Ok(lease) = crate::lifecycle::admit_opt(relay.scope.as_ref()) else {
         return;
     };
     let key = (
-        relay.scope.as_ref().map(|scope| scope.id()),
+        lease.as_ref().map(|lease| lease.id()),
         (source, instance_key, message_id),
     );
     let identity = Arc::new(());
@@ -966,7 +932,7 @@ fn relay_to_host(
         identity,
     };
     send_relay_copy(registry, relay, peer, source, &packet, 1);
-    if RELAY_ATTEMPTS > 1 && relay.scope.as_ref().is_none_or(|scope| scope.is_active()) {
+    if RELAY_ATTEMPTS > 1 && crate::lifecycle::is_active_opt(lease.as_ref().map(|l| l.handle())) {
         relay.enqueue(RelayRetry {
             outstanding,
             registry: registry.clone(),
@@ -1028,11 +994,7 @@ async fn answer_server_info(
     // Find the session the client is asking about. The client names either the port the entry carried or, if the entry had
     // none, the query port from the reply header (0x00aec870); both identify
     // this session, and `locate` is where that rule lives.
-    let session = registry
-        .locate(address, Some(port), Instant::now())
-        .map(|(_, data)| data);
-
-    let Some(data) = session else {
+    let Some((_, data)) = registry.locate(address, Some(port), Instant::now()) else {
         // Saying nothing is what left a console searching, so this is
         // recorded explicitly rather than ignored.
         registry.peer_event(
@@ -1042,7 +1004,7 @@ async fn answer_server_info(
         );
         return true;
     };
-    let host_port = session_port(data.advertised_port, &data.baseline);
+    let host_port = data.effective_port();
     let nat = entry_nat(data.natneg, data.local_port, &data.baseline);
 
     // The client asked for this server's *non-advertised* data: the
@@ -1122,43 +1084,15 @@ fn entry_nat(
     let connect_negotiate = natneg || baseline.natneg == Some(true);
     let private_ip = baseline
         .localip0
-        .filter(|ip| {
-            !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !ip.is_link_local()
-        })
+        .filter(|&ip| crate::net::is_usable_ipv4(ip))
         .map(|ip| ip.octets());
-    let private_port = if private_ip.is_some() {
-        local_port
-            .or(baseline.localport)
-            .filter(|&port| port != 0)
-    } else {
-        None
-    };
+    let private_port =
+        private_ip.and_then(|_| local_port.or(baseline.localport).filter(|&port| port != 0));
     browser_response::EntryNat {
         connect_negotiate,
         private_ip,
         private_port,
     }
-}
-
-/// Resolve the game port a browser entry or server-info reply should carry.
-///
-/// Prefers [`crate::registry::SessionData::advertised_port`] (which QR2
-/// derives in `["publicport", "hostport", "localport"]` order), falling back
-/// to the same typed baseline keys when a custom backend leaves
-/// `advertised_port` at zero.
-pub(crate) fn session_port(advertised_port: u16, baseline: &qr2::BaselineKeys) -> Option<u16> {
-    std::num::NonZeroU16::new(advertised_port)
-        .map(u16::from)
-        .or_else(|| {
-            [baseline.publicport, baseline.hostport, baseline.localport]
-                .into_iter()
-                .flatten()
-                .find(|&port| port != 0)
-        })
 }
 
 /// One registered session, flattened out of the registry lock: the address
@@ -1175,11 +1109,12 @@ type ListedSession = (
 /// No transport is opened; see [`SessionSocket`] for the browser endpoint.
 ///
 /// Which keys are declared: the fields this request asked for, kept in the
-/// request's own order, but only those that **every** listed session
-/// actually reported in its heartbeat. A declared key obliges every entry to
-/// carry a value, so declaring one that some host never sent would mean
-/// inventing that host's data. A session missing a field is still listed;
-/// the field is simply not offered for anyone.
+/// request's own order, whenever at least one listed session reported that
+/// key in its heartbeat. In the GameSpy ServerBrowser protocol, each entry
+/// carries one literal value per declared key and encodes an absent key as an
+/// empty string (`0xFF 0x00`), so a partial or newly starting session must not
+/// strip fields that other healthy sessions advertised. Keys absent from every
+/// listed session stay omitted.
 ///
 /// With no sessions registered this produces the same empty list the console
 /// accepted in attempt 5.
@@ -1198,7 +1133,7 @@ pub fn build_list_reply(
     // and the client is not waiting for a list. Its parser reads the header
     // and then push messages, so a list sent anyway is handed to a state
     // machine that is not expecting one.
-    let sessions: Vec<ListedSession> = if request.wants_no_list() {
+    if request.wants_no_list() {
         registry.event(
             "browser",
             &format!(
@@ -1215,55 +1150,55 @@ pub fn build_list_reply(
         payload.extend_from_slice(&registry.query_port().to_be_bytes());
         let (sealed, cipher) = seal_streaming(request, secret, &payload, registry)?;
         return Some((sealed, cipher, Vec::new(), 0));
-    } else {
-        let candidates = registry.listable(Instant::now());
-        let candidate_count = candidates.len();
-        let selected = registry.select(request.filter, candidates);
-        registry.event(
-            "browser",
-            &format!(
-                "selection trace: peer={peer} candidates={candidate_count} selected={} \
-                 limit={}",
-                selected.len(),
-                match request.max_servers {
-                    Some(max) => max.to_string(),
-                    None => "none".into(),
-                },
-            ),
-        );
-        let mut sessions: Vec<ListedSession> = selected
-            .into_iter()
-            .filter_map(|(id, data)| {
-                ipv4_octets(id.peer_ip).map(|address| {
-                    let port = session_port(data.advertised_port, &data.baseline);
-                    let nat = entry_nat(data.natneg, data.local_port, &data.baseline);
-                    (address, port, nat, data)
-                })
+    }
+
+    let candidates = registry.listable(Instant::now());
+    let candidate_count = candidates.len();
+    let selected = registry.select(request.filter, candidates);
+    registry.event(
+        "browser",
+        &format!(
+            "selection trace: peer={peer} candidates={candidate_count} selected={} \
+             limit={}",
+            selected.len(),
+            match request.max_servers {
+                Some(max) => max.to_string(),
+                None => "none".into(),
+            },
+        ),
+    );
+    let mut sessions: Vec<ListedSession> = selected
+        .into_iter()
+        .filter_map(|(id, data)| {
+            ipv4_octets(id.peer_ip).map(|address| {
+                let port = data.effective_port();
+                let nat = entry_nat(data.natneg, data.local_port, &data.baseline);
+                (address, port, nat, data)
             })
-            .collect();
-        // LIMIT_RESULT_COUNT is the client saying how many entries it has
-        // room for. Truncating is the whole point of the field; sending more
-        // is what it asked us not to do.
-        if let Some(max) = request.max_servers {
-            let max = max as usize;
-            if sessions.len() > max {
-                registry.event(
-                    "browser",
-                    &format!(
-                        "limit trace: peer={peer} {} selected, the request's \
-                         LIMIT_RESULT_COUNT allows {max}; dropping the rest",
-                        sessions.len()
-                    ),
-                );
-                sessions.truncate(max);
-            }
+        })
+        .collect();
+    // LIMIT_RESULT_COUNT is the client saying how many entries it has
+    // room for. Truncating is the whole point of the field; sending more
+    // is what it asked us not to do.
+    if let Some(max) = request.max_servers {
+        let max = max as usize;
+        if sessions.len() > max {
+            registry.event(
+                "browser",
+                &format!(
+                    "limit trace: peer={peer} {} selected, the request's \
+                     LIMIT_RESULT_COUNT allows {max}; dropping the rest",
+                    sessions.len()
+                ),
+            );
+            sessions.truncate(max);
         }
-        sessions
-    };
+    }
+
     // With nothing to list, send the byte-for-byte reply a console already
-    // accepted in attempt 5: no keys, no value table, no servers. Declaring
-    // keys with no entries would be a shape no console has ever seen, and
-    // `all()` over an empty set would happily declare every requested field.
+    // accepted in attempt 5: no keys, no value table, no servers. Otherwise
+    // declare every deduplicated requested field present on at least one
+    // listed session; per-entry gaps encode as empty literals (`0xFF 0x00`).
     let declared: Vec<&str> = if sessions.is_empty() {
         Vec::new()
     } else {
@@ -1274,22 +1209,19 @@ pub fn build_list_reply(
                 seen.insert(*field)
                     && sessions
                         .iter()
-                        .all(|(_, _, _, data)| data.contains_key(field))
+                        .any(|(_, _, _, data)| data.contains_key(field))
             })
             .take(u8::MAX as usize)
             .collect()
     };
 
+    let requested_count = request.requested_fields().count();
     registry.event(
         "browser",
         &format!(
-            "reply schema trace: peer={peer} requested={} declared={} omitted={}",
-            request.requested_fields().count(),
+            "reply schema trace: peer={peer} requested={requested_count} declared={} omitted={}",
             declared.len(),
-            request
-                .requested_fields()
-                .count()
-                .saturating_sub(declared.len())
+            requested_count.saturating_sub(declared.len())
         ),
     );
 
@@ -1318,26 +1250,14 @@ pub fn build_list_reply(
             Some(false) => "0",
             None => "absent",
         };
-        let advertised_localip0 = data
-            .baseline
-            .localip0
-            .map_or_else(|| "absent".to_string(), |ip| ip.to_string());
-        let advertised_localport = data
-            .baseline
-            .localport
-            .map_or_else(|| "absent".to_string(), |port| port.to_string());
         registry.event(
             "browser",
             &format!(
-                "entry trace: address={}.{}.{}.{} port={} flags={flags:#04x} \
+                "entry trace: address={} port={} flags={flags:#04x} \
                  (has_keys={}, has_port={}, has_full_rules=false, connect_negotiate={}, \
                  private_ip={}) values={} advertised_natneg={advertised_natneg} \
-                 advertised_localip0={advertised_localip0} \
-                 advertised_localport={advertised_localport}",
-                address[0],
-                address[1],
-                address[2],
-                address[3],
+                 advertised_localip0={} advertised_localport={}",
+                std::net::Ipv4Addr::from(*address),
                 match port {
                     Some(port) => port.to_string(),
                     None => format!("absent, client falls back to {}", registry.query_port()),
@@ -1347,6 +1267,8 @@ pub fn build_list_reply(
                 flags & browser_response::ENTRY_CONNECT_NEGOTIATE != 0,
                 flags & browser_response::ENTRY_HAS_PRIVATE_IP != 0,
                 declared.len(),
+                crate::OrAbsent(data.baseline.localip0),
+                crate::OrAbsent(data.baseline.localport),
             ),
         );
     }

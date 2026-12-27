@@ -50,13 +50,40 @@ impl FrameState {
         if let Some(total) = self.total
             && buffered.len() >= total
         {
-            return Ok(Some(buffered.drain(..total).collect()));
+            return Ok(Some(if buffered.len() == total {
+                std::mem::take(buffered)
+            } else {
+                buffered.drain(..total).collect()
+            }));
         }
         if buffered.len() >= max_bytes {
             return Err(());
         }
         Ok(None)
     }
+}
+
+macro_rules! read_framed {
+    ($buffered:expr, $max_bytes:expr, $max_body_bytes:expr, |$buf:ident| $read:expr) => {{
+        let mut chunk = [0u8; 4096];
+        let mut state = FrameState::default();
+        loop {
+            match state.poll($buffered, $max_bytes, $max_body_bytes) {
+                Ok(Some(message)) => return Some(message),
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+            let capacity = ($max_bytes - $buffered.len()).min(chunk.len());
+            let $buf = &mut chunk[..capacity];
+            let read = match $read {
+                Ok(0) => return None,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            $buffered.extend_from_slice(&chunk[..read]);
+        }
+    }};
 }
 
 /// Read a bounded HTTP request from an existing stream; performs no DNS lookup.
@@ -76,23 +103,7 @@ pub fn read_raw_with_body_limit(
     max_bytes: usize,
     max_body_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut chunk = [0u8; 4096];
-    let mut state = FrameState::default();
-    loop {
-        match state.poll(buffered, max_bytes, max_body_bytes) {
-            Ok(Some(message)) => return Some(message),
-            Ok(None) => {}
-            Err(()) => return None,
-        }
-        let capacity = (max_bytes - buffered.len()).min(chunk.len());
-        let read = match stream.read(&mut chunk[..capacity]) {
-            Ok(0) => return None,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        buffered.extend_from_slice(&chunk[..read]);
-    }
+    read_framed!(buffered, max_bytes, max_body_bytes, |buf| stream.read(buf))
 }
 /// Read HTTP framing from an async runtime connection.
 /// The connection is already established; this helper has no DNS endpoint.
@@ -112,23 +123,9 @@ pub async fn read_raw_async_with_body_limit(
     max_bytes: usize,
     max_body_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut chunk = [0u8; 4096];
-    let mut state = FrameState::default();
-    loop {
-        match state.poll(buffered, max_bytes, max_body_bytes) {
-            Ok(Some(message)) => return Some(message),
-            Ok(None) => {}
-            Err(()) => return None,
-        }
-        let capacity = (max_bytes - buffered.len()).min(chunk.len());
-        let read = match stream.read(&mut chunk[..capacity]).await {
-            Ok(0) => return None,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        buffered.extend_from_slice(&chunk[..read]);
-    }
+    read_framed!(buffered, max_bytes, max_body_bytes, |buf| stream
+        .read(buf)
+        .await)
 }
 /// Read and parse a request on an existing stream, preserving HTTP `Host`.
 /// Does not validate or resolve that header's value.

@@ -96,21 +96,13 @@ impl Cipher {
         if key.is_empty() {
             return None;
         }
-        let mut table = [0u8; 256];
-        for (i, slot) in table.iter_mut().enumerate() {
-            *slot = i as u8;
-        }
+        let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
 
         let mut key_index: usize = 0;
         let mut accumulator: u8 = 0;
-        let mut i: i32 = 255;
-        while i > 0 {
-            // Smallest 2^k - 1 that is >= i, built the way the client builds
-            // it: double and add one until it covers i.
-            let mut mask: u32 = 0;
-            while mask < i as u32 {
-                mask = mask * 2 + 1;
-            }
+        for i in (1..=255u32).rev() {
+            // Smallest 2^k - 1 that is >= i.
+            let mask = u32::MAX >> i.leading_zeros();
 
             let mut attempts: u32 = 0;
             let j = loop {
@@ -129,15 +121,14 @@ impl Cipher {
                 attempts += 1;
                 let mut candidate = mask & u32::from(accumulator);
                 if attempts > 11 {
-                    candidate %= i as u32;
+                    candidate %= i;
                 }
-                if candidate <= i as u32 {
+                if candidate <= i {
                     break candidate as usize;
                 }
             };
 
             table.swap(i as usize, j);
-            i -= 1;
         }
 
         let index = [

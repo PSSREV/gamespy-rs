@@ -1,23 +1,8 @@
 //! SAKE file download routing and binary response framing.
 pub const DOWNLOAD_PATH: &str = "/SakeFileServer/download.aspx";
-fn request_target(raw: &[u8]) -> Option<&str> {
-    let line = raw.split(|&byte| byte == b'\n').next()?;
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let line = std::str::from_utf8(line).ok()?;
-    let mut fields = line.split(' ');
-    if fields.next()? != "GET" {
-        return None;
-    }
-    let target = fields.next()?;
-    let version = fields.next()?;
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || fields.next().is_some() {
-        return None;
-    }
-    Some(target)
-}
-
 pub fn is_endpoint(raw: &[u8]) -> bool {
-    request_target(raw).is_some_and(|target| target.split('?').next() == Some(DOWNLOAD_PATH))
+    crate::http::request_line_target(raw, "GET")
+        .is_some_and(|target| target.split_once('?').map_or(target, |(p, _)| p) == DOWNLOAD_PATH)
 }
 
 pub fn query(target: &str) -> Option<(u32, u32, u32)> {
@@ -30,13 +15,7 @@ pub fn query(target: &str) -> Option<(u32, u32, u32)> {
     let mut profile = None;
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=')?;
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let id = value.parse::<u32>().ok()?;
-        if id == 0 || id > i32::MAX as u32 {
-            return None;
-        }
+        let id = crate::wire::parse_ascii_digits::<i32>(value).filter(|&id| id > 0)? as u32;
         let slot = match name {
             "fileid" => &mut file,
             "gameid" => &mut game,

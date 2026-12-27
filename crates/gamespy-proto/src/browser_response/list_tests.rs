@@ -348,3 +348,51 @@ fn list_payload_with_nat_encodes_flags_and_private_address_in_sdk_order() {
         ENTRY_CONNECT_NEGOTIATE
     );
 }
+
+#[test]
+fn list_payload_from_fields_encodes_typed_and_missing_values_and_rejects_nul() {
+    use crate::qr2::FieldValue;
+
+    struct MapLookup(Vec<(&'static str, FieldValue)>);
+    impl FieldLookup for MapLookup {
+        fn with_field<R>(&self, key: &str, f: impl FnOnce(&FieldValue) -> R) -> Option<R> {
+            self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| f(v))
+        }
+    }
+
+    let ok_fields = MapLookup(vec![
+        ("hostname", FieldValue::Text("alpha".into())),
+        ("hostport", FieldValue::Int(7777)),
+    ]);
+    let payload = list_payload_from_fields(
+        [203, 0, 113, 10],
+        6500,
+        &["hostname", "hostport", "absent"],
+        &[ListedFields {
+            address: [203, 0, 113, 20],
+            port: Some(7777),
+            nat: EntryNat::default(),
+            fields: &ok_fields,
+        }],
+    )
+    .unwrap();
+    let decoded = decode_as_client(&payload);
+    assert_eq!(decoded.servers.len(), 1);
+    assert_eq!(decoded.servers[0].1, vec!["alpha", "7777", ""]);
+
+    let nul_fields = MapLookup(vec![("hostname", FieldValue::Text("bad\0name".into()))]);
+    assert!(
+        list_payload_from_fields(
+            [203, 0, 113, 10],
+            6500,
+            &["hostname"],
+            &[ListedFields {
+                address: [203, 0, 113, 20],
+                port: Some(7777),
+                nat: EntryNat::default(),
+                fields: &nul_fields,
+            }],
+        )
+        .is_none()
+    );
+}

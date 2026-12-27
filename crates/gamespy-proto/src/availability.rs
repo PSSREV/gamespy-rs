@@ -3,7 +3,7 @@
 /// First byte of the probe.
 pub const PROBE_TYPE: u8 = 0x09;
 /// UDP port for both the probe and the QR2 master heartbeat.
-pub const PROBE_PORT: u16 = 27900;
+pub const PROBE_PORT: u16 = crate::ports::AVAILABILITY;
 /// Response prefix expected by the client.
 pub const RESPONSE_MAGIC: [u8; 3] = [0xFE, 0xFD, 0x09];
 /// Smallest valid probe: type, four reserved bytes, one NUL.

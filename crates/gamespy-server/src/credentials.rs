@@ -4,6 +4,7 @@ use crate::{
     api::{Account, CredentialPrincipal, RefusalCode},
     state::{Player, Random, TitleConfig},
 };
+use gamespy_proto::authservice::AuthDialect;
 use gamespy_runtime::{
     auth::{
         self,
@@ -80,6 +81,7 @@ impl RemoteAuthPolicy {
 
 struct Preauth {
     peer: IpAddr,
+    dialect: AuthDialect,
     expires: Instant,
     remote_started: bool,
 }
@@ -95,6 +97,7 @@ struct Retained {
 struct State {
     closed: bool,
     last_prune: Instant,
+    last_retained_prune: Instant,
     pending: HashMap<String, Preauth>,
     retained: HashMap<CredentialId, Retained>,
     by_token: HashMap<String, Vec<CredentialId>>,
@@ -102,34 +105,47 @@ struct State {
 
 impl State {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             closed: false,
-            last_prune: Instant::now(),
+            last_prune: now,
+            last_retained_prune: now,
             pending: HashMap::new(),
             retained: HashMap::new(),
             by_token: HashMap::new(),
         }
     }
 
-    fn maybe_prune_pending(&mut self, now: Instant) {
+    fn maybe_prune_pending(&mut self, now: Instant) -> bool {
         if now.saturating_duration_since(self.last_prune) < PRUNE_INTERVAL {
-            return;
+            return false;
         }
         self.last_prune = now;
         self.pending.retain(|_, preauth| preauth.expires > now);
+        true
     }
 
     fn collect_stale_for_prune(&mut self, now: Instant) -> Vec<(CredentialId, String, IpAddr)> {
-        if now.saturating_duration_since(self.last_prune) < PRUNE_INTERVAL {
+        self.maybe_prune_pending(now);
+        if now.saturating_duration_since(self.last_retained_prune) < PRUNE_INTERVAL {
             return Vec::new();
         }
-        self.last_prune = now;
-        self.pending.retain(|_, preauth| preauth.expires > now);
+        self.last_retained_prune = now;
         self.retained
             .iter()
             .filter(|(_, credential)| credential.pending_expires <= now)
             .map(|(id, credential)| (*id, credential.token.clone(), credential.peer))
             .collect()
+    }
+
+    fn remove_retained_if_expired(&mut self, id: &CredentialId, now: Instant) {
+        if self
+            .retained
+            .get(id)
+            .is_some_and(|retained| retained.pending_expires <= now)
+        {
+            self.remove_retained_entry(id);
+        }
     }
 
     fn remove_retained_entry(&mut self, id: &CredentialId) {
@@ -178,6 +194,13 @@ impl Credentials {
         state.by_token.clear();
     }
 
+    /// Passively sweep expired pending and retained credentials (throttled to
+    /// `PRUNE_INTERVAL`) so non-Competition `[remote_auth]` titles do not retain
+    /// expired entries indefinitely.
+    pub(crate) fn prune(&self, tokens: &TokenAuthority<Player, Random>) {
+        self.prune_if_due(Instant::now(), tokens);
+    }
+
     fn prune_if_due(&self, now: Instant, tokens: &TokenAuthority<Player, Random>) {
         let stale = self.state.lock().unwrap().collect_stale_for_prune(now);
         if stale.is_empty() {
@@ -193,17 +216,50 @@ impl Credentials {
         }
         let mut state = self.state.lock().unwrap();
         for id in dead {
-            if state
-                .retained
-                .get(&id)
-                .is_some_and(|retained| retained.pending_expires <= now)
-            {
-                state.remove_retained_entry(&id);
-            }
+            state.remove_retained_if_expired(&id, now);
         }
     }
 
-    pub fn remember(&self, token: &str, peer: IpAddr) -> Result<(), auth::Refusal> {
+    fn resolve_live_retained<T>(
+        &self,
+        id: &CredentialId,
+        now: Instant,
+        tokens: &TokenAuthority<Player, Random>,
+        extract: impl FnOnce(&Retained) -> T,
+    ) -> Result<(String, IpAddr, T), RefusalCode> {
+        self.prune_if_due(now, tokens);
+        let (token, peer, pending_expires, extracted) = {
+            let state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(RefusalCode::InvalidState);
+            }
+            let retained = state.retained.get(id).ok_or(RefusalCode::NotFound)?;
+            (
+                retained.token.clone(),
+                retained.peer,
+                retained.pending_expires,
+                extract(retained),
+            )
+        };
+        if tokens.has_live_preauth_ticket(&token, peer) {
+            return Ok((token, peer, extracted));
+        }
+        if pending_expires <= now {
+            self.state
+                .lock()
+                .unwrap()
+                .remove_retained_if_expired(id, now);
+            return Err(RefusalCode::NotFound);
+        }
+        Err(RefusalCode::Rejected)
+    }
+
+    pub fn remember(
+        &self,
+        token: &str,
+        peer: IpAddr,
+        dialect: AuthDialect,
+    ) -> Result<(), auth::Refusal> {
         let peer = crate::state::canonical_ip(peer);
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
@@ -220,6 +276,7 @@ impl Credentials {
             token.to_owned(),
             Preauth {
                 peer,
+                dialect,
                 expires: now + AUTH_TOKEN_TTL,
                 remote_started: false,
             },
@@ -230,7 +287,8 @@ impl Credentials {
     /// Slide the 24-hour inactivity expiry of any pending or retained entries
     /// associated with `token`.
     pub fn touch_token(&self, token: &str) {
-        let mut state = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         let now = Instant::now();
         state.maybe_prune_pending(now);
         if state.closed {
@@ -242,9 +300,9 @@ impl Credentials {
         {
             preauth.expires = preauth.expires.max(extended);
         }
-        if let Some(ids) = state.by_token.get(token).cloned() {
+        if let Some(ids) = state.by_token.get(token) {
             for id in ids {
-                if let Some(credential) = state.retained.get_mut(&id) {
+                if let Some(credential) = state.retained.get_mut(id) {
                     credential.pending_expires = credential.pending_expires.max(extended);
                 }
             }
@@ -273,36 +331,8 @@ impl Credentials {
     }
 
     pub fn active(&self, id: [u8; 32], tokens: &TokenAuthority<Player, Random>) -> bool {
-        let now = Instant::now();
-        self.prune_if_due(now, tokens);
-        let key = CredentialId(id);
-        let lookup = {
-            let state = self.state.lock().unwrap();
-            if state.closed {
-                return false;
-            }
-            state
-                .retained
-                .get(&key)
-                .map(|retained| (retained.token.clone(), retained.peer, retained.pending_expires))
-        };
-        let Some((token, peer, pending_expires)) = lookup else {
-            return false;
-        };
-        if tokens.has_live_preauth_ticket(&token, peer) {
-            return true;
-        }
-        if pending_expires <= now {
-            let mut state = self.state.lock().unwrap();
-            if state
-                .retained
-                .get(&key)
-                .is_some_and(|retained| retained.pending_expires <= now)
-            {
-                state.remove_retained_entry(&key);
-            }
-        }
-        false
+        self.resolve_live_retained(&CredentialId(id), Instant::now(), tokens, |_| ())
+            .is_ok()
     }
 
     #[cfg(test)]
@@ -311,8 +341,14 @@ impl Credentials {
     }
 
     /// Validate and consume the one-use pending RemoteAuth marker for `token`
-    /// from `peer`, returning the canonicalized peer IP.
-    pub(crate) fn claim_pending(&self, token: &str, peer: IpAddr) -> Result<IpAddr, auth::Refusal> {
+    /// from `peer` using the same [`AuthDialect`] that issued it, returning the
+    /// canonicalized peer IP.
+    pub(crate) fn claim_pending(
+        &self,
+        token: &str,
+        peer: IpAddr,
+        dialect: AuthDialect,
+    ) -> Result<IpAddr, auth::Refusal> {
         let peer = crate::state::canonical_ip(peer);
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
@@ -324,7 +360,11 @@ impl Credentials {
             .pending
             .get_mut(token)
             .ok_or(auth::Refusal::Authentication)?;
-        if pending.peer != peer || pending.remote_started || pending.expires <= now {
+        if pending.peer != peer
+            || pending.dialect != dialect
+            || pending.remote_started
+            || pending.expires <= now
+        {
             return Err(auth::Refusal::Authentication);
         }
         pending.expires = pending.expires.max(now + AUTH_TOKEN_TTL);
@@ -344,13 +384,13 @@ impl Credentials {
         let mut rng = getrandom::SysRng;
         let peer_key =
             authority::PeerKey::generate(&mut rng).map_err(|_| auth::Refusal::Persistence)?;
+        let (game_id, partner_code, namespace_id) =
+            config.remote_auth_ids().ok_or(auth::Refusal::Policy)?;
         let login = authority::Login {
-            game_id: u32::try_from(config.game_id).map_err(|_| auth::Refusal::Policy)?,
+            game_id,
             identity: authority::Identity {
-                partner_code: u32::try_from(config.partner_code)
-                    .map_err(|_| auth::Refusal::Policy)?,
-                namespace_id: u32::try_from(config.namespace_id)
-                    .map_err(|_| auth::Refusal::Policy)?,
+                partner_code,
+                namespace_id,
                 user_id: account.user_id,
                 profile_id: account.profile_id,
                 profile_nick: account.nick.clone(),
@@ -381,7 +421,7 @@ impl Credentials {
         account: Account,
         peer: IpAddr,
     ) -> Result<Prepared, auth::Refusal> {
-        let peer = self.claim_pending(token, peer)?;
+        let peer = self.claim_pending(token, peer, AuthDialect::Standard)?;
         self.prepare_claimed(config, token, account, peer)
     }
 
@@ -413,11 +453,7 @@ impl Credentials {
         preauth.expires = preauth.expires.max(now + AUTH_TOKEN_TTL);
         let pending_expires = preauth.expires;
         let id = binding.id();
-        state
-            .by_token
-            .entry(token.clone())
-            .or_default()
-            .push(id);
+        state.by_token.entry(token.clone()).or_default().push(id);
         state.retained.insert(
             id,
             Retained {
@@ -443,77 +479,38 @@ impl Credentials {
         if body.len() > config.max_request_bytes {
             return Err(rejected);
         }
-        let request =
-            gamespy_proto::competition::parse_request(content_type, body).map_err(|_| rejected)?;
+        let (request, xml) =
+            gamespy_proto::competition::parse_request_with_envelope(content_type, body)
+                .map_err(|_| rejected)?;
         if request.game_id != Some(config.game_id) {
             return Err(rejected);
         }
-        let media = content_type.unwrap_or("text/xml");
-        let media = media.split_once(';').map_or(media, |(mime, _)| mime).trim();
-        let xml = if media.eq_ignore_ascii_case("application/dime") {
-            gamespy_proto::competition::parse_dime(body)
-                .map_err(|_| rejected)?
-                .first()
-                .ok_or(rejected)?
-                .data
-        } else {
-            body
-        };
-        let cert = gamespy_proto::authservice::parse_certificate(
-            std::str::from_utf8(xml).map_err(|_| rejected)?,
-        )
-        .map_err(|_| rejected)?;
+        let cert = gamespy_proto::authservice::parse_certificate(xml).map_err(|_| rejected)?;
         let checked = self.verifier.verify(&cert).map_err(|_| rejected)?;
 
         let now = Instant::now();
         let unix_now = unix_timestamp_secs().ok_or(rejected)?;
-        self.prune_if_due(now, tokens);
         let id = checked.id();
-        let (binding, account, retained_peer, token, pending_expires) = {
-            let state = self.state.lock().unwrap();
-            if state.closed {
-                return Err(RefusalCode::InvalidState);
-            }
-            let retained = state.retained.get(&id).ok_or(RefusalCode::NotFound)?;
-            (
-                retained.binding.clone(),
-                retained.account.clone(),
-                retained.peer,
-                retained.token.clone(),
-                retained.pending_expires,
-            )
-        };
-        if !tokens.has_live_preauth_ticket(&token, retained_peer) {
-            if pending_expires <= now {
-                let mut state = self.state.lock().unwrap();
-                if state
-                    .retained
-                    .get(&id)
-                    .is_some_and(|retained| retained.pending_expires <= now)
-                {
-                    state.remove_retained_entry(&id);
-                }
-                return Err(RefusalCode::NotFound);
-            }
-            return Err(rejected);
-        }
+        let (token, retained_peer, (binding, account)) =
+            self.resolve_live_retained(&id, now, tokens, |retained| {
+                (retained.binding.clone(), retained.account.clone())
+            })?;
         if retained_peer != crate::state::canonical_ip(peer.ip())
             || cert.profile_id != account.profile_id
             || cert.user_id != account.user_id
             || cert.profile_nick != account.nick
             || cert.unique_nick != account.nick
             || cert.expire_time != CERTIFICATE_WIRE_EXPIRY
+            || request.certificate_xml.is_none()
         {
             return Err(rejected);
         }
-        if request.certificate_xml.is_none() {
-            return Err(rejected);
-        }
         let proof = request.proof.as_ref().ok_or(rejected)?;
+        let (game_id, partner_code, namespace_id) = config.remote_auth_ids().ok_or(rejected)?;
         let context = authority::VerificationContext {
-            game_id: u32::try_from(config.game_id).map_err(|_| rejected)?,
-            partner_code: u32::try_from(config.partner_code).map_err(|_| rejected)?,
-            namespace_id: u32::try_from(config.namespace_id).map_err(|_| rejected)?,
+            game_id,
+            partner_code,
+            namespace_id,
             now: unix_now,
         };
         let verified = self
@@ -719,9 +716,13 @@ mod tests {
         let other =
             Credentials::new(fx.authority.verifier().clone(), policy().parse().unwrap()).unwrap();
         assert_ne!(fx.credentials.registration, other.registration);
-        fx.credentials.remember("first", PEER).unwrap();
+        fx.credentials
+            .remember("first", PEER, AuthDialect::Standard)
+            .unwrap();
         // Legacy max_tokens is ignored: remembering additional tokens succeeds unboundedly.
-        fx.credentials.remember("second", PEER).unwrap();
+        fx.credentials
+            .remember("second", PEER, AuthDialect::Standard)
+            .unwrap();
         assert!(!fx.credentials.owns("first", "127.0.0.2".parse().unwrap()));
         fx.credentials
             .state
@@ -787,7 +788,11 @@ mod tests {
                 .retain(issued.binding(), acct, PEER, p.token, &fx.config)
                 .is_err()
         );
-        assert!(fx.credentials.remember("third", PEER).is_err());
+        assert!(
+            fx.credentials
+                .remember("third", PEER, AuthDialect::Standard)
+                .is_err()
+        );
         assert!(fx.credentials.state.lock().unwrap().retained.is_empty());
     }
 
@@ -796,7 +801,9 @@ mod tests {
         let fx = Fixture::new(60);
         let acct = account(2);
         let rec = record(acct.clone());
-        fx.credentials.remember("tok", PEER).unwrap();
+        fx.credentials
+            .remember("tok", PEER, AuthDialect::Standard)
+            .unwrap();
         let (id, _) = fx.issue_retained("tok", &acct);
         let (ticket, _) = fx
             .tokens
@@ -847,7 +854,9 @@ mod tests {
         let fx = Fixture::new(0);
         let acct = account(2);
         let rec = record(acct.clone());
-        fx.credentials.remember("tok", PEER).unwrap();
+        fx.credentials
+            .remember("tok", PEER, AuthDialect::Standard)
+            .unwrap();
         let (id, _) = fx.issue_retained("tok", &acct);
 
         let (t1, _) = fx.deliver_gp("tok", rec.clone());
@@ -889,7 +898,9 @@ mod tests {
         let fx = Fixture::new(0);
         let acct = account(2);
         let rec = record(acct.clone());
-        fx.credentials.remember("tok", PEER).unwrap();
+        fx.credentials
+            .remember("tok", PEER, AuthDialect::Standard)
+            .unwrap();
         let (id, _) = fx.issue_retained("tok", &acct);
 
         // Two concurrent GP logins on the same auth_token and peer.
@@ -923,14 +934,18 @@ mod tests {
         let acct = account(2);
 
         // Order B: GP delivers before LoginRemoteAuth is called.
-        fx.credentials.remember("tok_b", PEER).unwrap();
+        fx.credentials
+            .remember("tok_b", PEER, AuthDialect::Standard)
+            .unwrap();
         let (t1, _) = fx.deliver_gp("tok_b", record(acct.clone()));
         let (id, _) = fx.issue_retained("tok_b", &acct);
         assert!(fx.credentials.active(id, &fx.tokens));
 
         // Unused preauth (where LoginRemoteAuth is never called) expires after AUTH_TOKEN_TTL
         // even while its GP ticket stays live, and Order B's retained credential stays live too.
-        fx.credentials.remember("unused", PEER).unwrap();
+        fx.credentials
+            .remember("unused", PEER, AuthDialect::Standard)
+            .unwrap();
         let (t2, _) = fx.deliver_gp("unused", record(account(3)));
         {
             let mut state = fx.credentials.state.lock().unwrap();
@@ -944,5 +959,54 @@ mod tests {
         assert!(fx.credentials.state.lock().unwrap().pending.is_empty());
         drop((t1, t2));
         assert!(!fx.credentials.active(id, &fx.tokens));
+    }
+
+    #[test]
+    fn passive_prune_sweeps_expired_retained_without_competition_and_keeps_live_gp() {
+        let fx = Fixture::new(0);
+        let expired_acct = account(10);
+        let live_acct = account(11);
+
+        fx.credentials
+            .remember("tok_expired", PEER, AuthDialect::Standard)
+            .unwrap();
+        let (_expired_id, _) = fx.issue_retained("tok_expired", &expired_acct);
+
+        fx.credentials
+            .remember("tok_live", PEER, AuthDialect::Standard)
+            .unwrap();
+        let (live_id, _) = fx.issue_retained("tok_live", &live_acct);
+        let (live_ticket, _) = fx.deliver_gp("tok_live", record(live_acct));
+
+        // Simulate 24h expiry of pending_expires while maybe_prune_pending was just
+        // refreshed (`last_prune = now`), verifying `last_retained_prune` is not starved.
+        {
+            let mut state = fx.credentials.state.lock().unwrap();
+            let now = Instant::now();
+            for entry in state.retained.values_mut() {
+                entry.pending_expires = now;
+            }
+            state.last_prune = now;
+            state.last_retained_prune = now.checked_sub(PRUNE_INTERVAL).unwrap_or(now);
+        }
+
+        fx.credentials.prune(&fx.tokens);
+        {
+            let state = fx.credentials.state.lock().unwrap();
+            assert_eq!(state.retained.len(), 1);
+            assert!(state.retained.contains_key(&CredentialId(live_id)));
+            assert!(!state.by_token.contains_key("tok_expired"));
+            assert!(state.by_token.contains_key("tok_live"));
+        }
+
+        drop(live_ticket);
+        {
+            let mut state = fx.credentials.state.lock().unwrap();
+            let now = Instant::now();
+            state.last_retained_prune = now.checked_sub(PRUNE_INTERVAL).unwrap_or(now);
+        }
+        fx.credentials.prune(&fx.tokens);
+        assert!(fx.credentials.state.lock().unwrap().retained.is_empty());
+        assert!(fx.credentials.state.lock().unwrap().by_token.is_empty());
     }
 }

@@ -153,22 +153,45 @@ pub(crate) fn distinct_titles<'a>(
     service: &str,
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), String> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for name in names {
         if name.is_empty() {
             return Err(format!("{service} has a route with an empty title name"));
         }
-        let folded = name.to_ascii_lowercase();
-        if seen.contains(&folded) {
+        if !seen.insert(name.to_ascii_lowercase()) {
             return Err(format!(
                 "{service} has more than one route for title {name:?}; a selector matching \
                  several routes is refused rather than guessed, so every request for that \
                  title would be dropped"
             ));
         }
-        seen.push(folded);
     }
     Ok(())
+}
+
+pub(crate) enum UniqueMatch<T> {
+    None,
+    One(T),
+    Ambiguous,
+}
+
+pub(crate) fn unique_match<T>(mut iter: impl Iterator<Item = T>) -> UniqueMatch<T> {
+    match (iter.next(), iter.next()) {
+        (None, _) => UniqueMatch::None,
+        (Some(item), None) => UniqueMatch::One(item),
+        (Some(_), Some(_)) => UniqueMatch::Ambiguous,
+    }
+}
+
+pub(crate) struct OrAbsent<T>(pub(crate) Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for OrAbsent<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(value) => write!(formatter, "{value}"),
+            None => formatter.write_str("absent"),
+        }
+    }
 }
 
 #[cfg(test)]

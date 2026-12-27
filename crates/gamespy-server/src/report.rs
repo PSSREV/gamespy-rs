@@ -5,6 +5,7 @@ use rootcause::{
     handlers::{AttachmentFormattingPlacement, FormattingFunction},
     hooks::{Hooks, builtin_hooks::location::Location, report_formatter::ReportFormatter},
     markers::{Dynamic, Local, Uncloneable},
+    prelude::*,
     report_attachment::ReportAttachmentRef,
 };
 use std::fmt::{self, Write as _};
@@ -37,6 +38,18 @@ pub(crate) fn combine_reports(
             primary.children_mut().push(secondary.into_cloneable());
             Err(primary)
         }
+    }
+}
+
+/// Flattens a spawned `JoinHandle` / `JoinSet` outcome into a single `rootcause::Result`.
+#[track_caller]
+pub(crate) fn flatten_join(
+    outcome: Result<rootcause::Result<()>, tokio::task::JoinError>,
+    context: &'static str,
+) -> rootcause::Result<()> {
+    match outcome {
+        Ok(result) => result,
+        Err(join_error) => Err(report!(join_error).context(context).into_dynamic()),
     }
 }
 
@@ -185,26 +198,17 @@ impl<'a, 'b> SingleLine<'a, 'b> {
 
 impl fmt::Write for SingleLine<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let mut parts = text.split(['\r', '\n']);
-        if let Some(first) = parts.next() {
-            if !first.is_empty() {
+        for (idx, segment) in text.split(['\r', '\n']).enumerate() {
+            if idx > 0 {
+                self.pending_separator = true;
+            }
+            if !segment.is_empty() {
                 if self.pending_separator && self.wrote_any {
                     self.formatter.write_str(self.separator)?;
                 }
                 self.pending_separator = false;
-                self.formatter.write_str(first)?;
+                self.formatter.write_str(segment)?;
                 self.wrote_any = true;
-            }
-            for segment in parts {
-                self.pending_separator = true;
-                if !segment.is_empty() {
-                    if self.wrote_any {
-                        self.formatter.write_str(self.separator)?;
-                    }
-                    self.pending_separator = false;
-                    self.formatter.write_str(segment)?;
-                    self.wrote_any = true;
-                }
             }
         }
         Ok(())
@@ -214,7 +218,6 @@ impl fmt::Write for SingleLine<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rootcause::prelude::*;
     use tracing::Instrument;
     use tracing_subscriber::prelude::*;
 

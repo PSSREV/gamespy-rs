@@ -53,23 +53,73 @@ bytes encoded as 256 hex digits). There are no guessed title-specific defaults.
 An omitted policy keeps RemoteAuth disabled. The supplied authority remains in
 the daemon; matching client trust is a separate prerequisite.
 
-An optional `[stock_client_bootstrap]` table (`title_ids` allowlist plus
-`response_file`, requiring `[remote_auth]`) enables title-gated stock-client
-bootstrap staging: for a matching title (which must also have its `game_id`
-enabled in `[remote_auth]`), the first authenticated `LoginRemoteAuth` for an
-account after a session/daemon reset returns the operator-supplied,
-title-specific bootstrap response body (opaque bytes, at most 64 KiB, not
-required to be UTF-8) instead of generating/retaining a normal signed
-credential. After the client retries from `LoginPs3Cert`, the next
+An optional `[stock_client_bootstrap]` table — or repeated
+`[[stock_client_bootstrap]]` tables when multiple titles need distinct
+payloads (`title_ids` allowlist plus `response_file`, requiring `[remote_auth]`;
+overlapping `title_ids` across entries are rejected) — enables title-gated
+stock-client bootstrap staging: for a matching title (which must also have its
+`game_id` enabled in `[remote_auth]`), the first authenticated
+`LoginRemoteAuth` for an account after a registration/daemon reset returns the
+operator-supplied, title-specific bootstrap response body (opaque bytes, at
+most 64 KiB, not required to be UTF-8) instead of generating/retaining a normal
+signed credential. After the client retries from `LoginPs3Cert`, the next
 `LoginRemoteAuth` receives normal operator-signed issuance.
 A normal issuance not followed by GP login is treated as a restarted/unpatched
-client and receives the bootstrap body again on the next attempt. GP login marks
-the account patched; GP logout/disconnect/timeout/revocation resets it
-immediately (intended for GP-connected titles rather than detached-session
-titles). State is per-account, in-memory and bounded; bodies are never logged.
-One table shares a single `response_file` across its `title_ids`; the bootstrap
-file is operator-supplied and title/build-specific, and this generic daemon
-feature does not make one title's bootstrap payload valid for another title.
+client and receives the bootstrap body again on the next attempt. Once GP login
+confirms the account accepted a normal certificate, GP logouts and disconnects
+do not reset it: subsequent logins try normal signed issuance first (so
+in-process relogins such as post-match reconnects or main-menu re-entry incur no
+spurious bootstrap error), while a restarted unpatched client self-heals on
+retry if no GP login follows (intended for GP-connected titles). State is
+per-account, registration-scoped, in-memory and bounded (reset on title
+re-registration or daemon restart); bodies are never logged.
+Each bootstrap entry shares its `response_file` across its own `title_ids`; the
+bootstrap file is operator-supplied and title/build-specific, and this generic
+daemon feature does not make one title's bootstrap payload valid for another
+title.
+
+An optional `[stock_client_fixture_sequence]` table — or repeated
+`[[stock_client_fixture_sequence]]` tables for distinct sequences per title
+group (`title_ids` allowlist plus an ordered `response_files` list) — enables
+title-gated multi-fixture staging through the same `auth_hooks` layer. For a
+listed title (which must also have its `game_id` enabled in `[remote_auth]`),
+successive authenticated `LoginRemoteAuth` claims for an account receive the
+configured opaque bodies in order — one fixture per claim, each at most 64 KiB,
+1..=64 files per entry — instead of normal issuance, purging the pending
+RemoteAuth claim exactly like a bootstrap fixture (while leaving the GP
+`auth_token` intact if a terminal fixture proceeds to GP login). Once the last
+fixture has been served, the
+next `LoginRemoteAuth` receives normal operator-signed issuance. Stage
+transitions mirror `[stock_client_bootstrap]`: a normal issuance not followed
+by GP login is treated as a restarted/unpatched client and restarts the
+sequence from the first fixture on the next attempt, while GP login
+confirmation settles the account so subsequent logins try normal issuance
+first (a followed normal issuance without GP login restarts the sequence).
+Progress also restarts after 24 hours of inactivity or on title re-registration
+/ daemon restart, is per-account and
+bounded, and bodies are never logged. `title_ids` across sequence entries must
+be disjoint and must not overlap `[stock_client_bootstrap]` (both own the same
+pre-issuance hook slot); fixture files are operator-supplied and
+title/build-specific.
+
+An optional `[stock_client_with_game_id]` table (`title_ids` allowlist) enables
+the `WithGameId` AuthService dialect (`LoginPs3CertWithGameId` /
+`LoginRemoteAuthWithGameId`, `…WithGameIdResult` response roots, and the
+unsigned `<timestamp>` certificate element) for listed titles through the same
+per-title AuthService lifecycle hook layer (`auth_hooks`) used by
+`[stock_client_bootstrap]`. When omitted (or for unlisted titles), `WithGameId`
+requests are dropped as unsupported and standard `LoginPs3Cert` /
+`LoginRemoteAuth` titles remain byte-for-byte unchanged.
+
+An optional `[stock_client_gp_login]` table — or repeated
+`[[stock_client_gp_login]]` tables (`title_ids` allowlist plus optional
+`partner_id` and/or `namespace_id` overrides in `0..=i32::MAX`, at least one
+required per entry; overlapping `title_ids` across entries are rejected) —
+overrides the expected GP `\login\` `partnerid` and/or `namespaceid` for listed
+titles whose clients send different identifiers to GP than to AuthService. It
+does not require `[remote_auth]` and leaves AuthService validation, signed
+RemoteAuth certificates, Competition verification, and unlisted titles
+unchanged.
 
 Ps3Cert returns the frontend's account and an `auth_token` / `partnerChallenge`
 pair stored in an unbounded in-memory table with a **24-hour sliding inactivity

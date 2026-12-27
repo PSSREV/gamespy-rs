@@ -6,10 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) type IpLimiter = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-    }
+    ip.to_canonical()
 }
 
 pub(crate) fn canonical_addr(address: SocketAddr) -> SocketAddr {
@@ -17,14 +14,22 @@ pub(crate) fn canonical_addr(address: SocketAddr) -> SocketAddr {
 }
 
 pub(crate) fn ipv4_addr(ip: IpAddr) -> Option<Ipv4Addr> {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        IpAddr::V6(_) => None,
     }
 }
 
 pub(crate) fn ipv4_octets(ip: IpAddr) -> Option<[u8; 4]> {
-    ipv4_addr(ip).map(|v4| v4.octets())
+    ipv4_addr(ip).map(|addr| addr.octets())
+}
+
+pub(crate) fn is_usable_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_link_local()
 }
 
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

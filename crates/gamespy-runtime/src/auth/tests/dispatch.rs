@@ -119,3 +119,91 @@ fn malformed_requests_never_call_application_and_cert_login_remains_typed() {
         assert_eq!(body.contains("authToken"), accepted);
     }
 }
+
+#[test]
+fn with_game_id_dispatch_uses_dialect_roots_emits_timestamp_and_checks_game_id() {
+    let runtime = Runtime::from_private_key_pem(authority_pem()).unwrap();
+
+    // CertLogin WithGameId: success and refusal both use LoginPs3CertWithGameIdResult.
+    let cert_req = request(
+        "LoginPs3CertWithGameId",
+        "<gameid>2188</gameid><npticket><Value>opaque</Value></npticket>",
+    );
+    for accepted in [true, false] {
+        let handled = runtime.handle_request(
+            &cert_req,
+            |parsed| {
+                assert_eq!(parsed.dialect, authservice::AuthDialect::WithGameId);
+                if accepted {
+                    Ok(CertLoginResponse {
+                        auth_token: "opaque-token".into(),
+                        partner_challenge: "challenge".into(),
+                    })
+                } else {
+                    Err(Refusal::Authentication)
+                }
+            },
+            |_| panic!("wrong method"),
+            |_| panic!("must not retain"),
+        );
+        let Outcome::Reply { body, .. } = handled.outcome else {
+            panic!("reply required")
+        };
+        assert!(body.contains("<LoginPs3CertWithGameIdResult"));
+        assert!(body.contains("</LoginPs3CertWithGameIdResult>"));
+        assert_eq!(body.contains("<responseCode>0</responseCode>"), accepted);
+    }
+
+    // RemoteAuth WithGameId: success uses LoginRemoteAuthWithGameIdResult + unsigned <timestamp>0</timestamp>.
+    let remote_req = request(
+        "LoginRemoteAuthWithGameId",
+        "<gameid>2188</gameid><authtoken>secret-token</authtoken><challenge>secret-challenge</challenge>",
+    );
+    let mut binding = None;
+    let handled = runtime.handle_request(
+        &remote_req,
+        |_| panic!("wrong method"),
+        |parsed| {
+            assert_eq!(parsed.dialect, authservice::AuthDialect::WithGameId);
+            assert_eq!(parsed.game_id, Some(2188));
+            Ok(login())
+        },
+        |issued| {
+            binding = Some(issued.clone());
+            Ok(())
+        },
+    );
+    let binding = binding.expect("binding retained");
+    let Outcome::Reply { body, .. } = handled.outcome else {
+        panic!("reply required")
+    };
+    assert!(body.contains("<LoginRemoteAuthWithGameIdResult"));
+    assert!(body.contains("<timestamp>0</timestamp>"));
+    let parsed_cert = authservice::parse_certificate(&body).unwrap();
+    assert_eq!(parsed_cert.timestamp.as_deref(), Some("0"));
+    let verified = runtime.authority().verifier().verify(&parsed_cert).unwrap();
+    assert_eq!(verified.id(), binding.id());
+
+    // RemoteAuth WithGameId: game_id mismatch is refused before retention with WithGameIdResult root.
+    let mismatch_req = request(
+        "LoginRemoteAuthWithGameId",
+        "<gameid>5692</gameid><authtoken>secret-token</authtoken><challenge>secret-challenge</challenge>",
+    );
+    let mut retained = false;
+    let refused = runtime.handle_request(
+        &mismatch_req,
+        |_| panic!("wrong method"),
+        |_| Ok(login()),
+        |_| {
+            retained = true;
+            Ok(())
+        },
+    );
+    assert!(!retained);
+    let Outcome::Reply { body, .. } = refused.outcome else {
+        panic!("refusal reply required")
+    };
+    assert!(body.contains("<LoginRemoteAuthWithGameIdResult"));
+    assert!(body.contains("<responseCode>1</responseCode>"));
+    assert!(!body.contains("<certificate>"));
+}

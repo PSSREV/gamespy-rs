@@ -29,10 +29,26 @@
   `list_payload_with_nat`, `server_info_message_with_nat`) to
   `gamespy-proto::browser_response`.
 - Add strict SAKE read codecs (`parse_search_strict`, `parse_count`,
-  `parse_read`, `SearchQuery`, `build_count_response`, `build_count_status`)
-  under `gamespy-proto::sake` and the `gamespy-runtime::competition` SOAP/DIME
-  dispatcher (`soap` feature). See
+  `parse_read`, `parse_my_records`, `SearchQuery`, `MyRecordsQuery`,
+  `build_count_response`, `build_count_status`, `build_my_records_response`,
+  `build_my_records_status`, and canonical RFC 4648 `Value::Binary` /
+  `<binaryDataValue>` support) under `gamespy-proto::sake` and the
+  `gamespy-runtime::competition` SOAP/DIME dispatcher (`soap` feature). See
   [SAKE reads and Competition dispatch](docs/sake-competition.md).
+- Add AuthService `WithGameId` dialect support (`AuthDialect`, `AuthMethodKind`,
+  `LoginPs3CertWithGameId` / `LoginRemoteAuthWithGameId`, `build_*_for`,
+  optional unsigned `LoginCertificate.timestamp`, and
+  `IssuedCredential::response_xml_for`) plus `gamespy-server`'s unified
+  per-title `auth_hooks` layer (`[[stock_client_bootstrap]]` multi-rule staging
+  with persistent `Patched` state across GP disconnects,
+  `[[stock_client_fixture_sequence]]`, `[stock_client_with_game_id]`, and
+  `[[stock_client_gp_login]]`).
+- Add post-login GP `\updatepro\` (supporting SDK-batched repeated
+  `\publicmask\`), `\status\`, and `\updateui\` codecs and runtime handlers,
+  allow single internal spaces in custom QR2 `registered_keys`, fix
+  `NO_SERVER_LIST` `PUSH_SERVER_INFO` `ENTRY_HAS_KEYS` emission and partial
+  browser session declared-key filtering, and add same-source QR2 session
+  replacement and `Reverse(last_seen)` `locate_ref` tie-breaking.
 - Add opt-in sliding post-disconnect session TTL (`DetachedPolicy` and
   `LoginTicket::detach_on_drop` in `gamespy-runtime`, `gp::Ticket::mark_delivered`,
   and `Registration.detached_session_ttl_seconds` in `gamespy-frontend-proto` /

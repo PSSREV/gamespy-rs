@@ -137,9 +137,7 @@ fn sliding_token_ttl_refreshes_on_valid_resolve_and_passively_cleans_up_unlocked
         .issue(ReentrantAccount(check_unlocked.clone()), 1, 2)
         .unwrap();
     std::thread::sleep(Duration::from_millis(40));
-    let fresh = auth2
-        .issue(ReentrantAccount(check_unlocked), 1, 2)
-        .unwrap();
+    let fresh = auth2.issue(ReentrantAccount(check_unlocked), 1, 2).unwrap();
     // Stale token was passively swept unlocked during issue().
     assert_eq!(auth2.live_tokens(), 1);
     assert!(matches!(
@@ -368,11 +366,8 @@ fn scope_owner_drop_invalidates_a_retained_authority_and_ticket() {
 #[test]
 fn scoped_issuer_paused_before_insertion_cannot_publish_after_owner_drop() {
     let owner = crate::lifecycle::ScopeOwner::new();
-    let auth = TokenAuthority::new_scoped(
-        PausedRandom::new(),
-        Duration::from_secs(30),
-        owner.handle(),
-    );
+    let auth =
+        TokenAuthority::new_scoped(PausedRandom::new(), Duration::from_secs(30), owner.handle());
     std::thread::scope(|scope| {
         let issuer = scope.spawn(|| auth.issue(User(17), 1, 2));
         auth.random.entered.wait();
@@ -669,7 +664,10 @@ fn auth_token_survives_gp_logout_timeout_and_peer_close_until_superseded_by_new_
         .unwrap()
         .deliver();
     assert_eq!(report3.superseded_count, 1);
-    assert_eq!(report3.superseded_auth_tokens, vec![pair1.auth_token.clone()]);
+    assert_eq!(
+        report3.superseded_auth_tokens,
+        vec![pair1.auth_token.clone()]
+    );
     assert!(!ticket2_live.active());
     // Old token pair1 was revoked because pair2 != pair1.
     assert_eq!(auth.resolve(&pair1.auth_token, 1), Err(TokenError::Unknown));
@@ -691,7 +689,10 @@ fn auth_token_survives_gp_logout_timeout_and_peer_close_until_superseded_by_new_
         .issue_login_ticket_for_preauth(record3, peer2, &pair3.auth_token)
         .unwrap()
         .deliver();
-    assert_eq!(report4.superseded_auth_tokens, vec![pair2.auth_token.clone()]);
+    assert_eq!(
+        report4.superseded_auth_tokens,
+        vec![pair2.auth_token.clone()]
+    );
     assert_eq!(auth.resolve(&pair2.auth_token, 1), Err(TokenError::Unknown));
     assert!(auth.resolve(&pair3.auth_token, 1).is_ok());
     assert!(auth.resolve(&pair_other_title.auth_token, 2).is_ok());

@@ -318,7 +318,10 @@ fn element_scanner_ignores_comments_cdata_pis_and_quoted_angles() {
         "</root>"
     );
     assert_eq!(find_all_elements(xml, "gameid"), vec!["555"]);
-    assert_eq!(find_element("<a><!-- unterminated <gameid>1</gameid>", "gameid"), None);
+    assert_eq!(
+        find_element("<a><!-- unterminated <gameid>1</gameid>", "gameid"),
+        None
+    );
     // Framing error takes precedence over non-UTF-8 body in parse_request.
     assert_eq!(
         parse_request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\xff"),

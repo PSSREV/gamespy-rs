@@ -371,10 +371,8 @@ fn frame_decoder_transitions_to_final_only_after_slash_boundary() {
     }
 
     assert_eq!(find_message_end(with_final_values), Some(expected_end));
-    let parsed = parse_fields(
-        std::str::from_utf8(&with_final_values[..expected_end]).unwrap(),
-    )
-    .unwrap();
+    let parsed =
+        parse_fields(std::str::from_utf8(&with_final_values[..expected_end]).unwrap()).unwrap();
     assert_eq!(parsed.command, "pi");
     assert_eq!(value(&parsed, "nick"), Some("final"));
     assert_eq!(value(&parsed, "uniquenick"), Some("final"));
@@ -414,7 +412,10 @@ fn frame_decoder_fails_fast_and_latches_errors_until_reset() {
 
     // Empty key (`\\` in Slash state) fails immediately.
     let mut decoder = FrameDecoder::new();
-    assert_eq!(decoder.feed(b"\\ka\\\\\\final\\"), Err(GpError::NotDelimited));
+    assert_eq!(
+        decoder.feed(b"\\ka\\\\\\final\\"),
+        Err(GpError::NotDelimited)
+    );
 
     // Oversized frame fails on the exact MAX_MESSAGE_BYTES + 1 byte.
     let mut decoder = FrameDecoder::new();
@@ -445,7 +446,10 @@ fn outbound_builders_cannot_emit_literal_final_field_values() {
             login_ticket: "",
             proof: "0123456789abcdef0123456789abcdef",
         };
-        assert_eq!(login_response(&base), Err(GpError::InvalidField("uniquenick")));
+        assert_eq!(
+            login_response(&base),
+            Err(GpError::InvalidField("uniquenick"))
+        );
         assert_eq!(
             login_response(&LoginSuccess {
                 unique_nick: "ok",
@@ -465,4 +469,128 @@ fn outbound_builders_cannot_emit_literal_final_field_values() {
         assert!(!scoped[..scoped.len() - MESSAGE_END.len()].contains("\\final\\"));
         assert!(command_of(&scoped).is_ok());
     }
+}
+
+#[test]
+fn parses_post_login_updatepro_status_and_updateui_commands() {
+    let update = parse_update_profile(
+        "\\updatepro\\\\sesskey\\42\\publicmask\\0\\partnerid\\33\\countrycode\\US\\final\\",
+    )
+    .unwrap();
+    assert_eq!(
+        update,
+        UpdateProfileRequest {
+            session_key: 42,
+            public_mask: Some(0),
+            partner_id: Some(33),
+        }
+    );
+    assert_eq!(
+        parse_update_profile("\\updatepro\\\\sesskey\\0\\final\\"),
+        Err(GpError::InvalidField("sesskey"))
+    );
+    assert_eq!(
+        parse_update_profile("\\updatepro\\\\publicmask\\0\\final\\"),
+        Err(GpError::MissingField("sesskey"))
+    );
+    assert_eq!(
+        parse_update_profile("\\updatepro\\\\sesskey\\42\\publicmask\\bad\\final\\"),
+        Err(GpError::InvalidField("publicmask"))
+    );
+    // OpenSDK `gpiSendLocalInfo` batches multiple `gpSetInfoMask` calls into
+    // one `\updatepro\` frame without deduplicating; last valid mask wins.
+    let batched = parse_update_profile(
+        "\\updatepro\\\\sesskey\\42\\publicmask\\0\\nick\\Tester\\publicmask\\-1\\partnerid\\33\\final\\",
+    )
+    .unwrap();
+    assert_eq!(
+        batched,
+        UpdateProfileRequest {
+            session_key: 42,
+            public_mask: Some(-1),
+            partner_id: Some(33),
+        }
+    );
+    assert_eq!(
+        parse_update_profile("\\updatepro\\\\sesskey\\42\\publicmask\\bad\\publicmask\\0\\final\\",),
+        Err(GpError::InvalidField("publicmask"))
+    );
+    assert_eq!(
+        parse_update_profile("\\updatepro\\\\sesskey\\42\\sesskey\\42\\final\\"),
+        Err(GpError::InvalidField("sesskey"))
+    );
+    assert_eq!(
+        parse_update_profile("\\updatepro\\\\sesskey\\42\\partnerid\\33\\partnerid\\33\\final\\"),
+        Err(GpError::InvalidField("partnerid"))
+    );
+
+    let status =
+        parse_status("\\status\\2\\sesskey\\42\\statstring\\Playing\\locstring\\fxtrt\\final\\")
+            .unwrap();
+    assert_eq!(
+        status,
+        StatusUpdate {
+            status: 2,
+            session_key: Some(42),
+            status_string: Some("Playing"),
+            location_string: Some("fxtrt"),
+        }
+    );
+    let no_sesskey = parse_status("\\status\\1\\statstring\\Online\\final\\").unwrap();
+    assert_eq!(
+        no_sesskey,
+        StatusUpdate {
+            status: 1,
+            session_key: None,
+            status_string: Some("Online"),
+            location_string: None,
+        }
+    );
+    assert_eq!(
+        parse_status("\\status\\1\\sesskey\\0\\final\\"),
+        Err(GpError::InvalidField("sesskey"))
+    );
+    assert_eq!(
+        parse_status("\\status\\1\\sesskey\\\\final\\"),
+        Err(GpError::InvalidField("sesskey"))
+    );
+    assert_eq!(
+        parse_status("\\status\\1\\sesskey\\42\\sesskey\\42\\final\\"),
+        Err(GpError::InvalidField("sesskey"))
+    );
+    assert_eq!(
+        parse_status(&format!(
+            "\\status\\1\\sesskey\\42\\locstring\\{}\\final\\",
+            "l".repeat(MAX_STATUS_STRING_BYTES + 1)
+        )),
+        Err(GpError::FieldTooLong("locstring"))
+    );
+    let empty_status_strings =
+        parse_status("\\status\\0\\sesskey\\42\\statstring\\\\locstring\\\\final\\").unwrap();
+    assert_eq!(empty_status_strings.status_string, Some(""));
+    assert_eq!(empty_status_strings.location_string, Some(""));
+    assert_eq!(
+        parse_status("\\status\\\\sesskey\\42\\final\\"),
+        Err(GpError::InvalidField("status"))
+    );
+    assert_eq!(
+        parse_status("\\status\\+1\\sesskey\\42\\final\\"),
+        Err(GpError::InvalidField("status"))
+    );
+    assert_eq!(
+        parse_status(&format!(
+            "\\status\\1\\sesskey\\42\\statstring\\{}\\final\\",
+            "s".repeat(MAX_STATUS_STRING_BYTES + 1)
+        )),
+        Err(GpError::FieldTooLong("statstring"))
+    );
+
+    assert_eq!(
+        parse_update_ui("\\updateui\\\\sesskey\\42\\nick\\Tester\\final\\"),
+        Ok(UpdateUserInfoRequest { session_key: 42 })
+    );
+    assert_eq!(
+        parse_update_ui("\\updateui\\\\nick\\Tester\\final\\"),
+        Err(GpError::MissingField("sesskey"))
+    );
 }

@@ -53,7 +53,10 @@ fn field_value_parses_typed_variants_and_roundtrips_losslessly() {
     // Non-canonical numbers stay text so wire formatting is 100% lossless.
     for raw in ["00", "01", "-0", "+1", "0.5", "01.2.3.4", "Lobby"] {
         let parsed = FieldValue::parse(raw);
-        assert!(matches!(parsed, FieldValue::Text(_)), "{raw:?} => {parsed:?}");
+        assert!(
+            matches!(parsed, FieldValue::Text(_)),
+            "{raw:?} => {parsed:?}"
+        );
         assert!(parsed.eq_wire_str(raw));
         assert_eq!(parsed.to_wire_string(), raw);
         assert_eq!(parsed.wire_len(), raw.len());

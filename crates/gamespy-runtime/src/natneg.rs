@@ -448,6 +448,14 @@ struct Side {
 }
 
 impl Side {
+    fn is_live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.seen) <= PENDING_TTL
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        !self.completed && self.is_live(now)
+    }
+
     fn has_addr(&self, canonical_from: SocketAddr) -> bool {
         canonical_addr(self.address) == canonical_from
             || self
@@ -672,25 +680,21 @@ impl std::fmt::Display for Anomaly {
 /// because two peers sharing an index now keep separate entries instead of
 /// overwriting each other.
 fn duplicate_client_indices(inventory: &[(u8, SocketAddr, u8)]) -> Vec<Anomaly> {
-    let mut found = Vec::new();
-    for (client_index, _, _) in inventory {
-        let mut hosts: Vec<IpAddr> = inventory
-            .iter()
-            .filter(|(index, _, _)| index == client_index)
-            .map(|(_, address, _)| canonical_ip(address.ip()))
-            .collect();
-        hosts.sort();
-        hosts.dedup();
-        if hosts.len() > 1 && !found.iter().any(|anomaly| {
-            matches!(anomaly, Anomaly::DuplicateClientIndex { client_index: seen, .. } if seen == client_index)
-        }) {
-            found.push(Anomaly::DuplicateClientIndex {
-                client_index: *client_index,
-                hosts,
-            });
-        }
+    let mut by_index: BTreeMap<u8, std::collections::BTreeSet<IpAddr>> = BTreeMap::new();
+    for &(client_index, address, _) in inventory {
+        by_index
+            .entry(client_index)
+            .or_default()
+            .insert(canonical_ip(address.ip()));
     }
-    found
+    by_index
+        .into_iter()
+        .filter(|(_, hosts)| hosts.len() > 1)
+        .map(|(client_index, hosts)| Anomaly::DuplicateClientIndex {
+            client_index,
+            hosts: hosts.into_iter().collect(),
+        })
+        .collect()
 }
 
 /// Compare a side with the resend it replaced. Same host and client index by
@@ -739,10 +743,8 @@ fn anomalies(previous: &Side, current: &Side) -> Vec<Anomaly> {
 /// was advertised at a negotiation mapping its partner could not use.
 fn advertised_mapping(side: &Side) -> SocketAddr {
     side.mappings
-        .iter()
-        .next()
-        .map(|(_, mapping)| mapping.address)
-        .unwrap_or(side.address)
+        .first_key_value()
+        .map_or(side.address, |(_, mapping)| mapping.address)
 }
 
 /// A peer's own address, if it announced one that can be connected to.
@@ -750,21 +752,8 @@ fn advertised_mapping(side: &Side) -> SocketAddr {
 /// A placeholder — an unspecified address or a zero port — is reported by
 /// `parse` as sent and refused here: it is not somewhere a partner can punch.
 fn usable_local(side: &Side) -> Option<SocketAddrV4> {
-    side.local_address.filter(|address| {
-        let host = address.ip();
-        // Anything a partner cannot punch. Loopback is the one worth calling
-        // out: substituting it would send a peer at its own machine, which is
-        // strictly worse than a public address that at least needs only
-        // hairpinning to work.
-        address.port() != 0
-            && !host.is_unspecified()
-            && !host.is_loopback()
-            && !host.is_multicast()
-            && !host.is_broadcast()
-            // 169.254.0.0/16. A peer that reports one of these failed to get a
-            // lease; it is not reachable from a partner even on the same LAN.
-            && !host.is_link_local()
-    })
+    side.local_address
+        .filter(|address| address.port() != 0 && crate::net::is_usable_ipv4(*address.ip()))
 }
 
 /// The address a CONNECT should name for `partner`, as `target` must reach it.
@@ -879,14 +868,6 @@ fn connect_address_with_sockets(
     }
 }
 
-/// Render an optional local address for a log line.
-fn local(address: Option<SocketAddrV4>) -> String {
-    match address {
-        Some(address) => address.to_string(),
-        None => "absent".into(),
-    }
-}
-
 /// What distinguishes one side of a negotiation from the other.
 ///
 /// The client index is the protocol's own answer and comes first. It is not
@@ -921,6 +902,15 @@ impl SideKey {
     }
 }
 
+fn required_port_types(side: &Side) -> std::ops::RangeInclusive<u8> {
+    let start = if side.use_game_port {
+        natneg::port_type::GAME
+    } else {
+        natneg::port_type::NEGOTIATION_1
+    };
+    start..=natneg::port_type::NEGOTIATION_3
+}
+
 /// Whether a side has announced enough of its sockets to be introduced.
 ///
 /// See [`Readiness`]; the port types are the SDK's `NN_PT_*`, and the
@@ -930,23 +920,16 @@ fn is_ready(side: &Side, readiness: Readiness) -> bool {
     match readiness {
         Readiness::OnFirstInit => true,
         Readiness::AllRegistrations => {
-            (natneg::port_type::NEGOTIATION_1..=natneg::port_type::NEGOTIATION_3)
-                .all(|port_type| side.mappings.contains_key(&port_type))
-                && (!side.use_game_port || side.mappings.contains_key(&natneg::port_type::GAME))
+            required_port_types(side).all(|port_type| side.mappings.contains_key(&port_type))
         }
     }
 }
 
 /// Which registrations a side is still missing, for a log line.
 fn missing_registrations(side: &Side) -> Vec<u8> {
-    let mut missing: Vec<u8> = (natneg::port_type::NEGOTIATION_1
-        ..=natneg::port_type::NEGOTIATION_3)
+    required_port_types(side)
         .filter(|port_type| !side.mappings.contains_key(port_type))
-        .collect();
-    if side.use_game_port && !side.mappings.contains_key(&natneg::port_type::GAME) {
-        missing.insert(0, natneg::port_type::GAME);
-    }
-    missing
+        .collect()
 }
 
 /// Where a CONNECT for this side is delivered, and which socket it must leave
@@ -993,24 +976,78 @@ struct Negotiation {
 }
 
 impl Negotiation {
-    /// The sides still within [`PENDING_TTL`] as of `now`.
-    ///
-    /// Admission has to agree with `record_scoped`, which drops expired sides
-    /// before it records. A side a sweep has not got to yet is already gone as
-    /// far as pairing is concerned, so refusing an INIT on its account would
-    /// turn a peer legitimately claiming a free index into a rejection that
-    /// lasts until the next sweep.
-    fn live_sides(&self, now: Instant) -> impl Iterator<Item = &Side> {
-        self.sides
-            .values()
-            .filter(move |held| now.duration_since(held.seen) <= PENDING_TTL)
+    /// The sides still within [`PENDING_TTL`] and not completed as of `now`.
+    fn active_sides(&self, now: Instant) -> impl Iterator<Item = &Side> {
+        self.sides.values().filter(move |held| held.is_active(now))
+    }
+
+    fn has_active_side(&self, now: Instant) -> bool {
+        self.active_sides(now).next().is_some()
     }
 
     /// This side's own entry, if it has one that has not expired.
     fn live_side(&self, key: &SideKey, now: Instant) -> Option<&Side> {
-        self.sides
-            .get(key)
-            .filter(|held| now.duration_since(held.seen) <= PENDING_TTL)
+        self.sides.get(key).filter(|held| held.is_live(now))
+    }
+
+    fn active_side(&self, key: &SideKey, now: Instant) -> Option<&Side> {
+        self.sides.get(key).filter(|held| held.is_active(now))
+    }
+
+    fn check_init(&self, side: &Side, pinned: bool) -> Result<(), InitRefusal> {
+        let now = side.seen;
+        if self.abandoned {
+            return Err(InitRefusal::Abandoned);
+        }
+        let held = self.active_side(&SideKey::of(side), now);
+        // Identity first: a version change is a different client
+        // whatever the rebinding policy, and saying so is better than
+        // reporting it as one of the pinning refusals below.
+        if let Some(held) = held
+            && held.version != side.version
+        {
+            return Err(InitRefusal::VersionChanged {
+                held: held.version,
+                announced: side.version,
+            });
+        }
+        if !pinned {
+            return Ok(());
+        }
+        // Each index belongs to one host for the whole exchange.
+        // Scanned across every live active side rather than looked up:
+        // another host claiming this index keys to an entry of its
+        // own, which is precisely what makes it an impostor rather
+        // than a resend.
+        if let Some(owner) = self.active_sides(now).find(|owner| {
+            owner.client_index == side.client_index
+                && canonical_ip(owner.address.ip()) != canonical_ip(side.address.ip())
+        }) {
+            return Err(InitRefusal::ClientHostPinned {
+                client_index: side.client_index,
+                held: owner.address.ip(),
+                announced: side.address.ip(),
+            });
+        }
+        let Some(held) = held else {
+            return Ok(());
+        };
+        if held.use_game_port != side.use_game_port {
+            return Err(InitRefusal::GamePortChanged {
+                held: held.use_game_port,
+                announced: side.use_game_port,
+            });
+        }
+        if let Some(previous) = held.mappings.get(&side.port_type)
+            && canonical_addr(previous.address) != canonical_addr(side.address)
+        {
+            return Err(InitRefusal::SourcePinned {
+                port_type: side.port_type,
+                held: previous.address,
+                announced: side.address,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1044,6 +1081,20 @@ struct DueConnect {
     /// The last attempt this service will make, so a capture records that
     /// delivery was given up on rather than merely going quiet.
     final_attempt: bool,
+}
+
+impl DueConnect {
+    fn delivery(&self) -> Delivery {
+        Delivery {
+            socket: self.socket,
+            target: self.target,
+            cookie: self.cookie,
+            version: self.version,
+            partner: self.partner,
+            attempt: self.attempt,
+            final_attempt: self.final_attempt,
+        }
+    }
 }
 
 /// A side being told that no partner announced its cookie.
@@ -1094,39 +1145,40 @@ impl Pending {
             .is_some_and(|lease| generation_id == Some(lease.id()) && lease.handle().is_active())
     }
 
-    // Purge under the state lock, then release the generation lease. Every
-    // access uses this path, so revoked entries cannot be resolved or retried.
-    fn purge_revoked(&mut self) {
+    fn is_operation_active(&self, title: &str, op: &crate::lifecycle::OperationLease) -> bool {
+        self.is_generation_active(title, Some(op.id())) && op.handle().is_active()
+    }
+
+    // Purge negotiations before dropping the extracted generation leases so
+    // ShutdownWaiter never observes completion while revoked cookies remain.
+    fn purge_generations(
+        &mut self,
+        mut keep: impl FnMut(&str, &crate::lifecycle::OperationLease) -> bool,
+    ) {
         let dead: Vec<_> = self
             .generations
-            .iter()
-            .filter(|(_, lease)| !lease.handle().is_active())
-            .map(|(title, _)| title.clone())
+            .extract_if(|title, lease| !keep(title, lease))
             .collect();
-        for title in dead {
-            self.negotiations
-                .retain(|(name, _), _| !name.eq_ignore_ascii_case(&title));
-            self.generations.remove(&title);
+        if !dead.is_empty() {
+            self.negotiations.retain(|(name, _), _| {
+                !dead
+                    .iter()
+                    .any(|(title, _)| name.eq_ignore_ascii_case(title))
+            });
         }
     }
 
+    fn purge_revoked(&mut self) {
+        self.purge_generations(|_, lease| lease.handle().is_active());
+    }
+
     fn reconcile_scopes(&mut self, routes: &[ScopedRoute]) -> Vec<String> {
-        self.purge_revoked();
-        let removed: Vec<_> = self
-            .generations
-            .iter()
-            .filter(|(title, lease)| {
-                !routes.iter().any(|route| {
+        self.purge_generations(|title, lease| {
+            lease.handle().is_active()
+                && routes.iter().any(|route| {
                     route.title.eq_ignore_ascii_case(title) && route.scope.id() == lease.id()
                 })
-            })
-            .map(|(title, _)| title.clone())
-            .collect();
-        for title in removed {
-            self.negotiations
-                .retain(|(name, _), _| !name.eq_ignore_ascii_case(&title));
-            self.generations.remove(&title);
-        }
+        });
         let mut names = Vec::new();
         for route in routes {
             if !route.scope.is_active() {
@@ -1181,60 +1233,9 @@ impl Pending {
         if let Some(negotiation) = self
             .negotiations
             .get(&negotiation_key)
-            .filter(|negotiation| negotiation.live_sides(now).any(|held| !held.completed))
+            .filter(|negotiation| negotiation.has_active_side(now))
         {
-            if negotiation.abandoned {
-                return Err(InitRefusal::Abandoned);
-            }
-            let held = negotiation
-                .live_side(&SideKey::of(side), now)
-                .filter(|held| !held.completed);
-            // Identity first: a version change is a different client
-            // whatever the rebinding policy, and saying so is better than
-            // reporting it as one of the pinning refusals below.
-            if let Some(held) = held
-                && held.version != side.version
-            {
-                return Err(InitRefusal::VersionChanged {
-                    held: held.version,
-                    announced: side.version,
-                });
-            }
-            if pinned {
-                // Each index belongs to one host for the whole exchange.
-                // Scanned across every live active side rather than looked up:
-                // another host claiming this index keys to an entry of its
-                // own, which is precisely what makes it an impostor rather
-                // than a resend.
-                if let Some(owner) = negotiation.live_sides(now).find(|owner| {
-                    !owner.completed
-                        && owner.client_index == side.client_index
-                        && canonical_ip(owner.address.ip()) != canonical_ip(side.address.ip())
-                }) {
-                    return Err(InitRefusal::ClientHostPinned {
-                        client_index: side.client_index,
-                        held: owner.address.ip(),
-                        announced: side.address.ip(),
-                    });
-                }
-                if let Some(held) = held {
-                    if held.use_game_port != side.use_game_port {
-                        return Err(InitRefusal::GamePortChanged {
-                            held: held.use_game_port,
-                            announced: side.use_game_port,
-                        });
-                    }
-                    if let Some(previous) = held.mappings.get(&side.port_type)
-                        && canonical_addr(previous.address) != canonical_addr(side.address)
-                    {
-                        return Err(InitRefusal::SourcePinned {
-                            port_type: side.port_type,
-                            held: previous.address,
-                            announced: side.address,
-                        });
-                    }
-                }
-            }
+            negotiation.check_init(side, pinned)?;
         } else if !self.negotiations.contains_key(&negotiation_key)
             && let Some(limit) = self.policy.max_negotiations
             && self.negotiations.len() >= limit
@@ -1249,15 +1250,20 @@ impl Pending {
                 });
             }
         }
-        Ok(self.record_scoped(title, cookie, side.clone()))
+        Ok(self.record_keyed(negotiation_key, side.clone()))
     }
 
-    fn record_scoped(&mut self, title: &str, cookie: u32, mut side: Side) -> Recorded {
+    #[cfg(test)]
+    fn record_scoped(&mut self, title: &str, cookie: u32, side: Side) -> Recorded {
+        self.record_keyed((title.to_ascii_lowercase(), cookie), side)
+    }
+
+    fn record_keyed(&mut self, negotiation_key: (String, u32), mut side: Side) -> Recorded {
         side.completed = false;
         let created = side.seen;
         let negotiation = self
             .negotiations
-            .entry((title.to_ascii_lowercase(), cookie))
+            .entry(negotiation_key)
             .or_insert_with(|| Negotiation {
                 sides: HashMap::new(),
                 created,
@@ -1268,9 +1274,7 @@ impl Pending {
         // peer that expired since the last sweep, nor inherit an expired or
         // fully-completed negotiation's `created` / `abandoned` / `introduced`
         // state.
-        negotiation
-            .sides
-            .retain(|_, held| side.seen.duration_since(held.seen) <= PENDING_TTL);
+        negotiation.sides.retain(|_, held| held.is_live(side.seen));
         if negotiation.sides.values().all(|held| held.completed) {
             negotiation.sides.clear();
             negotiation.created = created;
@@ -1405,6 +1409,7 @@ impl Pending {
     /// caller that can present one is a direct introduction, and declining to
     /// deliver because there is no entry to record retries against would drop
     /// the packet rather than degrade to sending it once.
+    #[cfg(test)]
     fn arm_connect(
         &mut self,
         title: &str,
@@ -1418,6 +1423,7 @@ impl Pending {
 
     /// Scoped variant of [`Self::arm_connect`]: if the negotiation or side was
     /// purged (e.g. due to scope revocation), declines to send a CONNECT.
+    #[cfg(test)]
     fn arm_connect_existing(
         &mut self,
         title: &str,
@@ -1485,7 +1491,7 @@ impl Pending {
             }
             let generation_id = self.generations.get(title).map(|lease| lease.id());
             for (key, side) in negotiation.sides.iter_mut() {
-                if side.completed || now.duration_since(side.seen) > PENDING_TTL {
+                if !side.is_active(now) {
                     continue;
                 }
                 // Address and socket together: see `control_endpoint`.
@@ -1554,7 +1560,7 @@ impl Pending {
             let live: Vec<(&SideKey, &Side)> = negotiation
                 .sides
                 .iter()
-                .filter(|(_, side)| !side.completed && now.duration_since(side.seen) <= PENDING_TTL)
+                .filter(|(_, side)| side.is_active(now))
                 .collect();
             if live.is_empty() {
                 continue;
@@ -1599,13 +1605,7 @@ impl Pending {
     /// Sides retired by `NN_REPORT` (`completed == true`) return `false` so a
     /// v4 peer restarting on the same cookie receives `PREINIT_ACK(READY)`
     /// immediately.
-    fn has_live_side(
-        &self,
-        cookie: u32,
-        client_index: u8,
-        from: SocketAddr,
-        now: Instant,
-    ) -> bool {
+    fn has_live_side(&self, cookie: u32, client_index: u8, from: SocketAddr, now: Instant) -> bool {
         let canonical_from = canonical_addr(from);
         let key = SideKey {
             client_index,
@@ -1615,8 +1615,8 @@ impl Pending {
             *held == cookie
                 && !negotiation.abandoned
                 && negotiation
-                    .live_side(&key, now)
-                    .is_some_and(|side| !side.completed && side.has_addr(canonical_from))
+                    .active_side(&key, now)
+                    .is_some_and(|side| side.has_addr(canonical_from))
         })
     }
 
@@ -1656,31 +1656,36 @@ impl Pending {
             host: canonical_from.ip(),
         };
         let resolve = |filter_title: Option<&str>, allow_host_fallback: bool| -> Option<String> {
-            let title_matches = |title: &str| {
-                filter_title.is_none_or(|name| title.is_empty() || title.eq_ignore_ascii_case(name))
-            };
-            let pick_unique = |matches: Vec<(String, bool)>| -> Option<String> {
+            let pick_unique = |matches: Vec<(&str, bool)>| -> Option<String> {
                 if matches.len() == 1 {
-                    return matches.into_iter().next().map(|(title, _)| title);
+                    return Some(matches[0].0.to_owned());
                 }
-                let active: Vec<String> = matches
-                    .into_iter()
-                    .filter(|(_, unfinished)| *unfinished)
-                    .map(|(title, _)| title)
-                    .collect();
-                (active.len() == 1).then(|| active.into_iter().next().unwrap())
+                match crate::unique_match(
+                    matches
+                        .into_iter()
+                        .filter(|(_, unfinished)| *unfinished)
+                        .map(|(title, _)| title),
+                ) {
+                    crate::UniqueMatch::One(title) => Some(title.to_owned()),
+                    crate::UniqueMatch::None | crate::UniqueMatch::Ambiguous => None,
+                }
             };
-            let exact_matches: Vec<(String, bool)> = self
-                .negotiations
-                .iter()
-                .filter_map(|((title, held), negotiation)| {
-                    (*held == cookie && title_matches(title))
-                        .then(|| negotiation.live_side(&key, now))
-                        .flatten()
-                        .filter(|side| side.has_addr(canonical_from))
-                        .map(|side| (title.clone(), !side.completed || side.connect.is_some()))
-                })
-                .collect();
+            let collect = |require_exact_addr: bool| -> Vec<(&str, bool)> {
+                self.negotiations
+                    .iter()
+                    .filter_map(|((title, held), negotiation)| {
+                        let title_ok = filter_title.is_none_or(|name| {
+                            title.is_empty() || title.eq_ignore_ascii_case(name)
+                        });
+                        (*held == cookie && title_ok)
+                            .then(|| negotiation.live_side(&key, now))
+                            .flatten()
+                            .filter(|side| !require_exact_addr || side.has_addr(canonical_from))
+                            .map(|side| (title.as_str(), !side.completed || side.connect.is_some()))
+                    })
+                    .collect()
+            };
+            let exact_matches = collect(true);
             if !exact_matches.is_empty() {
                 return pick_unique(exact_matches);
             }
@@ -1690,48 +1695,31 @@ impl Pending {
             // If the peer's NAT rebound its source port before `NN_REPORT`
             // arrived, fall back to matching `(cookie, client_index, host)`
             // when unambiguous across active titles.
-            let host_matches: Vec<(String, bool)> = self
-                .negotiations
-                .iter()
-                .filter_map(|((title, held), negotiation)| {
-                    (*held == cookie && title_matches(title))
-                        .then(|| negotiation.live_side(&key, now))
-                        .flatten()
-                        .map(|side| (title.clone(), !side.completed || side.connect.is_some()))
-                })
-                .collect();
-            pick_unique(host_matches)
+            pick_unique(collect(false))
         };
         // Prefer the report's game_name to disambiguate multi-title collisions.
         // If `game_name` did not match any active title (for instance, when
         // `__GSIACGamename` left unrelated ASCII bytes in `ReportPacket.gamename`),
         // fall back ONLY to an exact `(ip, port)` socket match so an explicit
         // foreign title behind a shared NAT can never kill another title's session.
-        let target_title =
-            resolve(game_name, true).or_else(|| game_name.and_then(|_| resolve(None, false)));
-        let Some(title) = target_title else {
+        let Some(title) =
+            resolve(game_name, true).or_else(|| game_name.and_then(|_| resolve(None, false)))
+        else {
             return false;
         };
         let negotiation_key = (title, cookie);
-        let mut completed_all = false;
-        let updated = if let Some(negotiation) = self.negotiations.get_mut(&negotiation_key)
-            && let Some(side) = negotiation.sides.get_mut(&key)
-            && now.saturating_duration_since(side.seen) <= PENDING_TTL
-        {
-            side.connect = None;
-            side.completed = true;
-            completed_all = !negotiation
-                .sides
-                .values()
-                .any(|s| !s.completed && now.saturating_duration_since(s.seen) <= PENDING_TTL);
-            true
-        } else {
-            false
+        let Some(negotiation) = self.negotiations.get_mut(&negotiation_key) else {
+            return false;
         };
-        if completed_all {
+        let Some(side) = negotiation.sides.get_mut(&key).filter(|s| s.is_live(now)) else {
+            return false;
+        };
+        side.connect = None;
+        side.completed = true;
+        if !negotiation.has_active_side(now) {
             self.negotiations.remove(&negotiation_key);
         }
-        updated
+        true
     }
 
     /// Stop resending the CONNECT `from` has just acknowledged.
@@ -1767,53 +1755,46 @@ impl Pending {
     ) -> Vec<Acked> {
         let canonical_from = canonical_addr(from);
         let side_matches = |key: &SideKey, side: &Side| {
-            !side.completed
+            side.is_active(now)
                 && side.connect.is_some()
-                && now.saturating_duration_since(side.seen) <= PENDING_TTL
                 && client_index.is_none_or(|idx| key.client_index == idx)
                 && side.has_addr(canonical_from)
         };
         // Resolve before mutation: collisions must not acknowledge several titles.
-        let matching_titles = self
-            .negotiations
-            .iter()
-            .filter(|((_, held), negotiation)| {
-                *held == cookie
-                    && !negotiation.abandoned
-                    && negotiation
-                        .sides
-                        .iter()
-                        .any(|(key, side)| side_matches(key, side))
-            })
-            .count();
-        if matching_titles > 1 {
+        let crate::UniqueMatch::One(((title, _), negotiation)) = crate::unique_match(
+            self.negotiations
+                .iter_mut()
+                .filter(|((_, held), negotiation)| {
+                    *held == cookie
+                        && !negotiation.abandoned
+                        && negotiation
+                            .sides
+                            .iter()
+                            .any(|(key, side)| side_matches(key, side))
+                }),
+        ) else {
             return Vec::new();
-        }
+        };
         let mut acked = Vec::new();
-        for ((title, held), negotiation) in self.negotiations.iter_mut() {
-            if *held != cookie || negotiation.abandoned {
+        for (key, side) in negotiation.sides.iter_mut() {
+            if !side_matches(key, side) {
                 continue;
             }
-            for (key, side) in negotiation.sides.iter_mut() {
-                if !side_matches(key, side) {
-                    continue;
-                }
-                // The peer is demonstrably still here, so this is the side's
-                // most recent sighting as much as an INIT would be.
-                side.seen = now;
-                let Some(connect) = &mut side.connect else {
-                    continue;
-                };
-                let already = connect.acknowledged;
-                connect.acknowledged = true;
-                acked.push(Acked {
-                    title: title.clone(),
-                    client_index: key.client_index,
-                    attempts: connect.attempts,
-                    partner: connect.partner,
-                    repeated: already,
-                });
-            }
+            // The peer is demonstrably still here, so this is the side's
+            // most recent sighting as much as an INIT would be.
+            side.seen = now;
+            let connect = side
+                .connect
+                .as_mut()
+                .expect("side_matches required connect.is_some()");
+            let repeated = std::mem::replace(&mut connect.acknowledged, true);
+            acked.push(Acked {
+                title: title.clone(),
+                client_index: key.client_index,
+                attempts: connect.attempts,
+                partner: connect.partner,
+                repeated,
+            });
         }
         acked
     }
@@ -1823,7 +1804,7 @@ impl Pending {
         self.negotiations.retain(|cookie, negotiation| {
             let mut expired_uncompleted = false;
             negotiation.sides.retain(|_, side| {
-                let live = now.saturating_duration_since(side.seen) <= PENDING_TTL;
+                let live = side.is_live(now);
                 if !live && !side.completed {
                     expired_uncompleted = true;
                 }
@@ -1981,6 +1962,14 @@ impl<O: Observer> Shared<O> {
         let mut pending = lock_unpoisoned(&self.pending);
         pending.purge_revoked();
         pending
+    }
+
+    fn is_generation_active(
+        &self,
+        title: &str,
+        generation_id: Option<crate::lifecycle::ScopeId>,
+    ) -> bool {
+        self.scope_provider.is_none() || self.pending().is_generation_active(title, generation_id)
     }
 }
 
@@ -2179,7 +2168,6 @@ async fn serve<O: Observer>(
         {
             continue;
         }
-        let arrived_on = socket_addrs[index].port();
         let datagram = &buffer[..length];
 
         if datagram.starts_with(&natneg::MAGIC) {
@@ -2196,415 +2184,19 @@ async fn serve<O: Observer>(
         }
         match natneg::parse_accepting(datagram, policy.versions) {
             Ok(Packet::Init(init)) => {
-                if policy.rebinding == Rebinding::Pin
-                    && datagram.get(14).is_none_or(|flag| *flag > 1)
-                {
-                    observer.peer_event(
-                        "natneg",
-                        peer,
-                        "invalid pinned usegameport field; dropped",
-                    );
-                    continue;
-                }
-                let (scoped_routes, live_names) = sync_routes(shared);
-                let names = live_names.as_deref().or(policy.titles.as_deref());
-                let now = Instant::now();
-                // Title routing applies to INIT alone, because INIT is the
-                // only type that carries a name. It runs here, after the
-                // type dispatch, so that a CONNECT_ACK is not refused for
-                // lacking a field its layout never had.
-                let title = if let Some(names) = names {
-                    // Every refusal below drops the datagram, unacknowledged
-                    // — an INIT this listener will not serve must not be told
-                    // its retry loop is over. Each one is recorded with the
-                    // check that refused it and the bytes it refused, because
-                    // a silently dropped INIT is indistinguishable from a
-                    // peer that never sent one, and these checks are strict
-                    // enough (an ASCII-alphanumeric name, nothing after its
-                    // NUL) that a real title can fail them for every packet.
-                    let named = match natneg::parse_named_init_accepting(datagram, policy.versions)
-                    {
-                        Ok(named) => named,
-                        Err(refusal) => {
-                            observer.peer_event(
-                                "natneg",
-                                peer,
-                                &format!("drop trace: not a routable named init: {refusal}"),
-                            );
-                            observer.bytes(
-                                "natneg",
-                                peer,
-                                "unroutable named init",
-                                datagram,
-                                MAX_LOGGED_BYTES,
-                            );
-                            continue;
-                        }
-                    };
-                    let (_, name) = named;
-                    let mut matching = names.iter().filter(|n| n.eq_ignore_ascii_case(name));
-                    let Some(selected) = matching.next() else {
-                        observer.peer_event(
-                            "natneg",
-                            peer,
-                            &format!(
-                                "drop trace: init names title {name:?}, which this listener does \
-                                 not serve (serving {})",
-                                names.join(", ")
-                            ),
-                        );
-                        continue;
-                    };
-                    if matching.next().is_some() {
-                        observer.peer_event(
-                            "natneg",
-                            peer,
-                            &format!(
-                                "drop trace: init names title {name:?}, which matches more than \
-                                 one configured name; refusing rather than guessing a cookie space"
-                            ),
-                        );
-                        continue;
-                    }
-                    selected.as_str()
-                } else {
-                    ""
-                };
-                let _operation = if let Some(routes) = &scoped_routes {
-                    let Some(lease) = routes
-                        .iter()
-                        .filter(|route| {
-                            route.title.eq_ignore_ascii_case(title) && route.scope.is_active()
-                        })
-                        .find_map(|route| route.scope.admit().ok())
-                    else {
-                        continue;
-                    };
-                    Some(lease)
-                } else {
-                    None
-                };
-                let side = Side {
-                    address: peer,
-                    client_index: init.client_index,
-                    version: init.version,
-                    seen: now,
-                    port_type: init.port_type,
-                    mappings: BTreeMap::new(),
-                    socket: index,
-                    use_game_port: init.use_game_port,
-                    local_address: init.local_address,
-                    first_seen: now,
-                    inits: 1,
-                    connect: None,
-                    completed: false,
-                };
-                // Admission runs before the acknowledgement, and the
-                // acknowledgement before pairing.
-                //
-                // An INIT_ACK is what ends the peer's retry loop, and it is
-                // owed per port type whether or not a partner is here yet: an
-                // unacknowledged peer abandons the negotiation on its own
-                // retry budget, long before this registry would expire its
-                // entry. But it must not be owed for an INIT the registry
-                // then discards — that would stop the peer resending while
-                // this service holds nothing for it. So the checks that can
-                // refuse an INIT run first, and a refusal is recorded with
-                // its reason and dropped silently, exactly as an unroutable
-                // named INIT is.
-                let recorded = {
-                    let mut pending = shared.pending();
-                    if let Some(operation) = &_operation
-                        && (!pending.is_generation_active(title, Some(operation.id()))
-                            || !operation.handle().is_active())
-                    {
-                        continue;
-                    }
-                    pending.accept_init(title, init.cookie, &side)
-                };
-                let recorded = match recorded {
-                    Ok(recorded) => recorded,
-                    Err(refusal) => {
-                        observer.peer_event(
-                            "natneg",
-                            peer,
-                            &format!(
-                                "drop trace: init for {:#010x} title={title:?} index={} \
-                                 port_type={} is not accepted, and is not acknowledged: \
-                                 {refusal}",
-                                init.cookie, init.client_index, init.port_type,
-                            ),
-                        );
-                        continue;
-                    }
-                };
-                acknowledge_init(shared, sockets, index, peer, datagram, &init).await;
-                // Every field of the INIT, including the three this service
-                // does not act on. `port_type` and `use_game_port` decide
-                // which of a peer's sockets the address belongs to, and
-                // `local` is what the peer can be reached on behind its own
-                // NAT; a CONNECT currently carries none of that, so a capture
-                // has to show what was available.
-                observer.peer_event(
-                    "natneg",
-                    peer,
-                    &format!(
-                        "init trace: cookie={:#010x} title={title:?} arrived_on={arrived_on} \
-                         port_type={} client_index={} use_game_port={} public={peer} local={} \
-                         init_count={} waiting_ms={}",
-                        init.cookie,
-                        init.port_type,
-                        init.client_index,
-                        init.use_game_port,
-                        local(init.local_address),
-                        recorded.current.inits,
-                        now.duration_since(recorded.current.first_seen).as_millis(),
-                    ),
-                );
-                // What the cookie now holds. Two entries is a pairable
-                // negotiation; one entry that keeps being rewritten is the
-                // shape a stuck crossplay attempt takes.
-                observer.peer_event(
-                    "natneg",
-                    peer,
-                    &format!(
-                        "pending trace: cookie={:#010x} sides={} [{}]",
-                        init.cookie,
-                        recorded.inventory.len(),
-                        recorded
-                            .inventory
-                            .iter()
-                            .map(|(index, address, port_type)| format!(
-                                "index={index} public={address} port_type={port_type}"
-                            ))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ),
-                );
-                if let Some(previous) = &recorded.replaced {
-                    for anomaly in anomalies(previous, &side) {
-                        observer.peer_event("natneg", peer, &format!("anomaly: {anomaly}"));
-                    }
-                }
-                for anomaly in duplicate_client_indices(&recorded.inventory) {
-                    observer.peer_event("natneg", peer, &format!("anomaly: {anomaly}"));
-                }
-                if let Some((other_index, other_version)) = recorded.version_mismatch {
-                    observer.peer_event(
-                        "natneg",
-                        peer,
-                        &format!(
-                            "anomaly: {}",
-                            Anomaly::MixedVersionPair {
-                                this_side: (init.client_index, init.version),
-                                other_side: (other_index, other_version),
-                                paired: false,
-                            }
-                        ),
-                    );
-                }
-
-                match &recorded.partner {
-                    Some(partner) => observer.peer_event(
-                        "natneg",
-                        peer,
-                        &format!(
-                            "pairing {:#010x}: this side index {} waited {} ms, \
-                             partner index {} has waited {} ms over {} init(s)",
-                            init.cookie,
-                            init.client_index,
-                            now.duration_since(recorded.current.first_seen).as_millis(),
-                            partner.client_index,
-                            now.duration_since(partner.first_seen).as_millis(),
-                            partner.inits,
-                        ),
-                    ),
-                    None => observer.peer_event(
-                        "natneg",
-                        peer,
-                        &format!(
-                            "waiting for the other side of {:#010x}; this init is \
-                             acknowledged, so the peer leaves its retry loop and waits, \
-                             and this listener holds the half-finished negotiation for up \
-                             to {} s from its last packet",
-                            init.cookie,
-                            PENDING_TTL.as_secs(),
-                        ),
-                    ),
-                }
-
-                if let Some(partner) = &recorded.partner {
-                    // Readiness is checked for both sides, not just this one:
-                    // an introduction names each peer to the other, so a
-                    // partner that has not finished announcing its sockets
-                    // would be advertised at whichever mapping arrived first.
-                    let unready: Vec<&Side> = [&recorded.current, partner]
-                        .into_iter()
-                        .filter(|side| !is_ready(side, policy.readiness))
-                        .collect();
-                    if unready.is_empty() {
-                        introduce(
-                            shared,
-                            sockets,
-                            &socket_addrs,
-                            title,
-                            init.cookie,
-                            (&recorded.current, partner),
-                            _operation.as_ref(),
-                        )
-                        .await;
-                    } else {
-                        observer.peer_event(
-                            "natneg",
-                            peer,
-                            &format!(
-                                "pairing {:#010x} is held: {} (configured readiness is \
-                                 {:?}, so a side is introduced only once it has announced \
-                                 every negotiation port type it will use)",
-                                init.cookie,
-                                unready
-                                    .iter()
-                                    .map(|side| format!(
-                                        "index {} is still missing port type(s) {}",
-                                        side.client_index,
-                                        missing_registrations(side)
-                                            .iter()
-                                            .map(u8::to_string)
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    ))
-                                    .collect::<Vec<_>>()
-                                    .join("; "),
-                                policy.readiness,
-                            ),
-                        );
-                    }
-                }
+                handle_init(shared, sockets, &socket_addrs, index, peer, datagram, init).await;
             }
             Ok(Packet::Preinit(preinit)) => {
-                // Answered before anything else and without requiring a title
-                // name, because this reply is what lets a v4 ACE peer send its
-                // INITs. However, if this side has already entered the INIT
-                // phase, sending a duplicate PREINIT_ACK(READY) triggers a bug
-                // in the official v4 SDK's `ProcessPreinitAckPacket`
-                // (`natneg.c:968-986`) that reverts `neg->state` back to
-                // `ns_initsent` with all `initAckRecv[]` set and kills the
-                // negotiation with `nr_inittimeout`.
-                if policy.serve_preinit {
-                    if shared.pending().has_live_side(
-                        preinit.cookie,
-                        preinit.client_index,
-                        peer,
-                        Instant::now(),
-                    ) {
-                        observer.peer_event(
-                            "natneg",
-                            peer,
-                            &format!(
-                                "preinit trace: cookie={:#010x} index={} suppressed duplicate \
-                                 preinit_ack because this side is already active in init phase",
-                                preinit.cookie, preinit.client_index,
-                            ),
-                        );
-                    } else {
-                        acknowledge_preinit(shared, sockets, index, peer, datagram, &preinit).await;
-                    }
-                } else {
-                    observer.peer_event(
-                        "natneg",
-                        peer,
-                        &format!(
-                            "preinit trace: cookie={:#010x} index={} is not answered because \
-                             this deployment disabled preinit; this peer will resend and then \
-                             fail without ever sending an init",
-                            preinit.cookie, preinit.client_index,
-                        ),
-                    );
-                }
+                handle_preinit(shared, &sockets[index], peer, datagram, &preinit).await;
             }
-            Ok(Packet::ConnectAck { version, cookie }) => {
-                let _ = version;
-                // The only thing that stops this service resending a CONNECT.
-                let client_index = natneg::connect_ack_client_index(datagram);
-                let acked = shared.pending().acknowledge_connect_indexed(
-                    cookie,
-                    client_index,
-                    peer,
-                    Instant::now(),
-                );
-                if acked.is_empty() {
-                    observer.peer_event(
-                        "natneg",
-                        peer,
-                        &format!(
-                            "connect_ack trace: {cookie:#010x} acknowledges a connect this \
-                             listener is not delivering to {peer}; nothing to stop (an \
-                             expired negotiation, or a cookie this service never paired)"
-                        ),
-                    );
-                }
-                for ack in acked {
-                    observer.peer_event(
-                        "natneg",
-                        peer,
-                        &format!(
-                            "connect_ack trace: {cookie:#010x} title={:?} index {} \
-                             acknowledged the connect naming {} after {} attempt(s){}",
-                            ack.title,
-                            ack.client_index,
-                            ack.partner,
-                            ack.attempts,
-                            if ack.repeated {
-                                "; already acknowledged, so this one changed nothing"
-                            } else {
-                                ""
-                            },
-                        ),
-                    );
-                }
+            Ok(Packet::ConnectAck { version: _, cookie }) => {
+                handle_connect_ack(shared, peer, datagram, cookie);
             }
             Ok(Packet::Report(report)) => {
-                // Answered before anything else, and whatever the registry
-                // knows about the cookie: the peer is sitting in
-                // `ns_reportsent` and will not tell its game the negotiation
-                // finished until this arrives or its retries run out.
-                acknowledge_report(shared, sockets, index, peer, datagram, &report).await;
-                // Retire this side's active CONNECT so an immediate retry on
-                // the same cookie against the same stable partner is not
-                // suppressed by `connect.acknowledged == true` for PENDING_TTL.
-                shared.pending().complete_side_with_title(
-                    report.cookie,
-                    report.client_index,
-                    peer,
-                    report.game_name.as_deref(),
-                    Instant::now(),
-                );
-                // The one packet that says whether an introduction worked.
-                // Everything else here is what this service did; this is what
-                // the peer made of it.
-                observer.peer_event(
-                    "natneg",
-                    peer,
-                    &format!(
-                        "report trace: cookie={:#010x} index={} result={} game_name={} \
-                         nat_bytes={} (porttype is not reported: the SDK leaves that byte \
-                         unassigned)",
-                        report.cookie,
-                        report.client_index,
-                        if report.success { "success" } else { "failure" },
-                        match &report.game_name {
-                            Some(name) => format!("{name:?}"),
-                            None => "absent".into(),
-                        },
-                        match report.nat_bytes {
-                            Some(bytes) => crate::observe::hex(&bytes),
-                            None => "absent".into(),
-                        },
-                    ),
-                );
+                handle_report(shared, &sockets[index], peer, datagram, &report).await;
             }
             Ok(Packet::AddressCheck(check)) => {
-                acknowledge_address_check(shared, sockets, index, peer, datagram, &check).await;
+                acknowledge_address_check(shared, &sockets[index], peer, datagram, &check).await;
             }
             Ok(Packet::NatifyRequest(request)) => {
                 answer_natify_request(
@@ -2652,6 +2244,391 @@ async fn serve<O: Observer>(
     }
 }
 
+fn resolve_init_title<'a, O: Observer>(
+    observer: &O,
+    policy: &Policy,
+    names: &'a [String],
+    peer: SocketAddr,
+    datagram: &[u8],
+) -> Option<&'a str> {
+    let (_, name) = match natneg::parse_named_init_accepting(datagram, policy.versions) {
+        Ok(named) => named,
+        Err(refusal) => {
+            observer.peer_event(
+                "natneg",
+                peer,
+                &format!("drop trace: not a routable named init: {refusal}"),
+            );
+            observer.bytes(
+                "natneg",
+                peer,
+                "unroutable named init",
+                datagram,
+                MAX_LOGGED_BYTES,
+            );
+            return None;
+        }
+    };
+    match crate::unique_match(names.iter().filter(|n| n.eq_ignore_ascii_case(name))) {
+        crate::UniqueMatch::One(selected) => Some(selected.as_str()),
+        crate::UniqueMatch::None => {
+            observer.peer_event(
+                "natneg",
+                peer,
+                &format!(
+                    "drop trace: init names title {name:?}, which this listener does \
+                     not serve (serving {})",
+                    names.join(", ")
+                ),
+            );
+            None
+        }
+        crate::UniqueMatch::Ambiguous => {
+            observer.peer_event(
+                "natneg",
+                peer,
+                &format!(
+                    "drop trace: init names title {name:?}, which matches more than \
+                     one configured name; refusing rather than guessing a cookie space"
+                ),
+            );
+            None
+        }
+    }
+}
+
+async fn handle_init<O: Observer>(
+    shared: &Shared<O>,
+    sockets: &[tokio::net::UdpSocket],
+    socket_addrs: &[SocketAddr],
+    index: usize,
+    peer: SocketAddr,
+    datagram: &[u8],
+    init: natneg::Init,
+) {
+    let observer = &shared.observer;
+    let policy = &shared.policy;
+    if policy.rebinding == Rebinding::Pin && datagram.get(14).is_none_or(|flag| *flag > 1) {
+        observer.peer_event("natneg", peer, "invalid pinned usegameport field; dropped");
+        return;
+    }
+    let (scoped_routes, live_names) = sync_routes(shared);
+    let names = live_names.as_deref().or(policy.titles.as_deref());
+    let now = Instant::now();
+    // Title routing applies to INIT alone, because INIT is the only type that carries a name.
+    let title = match names {
+        Some(names) => {
+            let Some(selected) = resolve_init_title(observer, policy, names, peer, datagram) else {
+                return;
+            };
+            selected
+        }
+        None => "",
+    };
+    let operation = if let Some(routes) = &scoped_routes {
+        let Some(lease) = routes
+            .iter()
+            .filter(|route| route.title.eq_ignore_ascii_case(title) && route.scope.is_active())
+            .find_map(|route| route.scope.admit().ok())
+        else {
+            return;
+        };
+        Some(lease)
+    } else {
+        None
+    };
+    let side = Side {
+        address: peer,
+        client_index: init.client_index,
+        version: init.version,
+        seen: now,
+        port_type: init.port_type,
+        mappings: BTreeMap::new(),
+        socket: index,
+        use_game_port: init.use_game_port,
+        local_address: init.local_address,
+        first_seen: now,
+        inits: 1,
+        connect: None,
+        completed: false,
+    };
+    // Admission runs before the acknowledgement, and the acknowledgement before pairing.
+    let recorded = {
+        let mut pending = shared.pending();
+        if let Some(op) = &operation
+            && !pending.is_operation_active(title, op)
+        {
+            return;
+        }
+        pending.accept_init(title, init.cookie, &side)
+    };
+    let recorded = match recorded {
+        Ok(recorded) => recorded,
+        Err(refusal) => {
+            observer.peer_event(
+                "natneg",
+                peer,
+                &format!(
+                    "drop trace: init for {:#010x} title={title:?} index={} \
+                     port_type={} is not accepted, and is not acknowledged: \
+                     {refusal}",
+                    init.cookie, init.client_index, init.port_type,
+                ),
+            );
+            return;
+        }
+    };
+    acknowledge_init(shared, &sockets[index], peer, datagram, &init).await;
+    let arrived_on = socket_addrs[index].port();
+    observer.peer_event(
+        "natneg",
+        peer,
+        &format!(
+            "init trace: cookie={:#010x} title={title:?} arrived_on={arrived_on} \
+             port_type={} client_index={} use_game_port={} public={peer} local={} \
+             init_count={} waiting_ms={}",
+            init.cookie,
+            init.port_type,
+            init.client_index,
+            init.use_game_port,
+            crate::OrAbsent(init.local_address),
+            recorded.current.inits,
+            now.duration_since(recorded.current.first_seen).as_millis(),
+        ),
+    );
+    observer.peer_event(
+        "natneg",
+        peer,
+        &format!(
+            "pending trace: cookie={:#010x} sides={} [{}]",
+            init.cookie,
+            recorded.inventory.len(),
+            recorded
+                .inventory
+                .iter()
+                .map(|(index, address, port_type)| format!(
+                    "index={index} public={address} port_type={port_type}"
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    );
+    if let Some(previous) = &recorded.replaced {
+        for anomaly in anomalies(previous, &side) {
+            observer.peer_event("natneg", peer, &format!("anomaly: {anomaly}"));
+        }
+    }
+    for anomaly in duplicate_client_indices(&recorded.inventory) {
+        observer.peer_event("natneg", peer, &format!("anomaly: {anomaly}"));
+    }
+    if let Some((other_index, other_version)) = recorded.version_mismatch {
+        observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "anomaly: {}",
+                Anomaly::MixedVersionPair {
+                    this_side: (init.client_index, init.version),
+                    other_side: (other_index, other_version),
+                    paired: false,
+                }
+            ),
+        );
+    }
+    let Some(partner) = &recorded.partner else {
+        observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "waiting for the other side of {:#010x}; this init is \
+                 acknowledged, so the peer leaves its retry loop and waits, \
+                 and this listener holds the half-finished negotiation for up \
+                 to {} s from its last packet",
+                init.cookie,
+                PENDING_TTL.as_secs(),
+            ),
+        );
+        return;
+    };
+    observer.peer_event(
+        "natneg",
+        peer,
+        &format!(
+            "pairing {:#010x}: this side index {} waited {} ms, \
+             partner index {} has waited {} ms over {} init(s)",
+            init.cookie,
+            init.client_index,
+            now.duration_since(recorded.current.first_seen).as_millis(),
+            partner.client_index,
+            now.duration_since(partner.first_seen).as_millis(),
+            partner.inits,
+        ),
+    );
+    // Readiness is checked for both sides, not just this one: an introduction
+    // names each peer to the other, so a partner that has not finished
+    // announcing its sockets would be advertised at whichever mapping arrived first.
+    let unready: Vec<&Side> = [&recorded.current, partner]
+        .into_iter()
+        .filter(|side| !is_ready(side, policy.readiness))
+        .collect();
+    if unready.is_empty() {
+        introduce(
+            shared,
+            sockets,
+            socket_addrs,
+            title,
+            init.cookie,
+            (&recorded.current, partner),
+            operation.as_ref(),
+        )
+        .await;
+    } else {
+        observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "pairing {:#010x} is held: {} (configured readiness is \
+                 {:?}, so a side is introduced only once it has announced \
+                 every negotiation port type it will use)",
+                init.cookie,
+                unready
+                    .iter()
+                    .map(|side| format!(
+                        "index {} is still missing port type(s) {}",
+                        side.client_index,
+                        missing_registrations(side)
+                            .iter()
+                            .map(u8::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                policy.readiness,
+            ),
+        );
+    }
+}
+
+async fn handle_preinit<O: Observer>(
+    shared: &Shared<O>,
+    socket: &tokio::net::UdpSocket,
+    peer: SocketAddr,
+    datagram: &[u8],
+    preinit: &natneg::Preinit,
+) {
+    if !shared.policy.serve_preinit {
+        shared.observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "preinit trace: cookie={:#010x} index={} is not answered because \
+                 this deployment disabled preinit; this peer will resend and then \
+                 fail without ever sending an init",
+                preinit.cookie, preinit.client_index,
+            ),
+        );
+    } else if shared.pending().has_live_side(
+        preinit.cookie,
+        preinit.client_index,
+        peer,
+        Instant::now(),
+    ) {
+        shared.observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "preinit trace: cookie={:#010x} index={} suppressed duplicate \
+                 preinit_ack because this side is already active in init phase",
+                preinit.cookie, preinit.client_index,
+            ),
+        );
+    } else {
+        acknowledge_preinit(shared, socket, peer, datagram, preinit).await;
+    }
+}
+
+fn handle_connect_ack<O: Observer>(
+    shared: &Shared<O>,
+    peer: SocketAddr,
+    datagram: &[u8],
+    cookie: u32,
+) {
+    // The only thing that stops this service resending a CONNECT.
+    let client_index = natneg::connect_ack_client_index(datagram);
+    let acked =
+        shared
+            .pending()
+            .acknowledge_connect_indexed(cookie, client_index, peer, Instant::now());
+    if acked.is_empty() {
+        shared.observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "connect_ack trace: {cookie:#010x} acknowledges a connect this \
+                 listener is not delivering to {peer}; nothing to stop (an \
+                 expired negotiation, or a cookie this service never paired)"
+            ),
+        );
+    }
+    for ack in acked {
+        shared.observer.peer_event(
+            "natneg",
+            peer,
+            &format!(
+                "connect_ack trace: {cookie:#010x} title={:?} index {} \
+                 acknowledged the connect naming {} after {} attempt(s){}",
+                ack.title,
+                ack.client_index,
+                ack.partner,
+                ack.attempts,
+                if ack.repeated {
+                    "; already acknowledged, so this one changed nothing"
+                } else {
+                    ""
+                },
+            ),
+        );
+    }
+}
+
+async fn handle_report<O: Observer>(
+    shared: &Shared<O>,
+    socket: &tokio::net::UdpSocket,
+    peer: SocketAddr,
+    datagram: &[u8],
+    report: &natneg::Report,
+) {
+    // Answered before anything else, and whatever the registry knows about the cookie.
+    acknowledge_report(shared, socket, peer, datagram, report).await;
+    // Retire this side's active CONNECT so an immediate retry on the same cookie
+    // against the same stable partner is not suppressed for PENDING_TTL.
+    shared.pending().complete_side_with_title(
+        report.cookie,
+        report.client_index,
+        peer,
+        report.game_name.as_deref(),
+        Instant::now(),
+    );
+    shared.observer.peer_event(
+        "natneg",
+        peer,
+        &format!(
+            "report trace: cookie={:#010x} index={} result={} game_name={} \
+             nat_bytes={} (porttype is not reported: the SDK leaves that byte \
+             unassigned)",
+            report.cookie,
+            report.client_index,
+            if report.success { "success" } else { "failure" },
+            match &report.game_name {
+                Some(name) => format!("{name:?}"),
+                None => "absent".into(),
+            },
+            crate::OrAbsent(report.nat_bytes.as_ref().map(|b| crate::observe::hex(b))),
+        ),
+    );
+}
+
 async fn send_reply<O: Observer>(
     observer: &O,
     socket: &tokio::net::UdpSocket,
@@ -2676,8 +2653,7 @@ async fn send_reply<O: Observer>(
 /// receive the last one.
 async fn acknowledge_init<O: Observer>(
     shared: &Shared<O>,
-    sockets: &[tokio::net::UdpSocket],
-    socket: usize,
+    socket: &tokio::net::UdpSocket,
     peer: SocketAddr,
     datagram: &[u8],
     init: &natneg::Init,
@@ -2716,7 +2692,7 @@ async fn acknowledge_init<O: Observer>(
     };
     send_reply(
         observer,
-        &sockets[socket],
+        socket,
         peer,
         &packet,
         || {
@@ -2753,8 +2729,7 @@ async fn acknowledge_init<O: Observer>(
 /// is a separate change; see `docs/natneg-v4-open-questions.md`.
 async fn acknowledge_preinit<O: Observer>(
     shared: &Shared<O>,
-    sockets: &[tokio::net::UdpSocket],
-    socket: usize,
+    socket: &tokio::net::UdpSocket,
     peer: SocketAddr,
     datagram: &[u8],
     preinit: &natneg::Preinit,
@@ -2771,7 +2746,7 @@ async fn acknowledge_preinit<O: Observer>(
     };
     send_reply(
         observer,
-        &sockets[socket],
+        socket,
         peer,
         &packet,
         || {
@@ -2809,8 +2784,7 @@ async fn acknowledge_preinit<O: Observer>(
 /// negotiation may well have been swept.
 async fn acknowledge_report<O: Observer>(
     shared: &Shared<O>,
-    sockets: &[tokio::net::UdpSocket],
-    socket: usize,
+    socket: &tokio::net::UdpSocket,
     peer: SocketAddr,
     datagram: &[u8],
     report: &natneg::Report,
@@ -2827,7 +2801,7 @@ async fn acknowledge_report<O: Observer>(
     };
     send_reply(
         observer,
-        &sockets[socket],
+        socket,
         peer,
         &packet,
         || {
@@ -2855,8 +2829,7 @@ async fn acknowledge_report<O: Observer>(
 /// client's server-observed public IPv4 address and UDP port.
 async fn acknowledge_address_check<O: Observer>(
     shared: &Shared<O>,
-    sockets: &[tokio::net::UdpSocket],
-    socket: usize,
+    socket: &tokio::net::UdpSocket,
     peer: SocketAddr,
     datagram: &[u8],
     check: &natneg::AddressCheck,
@@ -2875,7 +2848,7 @@ async fn acknowledge_address_check<O: Observer>(
     };
     send_reply(
         observer,
-        &sockets[socket],
+        socket,
         peer,
         &packet,
         || {
@@ -2886,7 +2859,12 @@ async fn acknowledge_address_check<O: Observer>(
                 peer.port(),
             )
         },
-        |error| format!("natify address_reply failed for slot {}: {error}", check.cookie),
+        |error| {
+            format!(
+                "natify address_reply failed for slot {}: {error}",
+                check.cookie
+            )
+        },
     )
     .await;
 }
@@ -2916,9 +2894,8 @@ fn select_natify_reply_socket(
     let here = *socket_addrs.get(socket)?;
     let find_other = |primary: fn(SocketAddr, SocketAddr) -> bool,
                       fallback: fn(SocketAddr, SocketAddr) -> bool| {
-        let base = |(idx, addr): &(usize, &SocketAddr)| {
-            *idx != socket && addr.is_ipv4() == peer.is_ipv4()
-        };
+        let base =
+            |(idx, addr): &(usize, &SocketAddr)| *idx != socket && addr.is_ipv4() == peer.is_ipv4();
         socket_addrs
             .iter()
             .enumerate()
@@ -2934,7 +2911,9 @@ fn select_natify_reply_socket(
     match port_type {
         natneg::port_type::NEGOTIATION_1 => Some(socket),
         natneg::port_type::NEGOTIATION_2 if !here.ip().is_unspecified() => find_other(
-            |addr, here| !addr.ip().is_unspecified() && addr.ip() != here.ip() && addr.port() == here.port(),
+            |addr, here| {
+                !addr.ip().is_unspecified() && addr.ip() != here.ip() && addr.port() == here.port()
+            },
             |addr, here| !addr.ip().is_unspecified() && addr.ip() != here.ip(),
         ),
         natneg::port_type::NEGOTIATION_3 => find_other(
@@ -2987,7 +2966,12 @@ async fn answer_natify_request<O: Observer>(
                 request.port_type, reply_socket, socket_addrs[reply_socket],
             )
         },
-        |error| format!("natify ert_test failed for port_type {}: {error}", request.port_type),
+        |error| {
+            format!(
+                "natify ert_test failed for port_type {}: {error}",
+                request.port_type
+            )
+        },
     )
     .await;
 }
@@ -3087,27 +3071,10 @@ async fn retry_connects<O: Observer>(
         // Diagnostics may call application code. Re-check the exact generation
         // after that callback so a callback paused across revocation/reload
         // cannot send a stale retry.
-        if shared.scope_provider.is_some()
-            && !shared
-                .pending()
-                .is_generation_active(&connect.title, connect.generation_id)
-        {
+        if !shared.is_generation_active(&connect.title, connect.generation_id) {
             continue;
         }
-        deliver_connect(
-            shared,
-            sockets,
-            Delivery {
-                socket: connect.socket,
-                target: connect.target,
-                cookie: connect.cookie,
-                version: connect.version,
-                partner: connect.partner,
-                attempt: connect.attempt,
-                final_attempt: connect.final_attempt,
-            },
-        )
-        .await;
+        deliver_connect(shared, sockets, connect.delivery()).await;
     }
 }
 
@@ -3133,11 +3100,7 @@ async fn fail_without_partner<O: Observer>(
         // Re-check exact generation before sending, matching `retry_connects`,
         // so an observer callback paused across revocation/reload cannot emit
         // a stale failure.
-        if shared.scope_provider.is_some()
-            && !shared
-                .pending()
-                .is_generation_active(&failure.title, failure.generation_id)
-        {
+        if !shared.is_generation_active(&failure.title, failure.generation_id) {
             continue;
         }
         let packet = natneg::connect_versioned(
@@ -3252,7 +3215,7 @@ async fn introduce<O: Observer>(
                 },
                 shared.policy.control_endpoint,
                 advertised_mapping(partner),
-                local(partner.local_address),
+                crate::OrAbsent(partner.local_address),
             ),
         );
         // Record the delivery before sending it, so the retry pass owns every
@@ -3263,20 +3226,19 @@ async fn introduce<O: Observer>(
         let named = SocketAddrV4::new(address, port);
         let armed = {
             let mut pending = shared.pending();
-            if let Some(op) = operation {
-                if !pending.is_generation_active(title, Some(op.id())) || !op.handle().is_active() {
-                    break;
-                }
-                pending.arm_connect_existing(
-                    title,
-                    cookie,
-                    SideKey::of(target),
-                    named,
-                    Instant::now(),
-                )
-            } else {
-                pending.arm_connect(title, cookie, SideKey::of(target), named, Instant::now())
+            if let Some(op) = operation
+                && !pending.is_operation_active(title, op)
+            {
+                break;
             }
+            pending.arm_connect_impl(
+                title,
+                cookie,
+                SideKey::of(target),
+                named,
+                Instant::now(),
+                operation.is_some(),
+            )
         };
         if !armed {
             if operation.is_some_and(|op| !op.handle().is_active()) {

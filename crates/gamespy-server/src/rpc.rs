@@ -61,6 +61,28 @@ fn stream_report<E: std::error::Error + Send + Sync + 'static>(
         .attach(format!("stream={stream}"))
 }
 
+#[track_caller]
+fn write_stream_report(
+    err: quinn::WriteError,
+    stage: &'static str,
+    method: Method,
+    stream: quinn::StreamId,
+) -> Report<Failure> {
+    let failure = write_failure(&err);
+    stream_report(err, failure, stage, method, stream)
+}
+
+#[track_caller]
+fn finish_stream(
+    send: &mut quinn::SendStream,
+    stage: &'static str,
+    method: Method,
+) -> Result<(), Report<Failure>> {
+    let stream_id = send.id();
+    send.finish()
+        .map_err(|err| stream_report(err, Failure::Transport, stage, method, stream_id))
+}
+
 #[derive(Clone)]
 pub struct Peer {
     pub connection: quinn::Connection,
@@ -77,22 +99,22 @@ impl Peer {
         }
     }
 
-    pub fn close(&self, reason: Failure) {
+    fn close_with(&self, code: u32, reason: &[u8]) {
         self.begin_teardown();
         // Do not overwrite an already-recorded close reason (for example, a remote
         // ApplicationClosed frame) with LocallyClosed before in-flight streams observe it.
         if self.connection.close_reason().is_none() {
-            self.connection
-                .close(CLOSE_ERROR_CODE.into(), reason.category().as_bytes());
+            self.connection.close(code.into(), reason);
         }
+    }
+
+    pub fn close(&self, reason: Failure) {
+        self.close_with(CLOSE_ERROR_CODE, reason.category().as_bytes());
     }
 
     #[doc(hidden)]
     pub fn close_clean(&self, reason: &'static [u8]) {
-        self.begin_teardown();
-        if self.connection.close_reason().is_none() {
-            self.connection.close(0u32.into(), reason);
-        }
+        self.close_with(0, reason);
     }
 
     #[doc(hidden)]
@@ -191,18 +213,11 @@ impl Peer {
             let stream_id = send.id();
             send.write_all(&encode_method_prefix(Q::METHOD))
                 .await
-                .map_err(|err| {
-                    let failure = write_failure(&err);
-                    stream_report(err, failure, "write_method", Q::METHOD, stream_id)
-                })?;
+                .map_err(|err| write_stream_report(err, "write_method", Q::METHOD, stream_id))?;
             send.write_all(&request.encode_to_vec())
                 .await
-                .map_err(|err| {
-                    let failure = write_failure(&err);
-                    stream_report(err, failure, "write_body", Q::METHOD, stream_id)
-                })?;
-            send.finish()
-                .map_err(|err| stream_report(err, Failure::Transport, "finish_send", Q::METHOD, stream_id))?;
+                .map_err(|err| write_stream_report(err, "write_body", Q::METHOD, stream_id))?;
+            finish_stream(&mut send, "finish_send", Q::METHOD)?;
             let body = read_body_report(&mut recv, Q::METHOD, "response").await?;
             decode_report(&body)
         })
@@ -252,28 +267,25 @@ async fn read_body_report(
     method: Method,
     direction: &'static str,
 ) -> Result<Vec<u8>, Report<Failure>> {
-    recv.read_to_end(MAX_MESSAGE_BYTES)
-        .await
-        .map_err(|err| match err {
+    let stream_id = recv.id();
+    recv.read_to_end(MAX_MESSAGE_BYTES).await.map_err(|err| {
+        let report = match err {
             quinn::ReadToEndError::TooLong => {
                 // Quinn stops at the limit; the complete encoded size is unknown.
                 report!(err)
                     .context(Failure::MessageTooLarge)
-                    .attach(format!("direction={direction}"))
-                    .attach(format!("method={method:?}"))
-                    .attach(format!("stream={}", recv.id()))
                     .attach(format!("limit_bytes={MAX_MESSAGE_BYTES}"))
             }
             quinn::ReadToEndError::Read(read_err) => {
                 let failure = read_failure(&read_err);
-                report!(read_err)
-                    .context(failure)
-                    .attach("stage=read_body")
-                    .attach(format!("direction={direction}"))
-                    .attach(format!("method={method:?}"))
-                    .attach(format!("stream={}", recv.id()))
+                report!(read_err).context(failure).attach("stage=read_body")
             }
-        })
+        };
+        report
+            .attach(format!("direction={direction}"))
+            .attach(format!("method={method:?}"))
+            .attach(format!("stream={stream_id}"))
+    })
 }
 
 pub fn decode<Q: Message + Default>(body: &[u8]) -> Result<Q, Failure> {
@@ -312,12 +324,10 @@ pub async fn reply_report(
             .attach(format!("encoded_bytes={}", body.len()))
             .attach(format!("limit_bytes={MAX_MESSAGE_BYTES}")));
     }
-    send.write_all(body).await.map_err(|err| {
-        let failure = write_failure(&err);
-        stream_report(err, failure, "write_reply", method, stream_id)
-    })?;
-    send.finish()
-        .map_err(|err| stream_report(err, Failure::Transport, "finish_reply", method, stream_id))
+    send.write_all(body)
+        .await
+        .map_err(|err| write_stream_report(err, "write_reply", method, stream_id))?;
+    finish_stream(send, "finish_reply", method)
 }
 
 pub fn transport() -> quinn::TransportConfig {

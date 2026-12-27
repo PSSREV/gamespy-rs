@@ -108,3 +108,22 @@ fn a_built_reply_decodes_under_the_clients_own_rules() {
         );
     }
 }
+
+#[test]
+fn my_records_response_carries_binary_data_and_empty_values() {
+    let empty = build_my_records_response(2, &[]).unwrap();
+    assert!(empty.contains("<GetMyRecordsResponse xmlns=\"http://gamespy.net/sake\">"));
+    assert!(empty.contains("<GetMyRecordsResult>Success</GetMyRecordsResult>"));
+    assert!(empty.contains("<values></values>"));
+
+    let populated =
+        build_my_records_response(2, &[vec![Value::Int(1), Value::Binary("AQIDBA==".into())]])
+            .unwrap();
+    assert!(populated.contains("<intValue><value>1</value></intValue>"));
+    assert!(populated.contains("<binaryDataValue><value>AQIDBA==</value></binaryDataValue>"));
+    assert!(build_my_records_response(2, &[vec![Value::Int(1)]]).is_none());
+
+    let refused = build_my_records_status(RESULT_LOGIN_TICKET_INVALID);
+    assert!(refused.contains("<GetMyRecordsResult>LoginTicketInvalid</GetMyRecordsResult>"));
+    assert!(!refused.contains("<values>"));
+}

@@ -243,3 +243,89 @@ fn server_info_with_nat_preserves_flags_and_counts_private_bytes_against_frame_c
     big[0].push('x');
     assert!(server_info_message_with_nat([203, 0, 113, 20], Some(7777), nat, &big, &[]).is_none());
 }
+
+#[test]
+fn empty_declared_values_omits_has_keys_flag_for_no_server_list_followups() {
+    let rules = vec![
+        ("hostname".to_string(), "host1".to_string()),
+        ("hostport".to_string(), "7777".to_string()),
+    ];
+    let message = server_info_message([10, 0, 0, 220], Some(7777), &[], &rules).unwrap();
+    let length = u16::from_be_bytes(message[0..2].try_into().unwrap()) as usize;
+    assert_eq!(length, message.len());
+    assert_eq!(message[2], PUSH_SERVER_INFO);
+    assert_eq!(
+        message[3],
+        ENTRY_HAS_PORT | ENTRY_HAS_FULL_RULES,
+        "ENTRY_HAS_KEYS must be clear when no declared values are encoded"
+    );
+    assert_eq!(&message[4..8], &[10, 0, 0, 220]);
+    assert_eq!(u16::from_be_bytes(message[8..10].try_into().unwrap()), 7777);
+    assert_eq!(&message[10..], b"hostname\0host1\0hostport\x007777\0\0");
+
+    let empty = server_info_message([10, 0, 0, 220], Some(7777), &[], &[]).unwrap();
+    assert_eq!(empty[3], ENTRY_HAS_PORT);
+    assert_eq!(empty.len(), 10);
+}
+
+#[test]
+fn server_info_message_from_fields_handles_absent_keys_empty_declared_and_nul_rules() {
+    use crate::qr2::FieldValue;
+
+    struct MapLookup(Vec<(&'static str, FieldValue)>);
+    impl FieldLookup for MapLookup {
+        fn with_field<R>(&self, key: &str, f: impl FnOnce(&FieldValue) -> R) -> Option<R> {
+            self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| f(v))
+        }
+    }
+
+    let fields = MapLookup(vec![
+        ("hostname", FieldValue::Text("host1".into())),
+        ("hostport", FieldValue::Int(7777)),
+    ]);
+    let visit = |out: &mut dyn FnMut(&str, &FieldValue)| {
+        for (k, v) in &fields.0 {
+            out(k, v);
+        }
+    };
+
+    // Empty declared keys omits ENTRY_HAS_KEYS while encoding full rules.
+    let no_list = server_info_message_from_fields(
+        [10, 0, 0, 220],
+        Some(7777),
+        EntryNat::default(),
+        &[],
+        &fields,
+        visit,
+    )
+    .unwrap();
+    assert_eq!(no_list[3], ENTRY_HAS_PORT | ENTRY_HAS_FULL_RULES);
+    assert_eq!(&no_list[10..], b"hostname\0host1\0hostport\x007777\0\0");
+
+    // Absent declared key encodes as empty literal value (`0xFF 0x00`).
+    let with_keys = server_info_message_from_fields(
+        [10, 0, 0, 220],
+        Some(7777),
+        EntryNat::default(),
+        &["hostname".into(), "absent".into()],
+        &fields,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(with_keys[3], ENTRY_HAS_PORT | ENTRY_HAS_KEYS);
+    assert_eq!(&with_keys[10..], b"\xffhost1\0\xff\0");
+
+    // NUL byte inside a rule value rejects the message cleanly.
+    let bad_rule = FieldValue::Text("bad\0val".into());
+    assert!(
+        server_info_message_from_fields(
+            [10, 0, 0, 220],
+            Some(7777),
+            EntryNat::default(),
+            &[],
+            &fields,
+            |out| out("hostname", &bad_rule),
+        )
+        .is_none()
+    );
+}

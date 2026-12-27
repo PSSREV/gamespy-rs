@@ -190,15 +190,14 @@ pub fn list_payload_with_nat(
     )
 }
 
-fn write_entry_body(
+fn write_entry_header(
     out: &mut Vec<u8>,
     extra_flags: u8,
     address: [u8; 4],
     port: Option<u16>,
     nat: EntryNat,
-    values: &[String],
-) -> Option<()> {
-    let mut flags = ENTRY_HAS_KEYS | nat.flags() | extra_flags;
+) {
+    let mut flags = nat.flags() | extra_flags;
     if port.is_some() {
         flags |= ENTRY_HAS_PORT;
     }
@@ -210,29 +209,19 @@ fn write_entry_body(
         out.extend_from_slice(&port.to_be_bytes());
     }
     nat.write_fields(out);
-    for value in values {
-        if value.as_bytes().contains(&0) {
-            return None;
-        }
-        out.push(VALUE_LITERAL);
-        out.extend_from_slice(value.as_bytes());
-        out.push(0);
-    }
-    Some(())
 }
 
-fn list_payload_iter<'a>(
+fn build_list_payload(
     peer_ip: [u8; 4],
     query_port: u16,
     keys: &[&str],
-    servers: impl Iterator<Item = (&'a ListedServer<'a>, EntryNat)>,
+    write_entries: impl FnOnce(&mut Vec<u8>) -> Option<()>,
 ) -> Option<Vec<u8>> {
-    if query_port == MESSAGE_STRING_PORT || keys.len() > u8::MAX as usize {
-        return None;
-    }
-    if keys
-        .iter()
-        .any(|key| key.is_empty() || key.as_bytes().contains(&0))
+    if query_port == MESSAGE_STRING_PORT
+        || keys.len() > u8::MAX as usize
+        || keys
+            .iter()
+            .any(|key| key.is_empty() || key.as_bytes().contains(&0))
     {
         return None;
     }
@@ -253,14 +242,34 @@ fn list_payload_iter<'a>(
     payload.push(0);
 
     // State 4: one entry per session, then the terminator.
-    for (server, nat) in servers {
-        if server.values.len() != keys.len() {
-            return None;
-        }
-        write_entry_body(&mut payload, 0, server.address, server.port, nat, server.values)?;
-    }
+    write_entries(&mut payload)?;
     payload.extend_from_slice(&LIST_TERMINATOR);
     Some(payload)
+}
+
+fn list_payload_iter<'a>(
+    peer_ip: [u8; 4],
+    query_port: u16,
+    keys: &[&str],
+    servers: impl Iterator<Item = (&'a ListedServer<'a>, EntryNat)>,
+) -> Option<Vec<u8>> {
+    build_list_payload(peer_ip, query_port, keys, |payload| {
+        for (server, nat) in servers {
+            if server.values.len() != keys.len() {
+                return None;
+            }
+            write_entry_header(payload, ENTRY_HAS_KEYS, server.address, server.port, nat);
+            for value in server.values {
+                if value.as_bytes().contains(&0) {
+                    return None;
+                }
+                payload.push(VALUE_LITERAL);
+                payload.extend_from_slice(value.as_bytes());
+                payload.push(0);
+            }
+        }
+        Some(())
+    })
 }
 
 /// One hosted session backed by typed QR2 fields for zero-allocation list encoding.
@@ -279,65 +288,35 @@ pub fn list_payload_from_fields<F: FieldLookup>(
     keys: &[&str],
     servers: &[ListedFields<'_, F>],
 ) -> Option<Vec<u8>> {
-    if query_port == MESSAGE_STRING_PORT || keys.len() > u8::MAX as usize {
-        return None;
-    }
-    if keys
-        .iter()
-        .any(|key| key.is_empty() || key.as_bytes().contains(&0))
-    {
-        return None;
-    }
-
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&peer_ip);
-    payload.extend_from_slice(&query_port.to_be_bytes());
-
-    // State 2: the key list.
-    payload.push(keys.len() as u8);
-    for key in keys {
-        payload.push(KEY_TYPE_STRING);
-        payload.extend_from_slice(key.as_bytes());
-        payload.push(0);
-    }
-
-    // State 3: no value table, because every value is sent literally.
-    payload.push(0);
-
-    // State 4: one entry per session, then the terminator.
-    for server in servers {
-        let mut flags = ENTRY_HAS_KEYS | server.nat.flags();
-        if server.port.is_some() {
-            flags |= ENTRY_HAS_PORT;
-        }
-        payload.push(flags);
-        payload.extend_from_slice(&server.address);
-        if let Some(port) = server.port {
-            payload.extend_from_slice(&port.to_be_bytes());
-        }
-        server.nat.write_fields(&mut payload);
-        for key in keys {
-            let valid = server.fields.with_field(key, |value| {
-                if value.contains_nul() {
-                    return false;
-                }
+    build_list_payload(peer_ip, query_port, keys, |payload| {
+        for server in servers {
+            write_entry_header(
+                payload,
+                ENTRY_HAS_KEYS,
+                server.address,
+                server.port,
+                server.nat,
+            );
+            for key in keys {
                 payload.push(VALUE_LITERAL);
-                value.write_wire(&mut payload);
-                payload.push(0);
-                true
-            });
-            match valid {
-                Some(true) => {}
-                Some(false) => return None,
-                None => {
-                    payload.push(VALUE_LITERAL);
-                    payload.push(0);
+                if server
+                    .fields
+                    .with_field(key, |value| {
+                        if value.contains_nul() {
+                            return false;
+                        }
+                        value.write_wire(payload);
+                        true
+                    })
+                    .is_some_and(|ok| !ok)
+                {
+                    return None;
                 }
+                payload.push(0);
             }
         }
-    }
-    payload.extend_from_slice(&LIST_TERMINATOR);
-    Some(payload)
+        Some(())
+    })
 }
 
 /// A reply that takes the client's **message-string** branch instead of the
@@ -490,6 +469,103 @@ pub fn server_info_message(
     server_info_message_with_nat(address, port, EntryNat::default(), values, full_rules)
 }
 
+struct ServerInfoSizer {
+    total: usize,
+    has_values: bool,
+    has_rules: bool,
+    valid: bool,
+}
+
+impl ServerInfoSizer {
+    const MAX_FRAME_BYTES: usize = 0x1000;
+
+    fn new(port: Option<u16>, nat: EntryNat) -> Self {
+        // Count the frame before allocating or copying host-supplied strings.
+        // The length includes itself, the type, the flags and the address.
+        Self {
+            total: 3 + 1 + 4 + nat.wire_len() + usize::from(port.is_some()) * 2,
+            has_values: false,
+            has_rules: false,
+            valid: true,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) -> bool {
+        let Some(next) = self.total.checked_add(bytes) else {
+            self.valid = false;
+            return false;
+        };
+        if next > Self::MAX_FRAME_BYTES {
+            self.valid = false;
+            return false;
+        }
+        self.total = next;
+        true
+    }
+
+    fn push_value(&mut self, len: usize, has_nul: bool) -> bool {
+        if !self.valid || has_nul {
+            self.valid = false;
+            return false;
+        }
+        self.has_values = true;
+        self.add(len) && self.add(2)
+    }
+
+    fn push_rule(&mut self, key: &str, value_len: usize, value_has_nul: bool) -> bool {
+        if !self.valid {
+            return false;
+        }
+        if !self.has_rules {
+            self.has_rules = true;
+            if !self.add(1) {
+                return false;
+            }
+        }
+        if key.is_empty() || key.as_bytes().contains(&0) || value_has_nul {
+            self.valid = false;
+            return false;
+        }
+        self.add(key.len()) && self.add(value_len) && self.add(2)
+    }
+
+    fn finish(
+        self,
+        address: [u8; 4],
+        port: Option<u16>,
+        nat: EntryNat,
+        write_values: impl FnOnce(&mut Vec<u8>),
+        write_rules: impl FnOnce(&mut Vec<u8>),
+    ) -> Option<Vec<u8>> {
+        if !self.valid {
+            return None;
+        }
+        // Only set `ENTRY_HAS_KEYS` when declared key values are actually
+        // encoded. On a `NO_SERVER_LIST` connection the client's `keylist`
+        // pointer is `NULL` (freed when the prior list session disconnected),
+        // so setting `ENTRY_HAS_KEYS` causes `ParseServer` to dereference
+        // `slist->keylist` and crash immediately.
+        let mut extra_flags = 0u8;
+        if self.has_values {
+            extra_flags |= ENTRY_HAS_KEYS;
+        }
+        if self.has_rules {
+            extra_flags |= ENTRY_HAS_FULL_RULES;
+        }
+        let mut message = Vec::with_capacity(self.total);
+        message.extend_from_slice(&(self.total as u16).to_be_bytes());
+        message.push(PUSH_SERVER_INFO);
+        write_entry_header(&mut message, extra_flags, address, port, nat);
+        write_values(&mut message);
+        if self.has_rules {
+            write_rules(&mut message);
+            message.push(0);
+        }
+        debug_assert_eq!(message.len(), self.total);
+        Some(message)
+    }
+}
+
 /// Like [`server_info_message`], preserving [`EntryNat`] flags and optional
 /// private address/port so `ParseServer` does not overwrite them on update.
 pub fn server_info_message_with_nat(
@@ -499,48 +575,37 @@ pub fn server_info_message_with_nat(
     values: &[String],
     full_rules: &[(String, String)],
 ) -> Option<Vec<u8>> {
-    // Count the frame before allocating or copying host-supplied strings.
-    // The length includes itself, the type, the flags and the address.
-    let mut total: usize = 3 + 1 + 4 + nat.wire_len() + if port.is_some() { 2 } else { 0 };
+    let mut sizer = ServerInfoSizer::new(port, nat);
     for value in values {
-        total = total.checked_add(value.len())?.checked_add(2)?;
-        if total > 0x1000 || value.as_bytes().contains(&0) {
+        if !sizer.push_value(value.len(), value.as_bytes().contains(&0)) {
             return None;
         }
     }
-    let extra_flags = if !full_rules.is_empty() {
-        total += 1; // the empty key that ends the block
-        for (key, value) in full_rules {
-            total = total
-                .checked_add(key.len())?
-                .checked_add(value.len())?
-                .checked_add(2)?;
-            if total > 0x1000
-                || key.is_empty()
-                || key.as_bytes().contains(&0)
-                || value.as_bytes().contains(&0)
-            {
-                return None;
-            }
+    for (key, value) in full_rules {
+        if !sizer.push_rule(key, value.len(), value.as_bytes().contains(&0)) {
+            return None;
         }
-        ENTRY_HAS_FULL_RULES
-    } else {
-        0
-    };
-    let mut message = Vec::with_capacity(total);
-    message.extend_from_slice(&(total as u16).to_be_bytes());
-    message.push(PUSH_SERVER_INFO);
-    write_entry_body(&mut message, extra_flags, address, port, nat, values)?;
-    if !full_rules.is_empty() {
-        for (key, value) in full_rules {
-            message.extend_from_slice(key.as_bytes());
-            message.push(0);
-            message.extend_from_slice(value.as_bytes());
-            message.push(0);
-        }
-        message.push(0);
     }
-    Some(message)
+    sizer.finish(
+        address,
+        port,
+        nat,
+        |message| {
+            for value in values {
+                message.push(VALUE_LITERAL);
+                message.extend_from_slice(value.as_bytes());
+                message.push(0);
+            }
+        },
+        |message| {
+            for (key, value) in full_rules {
+                message.extend_from_slice(key.as_bytes());
+                message.push(0);
+                message.extend_from_slice(value.as_bytes());
+                message.push(0);
+            }
+        },
+    )
 }
 
 /// Like [`server_info_message_with_nat`], encoding declared values and full
@@ -553,85 +618,41 @@ pub fn server_info_message_from_fields<F: FieldLookup>(
     fields: &F,
     visit_rules: impl Fn(&mut dyn FnMut(&str, &FieldValue)),
 ) -> Option<Vec<u8>> {
-    let mut total: usize = 3 + 1 + 4 + nat.wire_len() + if port.is_some() { 2 } else { 0 };
+    let mut sizer = ServerInfoSizer::new(port, nat);
     for key in declared_keys {
-        let value_len = match fields.with_field(key, |value| {
-            (!value.contains_nul()).then(|| value.wire_len())
-        }) {
-            Some(Some(len)) => len,
-            Some(None) => return None,
-            None => 0,
-        };
-        total = total.checked_add(value_len)?.checked_add(2)?;
-        if total > 0x1000 {
+        let (len, has_nul) = fields
+            .with_field(key, |value| (value.wire_len(), value.contains_nul()))
+            .unwrap_or((0, false));
+        if !sizer.push_value(len, has_nul) {
             return None;
         }
     }
-    let mut has_rules = false;
-    let mut valid_rules = true;
     visit_rules(&mut |key, value| {
-        if !valid_rules {
+        if !sizer.valid {
             return;
         }
-        if !has_rules {
-            has_rules = true;
-            total = match total.checked_add(1) {
-                Some(next) => next,
-                None => {
-                    valid_rules = false;
-                    return;
-                }
-            };
-        }
-        if key.is_empty() || key.as_bytes().contains(&0) || value.contains_nul() {
-            valid_rules = false;
-            return;
-        }
-        let Some(next) = total
-            .checked_add(key.len())
-            .and_then(|n| n.checked_add(value.wire_len()))
-            .and_then(|n| n.checked_add(2))
-        else {
-            valid_rules = false;
-            return;
-        };
-        total = next;
-        if total > 0x1000 {
-            valid_rules = false;
-        }
+        let _ = sizer.push_rule(key, value.wire_len(), value.contains_nul());
     });
-    if !valid_rules {
-        return None;
-    }
-    let extra_flags = if has_rules { ENTRY_HAS_FULL_RULES } else { 0 };
-    let mut message = Vec::with_capacity(total);
-    message.extend_from_slice(&(total as u16).to_be_bytes());
-    message.push(PUSH_SERVER_INFO);
-    let mut flags = ENTRY_HAS_KEYS | nat.flags() | extra_flags;
-    if port.is_some() {
-        flags |= ENTRY_HAS_PORT;
-    }
-    message.push(flags);
-    message.extend_from_slice(&address);
-    if let Some(port) = port {
-        message.extend_from_slice(&port.to_be_bytes());
-    }
-    nat.write_fields(&mut message);
-    for key in declared_keys {
-        message.push(VALUE_LITERAL);
-        let _ = fields.with_field(key, |value| value.write_wire(&mut message));
-        message.push(0);
-    }
-    if has_rules {
-        visit_rules(&mut |key, value| {
-            message.extend_from_slice(key.as_bytes());
-            message.push(0);
-            value.write_wire(&mut message);
-            message.push(0);
-        });
-        message.push(0);
-    }
-    Some(message)
+    sizer.finish(
+        address,
+        port,
+        nat,
+        |message| {
+            for key in declared_keys {
+                message.push(VALUE_LITERAL);
+                let _ = fields.with_field(key, |value| value.write_wire(message));
+                message.push(0);
+            }
+        },
+        |message| {
+            visit_rules(&mut |key, value| {
+                message.extend_from_slice(key.as_bytes());
+                message.push(0);
+                value.write_wire(message);
+                message.push(0);
+            });
+        },
+    )
 }
 
 #[cfg(test)]

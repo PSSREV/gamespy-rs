@@ -16,6 +16,7 @@ fn certificate() -> LoginCertificate {
         peer_key_exponent: "0000010001".into(),
         server_data: "ab".repeat(128),
         signature: "00".repeat(128),
+        timestamp: None,
     }
 }
 
@@ -132,5 +133,83 @@ fn strings_and_binary_fields_are_bounded_without_truncation() {
         let mut cert = certificate();
         cert.server_data = "ff".repeat(len);
         assert!(cert.transcript().is_err());
+    }
+}
+
+#[test]
+fn with_game_id_timestamp_roundtrips_without_changing_transcript() {
+    let cert = certificate();
+    let standard_xml = build_remote_auth_response(&cert, "010203");
+    assert!(standard_xml.contains("<LoginRemoteAuthResult"));
+    assert!(!standard_xml.contains("<timestamp>"));
+
+    let with_game_id_xml = build_remote_auth_response_for(AuthDialect::WithGameId, &cert, "010203");
+    assert!(with_game_id_xml.contains("<LoginRemoteAuthWithGameIdResult"));
+    assert!(with_game_id_xml.contains("</signature><timestamp>0</timestamp></certificate>"));
+    let parsed = parse_certificate(&with_game_id_xml).unwrap();
+    assert_eq!(parsed.timestamp.as_deref(), Some("0"));
+    assert_eq!(parsed.transcript().unwrap(), cert.transcript().unwrap());
+
+    let mut custom = cert.clone();
+    custom.timestamp = Some("2026-12-22<&>".into());
+    let custom_xml = build_remote_auth_response_for(AuthDialect::WithGameId, &custom, "010203");
+    assert!(custom_xml.contains("<timestamp>2026-12-22&lt;&amp;&gt;</timestamp>"));
+    let parsed_custom = parse_certificate(&custom_xml).unwrap();
+    assert_eq!(parsed_custom, custom);
+    assert_eq!(
+        parsed_custom.transcript().unwrap(),
+        cert.transcript().unwrap()
+    );
+
+    // Empty and exact-limit timestamps match OpenSDK `gsXmlReadChildAsUnicodeStringNT`.
+    let max_ts = "a".repeat(MAX_TIMESTAMP_LEN);
+    let max_tag = format!("<timestamp>{max_ts}</timestamp>");
+    for (tag, expected_ts) in [
+        ("<timestamp></timestamp>", ""),
+        ("<timestamp/>", ""),
+        (max_tag.as_str(), max_ts.as_str()),
+    ] {
+        let variant = with_game_id_xml.replace("<timestamp>0</timestamp>", tag);
+        let parsed_variant = parse_certificate(&variant).unwrap();
+        assert_eq!(parsed_variant.timestamp.as_deref(), Some(expected_ts));
+        assert_eq!(
+            parsed_variant.transcript().unwrap(),
+            cert.transcript().unwrap()
+        );
+    }
+
+    // Invalid timestamp forms are rejected cleanly.
+    let too_long_tag = format!(
+        "<timestamp>{}</timestamp>",
+        "a".repeat(MAX_TIMESTAMP_LEN + 1)
+    );
+    for (bad_tag, expected) in [
+        (
+            too_long_tag.as_str(),
+            CertificateError::InvalidField("timestamp"),
+        ),
+        (
+            "<timestamp>a\nb</timestamp>",
+            CertificateError::InvalidField("timestamp"),
+        ),
+        (
+            "<timestamp>é</timestamp>",
+            CertificateError::InvalidField("timestamp"),
+        ),
+        (
+            "<timestamp attr=\"1\">0</timestamp>",
+            CertificateError::InvalidField("timestamp"),
+        ),
+        (
+            "<timestamp>0</timestamp><timestamp>1</timestamp>",
+            CertificateError::DuplicateField,
+        ),
+        (
+            "<timestamp xmlns=\"foreign\">0</timestamp>",
+            CertificateError::InvalidNamespace,
+        ),
+    ] {
+        let bad = with_game_id_xml.replace("<timestamp>0</timestamp>", bad_tag);
+        assert_eq!(parse_certificate(&bad), Err(expected), "{bad_tag}");
     }
 }

@@ -239,16 +239,11 @@ impl<'a> KeyBlock<'a> {
         let mut parts = self.0.split(|byte| *byte == 0);
         loop {
             match parts.next() {
-                // `split` yields a trailing empty slice after a final NUL;
-                // reaching `None` here means the last value had no NUL terminator.
-                None => return Err(Qr2Error::DanglingKey),
                 // An empty key is the block terminator.
                 Some(b"") => return Ok(()),
-                Some(_) => {
-                    if parts.next().is_none() {
-                        return Err(Qr2Error::DanglingKey);
-                    }
-                }
+                // Reaching `None` here or right after a key means a missing value or NUL terminator.
+                Some(_) if parts.next().is_some() => {}
+                _ => return Err(Qr2Error::DanglingKey),
             }
         }
     }
@@ -305,7 +300,7 @@ fn parse_wire_bool(raw: &str) -> Option<bool> {
 /// Typed value for a QR2 field: stores empty values, canonical integers, and
 /// IPv4 addresses natively, falling back to `Box<str>` for arbitrary text while
 /// round-tripping wire text losslessly.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FieldValue {
     /// Empty string (`""`).
     Empty,
@@ -372,18 +367,15 @@ impl FieldValue {
 
     /// Borrow the exact wire representation without allocating on the heap.
     pub fn with_wire_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        fn fmt_stack<T: std::fmt::Display, R>(value: T, f: impl FnOnce(&str) -> R) -> R {
+            let mut buf = StackBuf::new();
+            let _ = write!(&mut buf, "{value}");
+            f(buf.as_str())
+        }
         match self {
             Self::Empty => f(""),
-            Self::Int(value) => {
-                let mut buf = StackBuf::new();
-                let _ = write!(&mut buf, "{value}");
-                f(buf.as_str())
-            }
-            Self::Ipv4(ip) => {
-                let mut buf = StackBuf::new();
-                let _ = write!(&mut buf, "{ip}");
-                f(buf.as_str())
-            }
+            Self::Int(value) => fmt_stack(value, f),
+            Self::Ipv4(ip) => fmt_stack(ip, f),
             Self::Text(text) => f(text),
         }
     }
@@ -409,35 +401,16 @@ impl FieldValue {
     }
 }
 
-impl From<bool> for FieldValue {
-    fn from(value: bool) -> Self {
-        Self::Int(i64::from(value))
-    }
+macro_rules! impl_from_int_field {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl From<$ty> for FieldValue {
+            fn from(value: $ty) -> Self {
+                Self::Int(i64::from(value))
+            }
+        })+
+    };
 }
-
-impl From<u8> for FieldValue {
-    fn from(value: u8) -> Self {
-        Self::Int(i64::from(value))
-    }
-}
-
-impl From<u16> for FieldValue {
-    fn from(value: u16) -> Self {
-        Self::Int(i64::from(value))
-    }
-}
-
-impl From<i32> for FieldValue {
-    fn from(value: i32) -> Self {
-        Self::Int(i64::from(value))
-    }
-}
-
-impl From<i64> for FieldValue {
-    fn from(value: i64) -> Self {
-        Self::Int(value)
-    }
-}
+impl_from_int_field!(bool, u8, u16, i32, i64);
 
 impl From<Ipv4Addr> for FieldValue {
     fn from(value: Ipv4Addr) -> Self {
@@ -468,386 +441,175 @@ impl std::fmt::Display for FieldValue {
     }
 }
 
-impl std::fmt::Debug for FieldValue {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => formatter.write_str("Empty"),
-            Self::Int(value) => formatter.debug_tuple("Int").field(value).finish(),
-            Self::Ipv4(ip) => formatter.debug_tuple("Ipv4").field(ip).finish(),
-            Self::Text(text) => formatter.debug_tuple("Text").field(text).finish(),
+trait BaselineField: Sized {
+    fn parse_wire(raw: &str) -> Option<Self>;
+    fn with_field_value<R>(&self, f: impl FnOnce(&FieldValue) -> R) -> R;
+}
+
+impl BaselineField for FieldValue {
+    fn parse_wire(raw: &str) -> Option<Self> {
+        Some(Self::parse(raw))
+    }
+
+    fn with_field_value<R>(&self, f: impl FnOnce(&FieldValue) -> R) -> R {
+        f(self)
+    }
+}
+
+impl BaselineField for bool {
+    fn parse_wire(raw: &str) -> Option<Self> {
+        parse_wire_bool(raw)
+    }
+
+    fn with_field_value<R>(&self, f: impl FnOnce(&FieldValue) -> R) -> R {
+        f(&FieldValue::from(*self))
+    }
+}
+
+macro_rules! impl_parsed_baseline_field {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl BaselineField for $ty {
+            fn parse_wire(raw: &str) -> Option<Self> {
+                raw.parse().ok()
+            }
+
+            fn with_field_value<R>(&self, f: impl FnOnce(&FieldValue) -> R) -> R {
+                f(&FieldValue::from(*self))
+            }
+        })+
+    };
+}
+impl_parsed_baseline_field!(u8, u16, i32, Ipv4Addr);
+
+macro_rules! define_baseline_keys {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        /// Typed storage for standard GameSpy QR2 baseline keys (`qr2regkeys.h` and
+        /// heartbeat transport keys).
+        ///
+        /// Every baseline key is an explicit optional typed field rather than a
+        /// heap-allocated string pair. Custom title keys declared with
+        /// `qr2_register_key` belong in a separate per-title wildcard map.
+        #[derive(Clone, Default, PartialEq, Eq, Debug)]
+        pub struct BaselineKeys {
+            $(pub $field: Option<$ty>,)+
         }
-    }
-}
 
-/// Typed storage for standard GameSpy QR2 baseline keys (`qr2regkeys.h` and
-/// heartbeat transport keys).
-///
-/// Every baseline key is an explicit optional typed field rather than a
-/// heap-allocated string pair. Custom title keys declared with
-/// `qr2_register_key` belong in a separate per-title wildcard map.
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct BaselineKeys {
-    pub hostname: Option<FieldValue>,
-    pub gamename: Option<FieldValue>,
-    pub gamever: Option<FieldValue>,
-    pub hostport: Option<u16>,
-    pub mapname: Option<FieldValue>,
-    pub gametype: Option<FieldValue>,
-    pub gamevariant: Option<FieldValue>,
-    pub numplayers: Option<u16>,
-    pub numteams: Option<u8>,
-    pub maxplayers: Option<u16>,
-    pub gamemode: Option<FieldValue>,
-    pub teamplay: Option<bool>,
-    pub fraglimit: Option<i32>,
-    pub teamfraglimit: Option<i32>,
-    pub timeelapsed: Option<i32>,
-    pub timelimit: Option<i32>,
-    pub roundtime: Option<i32>,
-    pub roundelapsed: Option<i32>,
-    pub password: Option<bool>,
-    pub groupid: Option<i32>,
-    pub country: Option<FieldValue>,
-    pub region: Option<i32>,
-    pub dedicated: Option<bool>,
-    pub localip0: Option<Ipv4Addr>,
-    pub localip1: Option<Ipv4Addr>,
-    pub localport: Option<u16>,
-    pub natneg: Option<bool>,
-    pub statechanged: Option<u8>,
-    pub publicip: Option<Ipv4Addr>,
-    pub publicport: Option<u16>,
-    pub hostip: Option<Ipv4Addr>,
-}
+        impl BaselineKeys {
+            /// Whether `key` is a standard baseline QR2 key handled by [`BaselineKeys`].
+            pub fn is_baseline_key(key: &str) -> bool {
+                matches!(key, $(stringify!($field))|+)
+            }
 
-impl BaselineKeys {
-    /// Whether `key` is a standard baseline QR2 key handled by [`BaselineKeys`].
-    pub fn is_baseline_key(key: &str) -> bool {
-        matches!(
-            key,
-            "hostname"
-                | "gamename"
-                | "gamever"
-                | "hostport"
-                | "mapname"
-                | "gametype"
-                | "gamevariant"
-                | "numplayers"
-                | "numteams"
-                | "maxplayers"
-                | "gamemode"
-                | "teamplay"
-                | "fraglimit"
-                | "teamfraglimit"
-                | "timeelapsed"
-                | "timelimit"
-                | "roundtime"
-                | "roundelapsed"
-                | "password"
-                | "groupid"
-                | "country"
-                | "region"
-                | "dedicated"
-                | "localip0"
-                | "localip1"
-                | "localport"
-                | "natneg"
-                | "statechanged"
-                | "publicip"
-                | "publicport"
-                | "hostip"
-        )
-    }
+            /// Set a baseline key from its wire text, overwriting any prior value.
+            /// Returns `true` if `key` is a baseline key (even if the value did not
+            /// parse into the field's type), and `false` if `key` is not a baseline key.
+            pub fn set(&mut self, key: &str, value: &str) -> bool {
+                self.assign(key, value, true)
+            }
 
-    /// Set a baseline key from its wire text, overwriting any prior value.
-    /// Returns `true` if `key` is a baseline key (even if the value did not
-    /// parse into the field's type), and `false` if `key` is not a baseline key.
-    pub fn set(&mut self, key: &str, value: &str) -> bool {
-        self.assign(key, value, true)
-    }
+            /// Set a baseline key from its wire text only if that field is currently
+            /// unset (`None`), preserving first-key-wins heartbeat semantics.
+            /// Returns `true` if `key` is a baseline key, and `false` otherwise.
+            pub fn set_if_absent(&mut self, key: &str, value: &str) -> bool {
+                self.assign(key, value, false)
+            }
 
-    /// Set a baseline key from its wire text only if that field is currently
-    /// unset (`None`), preserving first-key-wins heartbeat semantics.
-    /// Returns `true` if `key` is a baseline key, and `false` otherwise.
-    pub fn set_if_absent(&mut self, key: &str, value: &str) -> bool {
-        self.assign(key, value, false)
-    }
+            fn assign(&mut self, key: &str, value: &str, overwrite: bool) -> bool {
+                fn put<T: BaselineField>(slot: &mut Option<T>, raw: &str, overwrite: bool) {
+                    if overwrite || slot.is_none() {
+                        *slot = T::parse_wire(raw);
+                    }
+                }
+                match key {
+                    $(stringify!($field) => put(&mut self.$field, value, overwrite),)+
+                    _ => return false,
+                }
+                true
+            }
 
-    fn assign(&mut self, key: &str, value: &str, overwrite: bool) -> bool {
-        fn put<T>(slot: &mut Option<T>, parsed: Option<T>, overwrite: bool) {
-            if overwrite || slot.is_none() {
-                *slot = parsed;
+            /// Look up one baseline key as a [`FieldValue`].
+            pub fn get(&self, key: &str) -> Option<FieldValue> {
+                self.with_value(key, Clone::clone)
+            }
+
+            /// Inspect one baseline key as a borrowed [`FieldValue`] without cloning
+            /// heap text.
+            pub fn with_value<R>(&self, key: &str, f: impl FnOnce(&FieldValue) -> R) -> Option<R> {
+                match key {
+                    $(stringify!($field) => self.$field.as_ref().map(|v| v.with_field_value(f)),)+
+                    _ => None,
+                }
+            }
+
+            pub fn contains_key(&self, key: &str) -> bool {
+                match key {
+                    $(stringify!($field) => self.$field.is_some(),)+
+                    _ => false,
+                }
+            }
+
+            pub fn len(&self) -> usize {
+                0 $(+ usize::from(self.$field.is_some()))+
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.len() == 0
+            }
+
+            /// Visit every present baseline field in deterministic order without
+            /// allocating.
+            pub fn for_each_present(&self, mut f: impl FnMut(&'static str, &FieldValue)) {
+                $(
+                    if let Some(value) = &self.$field {
+                        value.with_field_value(|field| f(stringify!($field), field));
+                    }
+                )+
             }
         }
-        match key {
-            "hostname" => put(&mut self.hostname, Some(FieldValue::parse(value)), overwrite),
-            "gamename" => put(&mut self.gamename, Some(FieldValue::parse(value)), overwrite),
-            "gamever" => put(&mut self.gamever, Some(FieldValue::parse(value)), overwrite),
-            "hostport" => put(&mut self.hostport, value.parse::<u16>().ok(), overwrite),
-            "mapname" => put(&mut self.mapname, Some(FieldValue::parse(value)), overwrite),
-            "gametype" => put(&mut self.gametype, Some(FieldValue::parse(value)), overwrite),
-            "gamevariant" => put(&mut self.gamevariant, Some(FieldValue::parse(value)), overwrite),
-            "numplayers" => put(&mut self.numplayers, value.parse::<u16>().ok(), overwrite),
-            "numteams" => put(&mut self.numteams, value.parse::<u8>().ok(), overwrite),
-            "maxplayers" => put(&mut self.maxplayers, value.parse::<u16>().ok(), overwrite),
-            "gamemode" => put(&mut self.gamemode, Some(FieldValue::parse(value)), overwrite),
-            "teamplay" => put(&mut self.teamplay, parse_wire_bool(value), overwrite),
-            "fraglimit" => put(&mut self.fraglimit, value.parse::<i32>().ok(), overwrite),
-            "teamfraglimit" => put(&mut self.teamfraglimit, value.parse::<i32>().ok(), overwrite),
-            "timeelapsed" => put(&mut self.timeelapsed, value.parse::<i32>().ok(), overwrite),
-            "timelimit" => put(&mut self.timelimit, value.parse::<i32>().ok(), overwrite),
-            "roundtime" => put(&mut self.roundtime, value.parse::<i32>().ok(), overwrite),
-            "roundelapsed" => put(&mut self.roundelapsed, value.parse::<i32>().ok(), overwrite),
-            "password" => put(&mut self.password, parse_wire_bool(value), overwrite),
-            "groupid" => put(&mut self.groupid, value.parse::<i32>().ok(), overwrite),
-            "country" => put(&mut self.country, Some(FieldValue::parse(value)), overwrite),
-            "region" => put(&mut self.region, value.parse::<i32>().ok(), overwrite),
-            "dedicated" => put(&mut self.dedicated, parse_wire_bool(value), overwrite),
-            "localip0" => put(&mut self.localip0, value.parse::<Ipv4Addr>().ok(), overwrite),
-            "localip1" => put(&mut self.localip1, value.parse::<Ipv4Addr>().ok(), overwrite),
-            "localport" => put(&mut self.localport, value.parse::<u16>().ok(), overwrite),
-            "natneg" => put(&mut self.natneg, parse_wire_bool(value), overwrite),
-            "statechanged" => put(&mut self.statechanged, value.parse::<u8>().ok(), overwrite),
-            "publicip" => put(&mut self.publicip, value.parse::<Ipv4Addr>().ok(), overwrite),
-            "publicport" => put(&mut self.publicport, value.parse::<u16>().ok(), overwrite),
-            "hostip" => put(&mut self.hostip, value.parse::<Ipv4Addr>().ok(), overwrite),
-            _ => return false,
-        }
-        true
-    }
+    };
+}
 
-    /// Look up one baseline key as a [`FieldValue`].
-    pub fn get(&self, key: &str) -> Option<FieldValue> {
-        self.with_value(key, Clone::clone)
-    }
-
-    /// Inspect one baseline key as a borrowed [`FieldValue`] without cloning
-    /// heap text.
-    pub fn with_value<R>(&self, key: &str, f: impl FnOnce(&FieldValue) -> R) -> Option<R> {
-        match key {
-            "hostname" => self.hostname.as_ref().map(f),
-            "gamename" => self.gamename.as_ref().map(f),
-            "gamever" => self.gamever.as_ref().map(f),
-            "hostport" => self.hostport.map(|v| f(&FieldValue::from(v))),
-            "mapname" => self.mapname.as_ref().map(f),
-            "gametype" => self.gametype.as_ref().map(f),
-            "gamevariant" => self.gamevariant.as_ref().map(f),
-            "numplayers" => self.numplayers.map(|v| f(&FieldValue::from(v))),
-            "numteams" => self.numteams.map(|v| f(&FieldValue::from(v))),
-            "maxplayers" => self.maxplayers.map(|v| f(&FieldValue::from(v))),
-            "gamemode" => self.gamemode.as_ref().map(f),
-            "teamplay" => self.teamplay.map(|v| f(&FieldValue::from(v))),
-            "fraglimit" => self.fraglimit.map(|v| f(&FieldValue::from(v))),
-            "teamfraglimit" => self.teamfraglimit.map(|v| f(&FieldValue::from(v))),
-            "timeelapsed" => self.timeelapsed.map(|v| f(&FieldValue::from(v))),
-            "timelimit" => self.timelimit.map(|v| f(&FieldValue::from(v))),
-            "roundtime" => self.roundtime.map(|v| f(&FieldValue::from(v))),
-            "roundelapsed" => self.roundelapsed.map(|v| f(&FieldValue::from(v))),
-            "password" => self.password.map(|v| f(&FieldValue::from(v))),
-            "groupid" => self.groupid.map(|v| f(&FieldValue::from(v))),
-            "country" => self.country.as_ref().map(f),
-            "region" => self.region.map(|v| f(&FieldValue::from(v))),
-            "dedicated" => self.dedicated.map(|v| f(&FieldValue::from(v))),
-            "localip0" => self.localip0.map(|v| f(&FieldValue::from(v))),
-            "localip1" => self.localip1.map(|v| f(&FieldValue::from(v))),
-            "localport" => self.localport.map(|v| f(&FieldValue::from(v))),
-            "natneg" => self.natneg.map(|v| f(&FieldValue::from(v))),
-            "statechanged" => self.statechanged.map(|v| f(&FieldValue::from(v))),
-            "publicip" => self.publicip.map(|v| f(&FieldValue::from(v))),
-            "publicport" => self.publicport.map(|v| f(&FieldValue::from(v))),
-            "hostip" => self.hostip.map(|v| f(&FieldValue::from(v))),
-            _ => None,
-        }
-    }
-
-    pub fn contains_key(&self, key: &str) -> bool {
-        match key {
-            "hostname" => self.hostname.is_some(),
-            "gamename" => self.gamename.is_some(),
-            "gamever" => self.gamever.is_some(),
-            "hostport" => self.hostport.is_some(),
-            "mapname" => self.mapname.is_some(),
-            "gametype" => self.gametype.is_some(),
-            "gamevariant" => self.gamevariant.is_some(),
-            "numplayers" => self.numplayers.is_some(),
-            "numteams" => self.numteams.is_some(),
-            "maxplayers" => self.maxplayers.is_some(),
-            "gamemode" => self.gamemode.is_some(),
-            "teamplay" => self.teamplay.is_some(),
-            "fraglimit" => self.fraglimit.is_some(),
-            "teamfraglimit" => self.teamfraglimit.is_some(),
-            "timeelapsed" => self.timeelapsed.is_some(),
-            "timelimit" => self.timelimit.is_some(),
-            "roundtime" => self.roundtime.is_some(),
-            "roundelapsed" => self.roundelapsed.is_some(),
-            "password" => self.password.is_some(),
-            "groupid" => self.groupid.is_some(),
-            "country" => self.country.is_some(),
-            "region" => self.region.is_some(),
-            "dedicated" => self.dedicated.is_some(),
-            "localip0" => self.localip0.is_some(),
-            "localip1" => self.localip1.is_some(),
-            "localport" => self.localport.is_some(),
-            "natneg" => self.natneg.is_some(),
-            "statechanged" => self.statechanged.is_some(),
-            "publicip" => self.publicip.is_some(),
-            "publicport" => self.publicport.is_some(),
-            "hostip" => self.hostip.is_some(),
-            _ => false,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        [
-            self.hostname.is_some(),
-            self.gamename.is_some(),
-            self.gamever.is_some(),
-            self.hostport.is_some(),
-            self.mapname.is_some(),
-            self.gametype.is_some(),
-            self.gamevariant.is_some(),
-            self.numplayers.is_some(),
-            self.numteams.is_some(),
-            self.maxplayers.is_some(),
-            self.gamemode.is_some(),
-            self.teamplay.is_some(),
-            self.fraglimit.is_some(),
-            self.teamfraglimit.is_some(),
-            self.timeelapsed.is_some(),
-            self.timelimit.is_some(),
-            self.roundtime.is_some(),
-            self.roundelapsed.is_some(),
-            self.password.is_some(),
-            self.groupid.is_some(),
-            self.country.is_some(),
-            self.region.is_some(),
-            self.dedicated.is_some(),
-            self.localip0.is_some(),
-            self.localip1.is_some(),
-            self.localport.is_some(),
-            self.natneg.is_some(),
-            self.statechanged.is_some(),
-            self.publicip.is_some(),
-            self.publicport.is_some(),
-            self.hostip.is_some(),
-        ]
-        .into_iter()
-        .filter(|present| *present)
-        .count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Visit every present baseline field in deterministic order without
-    /// allocating.
-    pub fn for_each_present(&self, mut f: impl FnMut(&'static str, &FieldValue)) {
-        if let Some(value) = &self.hostname {
-            f("hostname", value);
-        }
-        if let Some(value) = &self.gamename {
-            f("gamename", value);
-        }
-        if let Some(value) = &self.gamever {
-            f("gamever", value);
-        }
-        if let Some(value) = self.hostport {
-            f("hostport", &FieldValue::from(value));
-        }
-        if let Some(value) = &self.mapname {
-            f("mapname", value);
-        }
-        if let Some(value) = &self.gametype {
-            f("gametype", value);
-        }
-        if let Some(value) = &self.gamevariant {
-            f("gamevariant", value);
-        }
-        if let Some(value) = self.numplayers {
-            f("numplayers", &FieldValue::from(value));
-        }
-        if let Some(value) = self.numteams {
-            f("numteams", &FieldValue::from(value));
-        }
-        if let Some(value) = self.maxplayers {
-            f("maxplayers", &FieldValue::from(value));
-        }
-        if let Some(value) = &self.gamemode {
-            f("gamemode", value);
-        }
-        if let Some(value) = self.teamplay {
-            f("teamplay", &FieldValue::from(value));
-        }
-        if let Some(value) = self.fraglimit {
-            f("fraglimit", &FieldValue::from(value));
-        }
-        if let Some(value) = self.teamfraglimit {
-            f("teamfraglimit", &FieldValue::from(value));
-        }
-        if let Some(value) = self.timeelapsed {
-            f("timeelapsed", &FieldValue::from(value));
-        }
-        if let Some(value) = self.timelimit {
-            f("timelimit", &FieldValue::from(value));
-        }
-        if let Some(value) = self.roundtime {
-            f("roundtime", &FieldValue::from(value));
-        }
-        if let Some(value) = self.roundelapsed {
-            f("roundelapsed", &FieldValue::from(value));
-        }
-        if let Some(value) = self.password {
-            f("password", &FieldValue::from(value));
-        }
-        if let Some(value) = self.groupid {
-            f("groupid", &FieldValue::from(value));
-        }
-        if let Some(value) = &self.country {
-            f("country", value);
-        }
-        if let Some(value) = self.region {
-            f("region", &FieldValue::from(value));
-        }
-        if let Some(value) = self.dedicated {
-            f("dedicated", &FieldValue::from(value));
-        }
-        if let Some(value) = self.localip0 {
-            f("localip0", &FieldValue::from(value));
-        }
-        if let Some(value) = self.localip1 {
-            f("localip1", &FieldValue::from(value));
-        }
-        if let Some(value) = self.localport {
-            f("localport", &FieldValue::from(value));
-        }
-        if let Some(value) = self.natneg {
-            f("natneg", &FieldValue::from(value));
-        }
-        if let Some(value) = self.statechanged {
-            f("statechanged", &FieldValue::from(value));
-        }
-        if let Some(value) = self.publicip {
-            f("publicip", &FieldValue::from(value));
-        }
-        if let Some(value) = self.publicport {
-            f("publicport", &FieldValue::from(value));
-        }
-        if let Some(value) = self.hostip {
-            f("hostip", &FieldValue::from(value));
-        }
-    }
+define_baseline_keys! {
+    hostname: FieldValue,
+    gamename: FieldValue,
+    gamever: FieldValue,
+    hostport: u16,
+    mapname: FieldValue,
+    gametype: FieldValue,
+    gamevariant: FieldValue,
+    numplayers: u16,
+    numteams: u8,
+    maxplayers: u16,
+    gamemode: FieldValue,
+    teamplay: bool,
+    fraglimit: i32,
+    teamfraglimit: i32,
+    timeelapsed: i32,
+    timelimit: i32,
+    roundtime: i32,
+    roundelapsed: i32,
+    password: bool,
+    groupid: i32,
+    country: FieldValue,
+    region: i32,
+    dedicated: bool,
+    localip0: Ipv4Addr,
+    localip1: Ipv4Addr,
+    localport: u16,
+    natneg: bool,
+    statechanged: u8,
+    publicip: Ipv4Addr,
+    publicport: u16,
+    hostip: Ipv4Addr,
 }
 
 /// Parse a packet a hosting console sent to the master.
 pub fn parse_host_packet(bytes: &[u8]) -> Result<HostPacket<'_>, Qr2Error> {
     // Type plus instance key. The captured keepalive is exactly this.
-    if bytes.len() < 5 {
-        return Err(Qr2Error::TooShort);
-    }
-    let instance_key: InstanceKey = [bytes[1], bytes[2], bytes[3], bytes[4]];
-    let payload = &bytes[5..];
-    match bytes[0] {
+    let (&[packet_type, k0, k1, k2, k3], payload) =
+        bytes.split_first_chunk::<5>().ok_or(Qr2Error::TooShort)?;
+    let instance_key: InstanceKey = [k0, k1, k2, k3];
+    match packet_type {
         packet_type::HEARTBEAT => Ok(HostPacket::Heartbeat {
             instance_key,
             keys: KeyBlock::new(payload),
@@ -857,10 +619,10 @@ pub fn parse_host_packet(bytes: &[u8]) -> Result<HostPacket<'_>, Qr2Error> {
         // shorter one cannot name the relay it settles, so it is reported as
         // truncated rather than matched against an id read out of nothing.
         packet_type::CLIENT_MESSAGE_ACK => {
-            let id = payload.get(..4).ok_or(Qr2Error::TooShort)?;
+            let (&message_id, _) = payload.split_first_chunk::<4>().ok_or(Qr2Error::TooShort)?;
             Ok(HostPacket::ClientMessageAck {
                 instance_key,
-                message_id: [id[0], id[1], id[2], id[3]],
+                message_id,
             })
         }
         packet_type::QUERY
@@ -869,7 +631,7 @@ pub fn parse_host_packet(bytes: &[u8]) -> Result<HostPacket<'_>, Qr2Error> {
         | packet_type::ECHO_RESPONSE
         | packet_type::CLIENT_MESSAGE
         | packet_type::CLIENT_PACKET => Ok(HostPacket::Reply {
-            packet_type: bytes[0],
+            packet_type,
             instance_key,
             payload,
         }),
@@ -1160,10 +922,7 @@ pub fn challenge_response_matches(secret: &str, challenge: &str, payload: &[u8])
     let Ok(expected) = challenge_response(secret, challenge) else {
         return false;
     };
-    let received = match payload.split_last() {
-        Some((0, head)) => head,
-        _ => payload,
-    };
+    let received = payload.strip_suffix(&[0]).unwrap_or(payload);
     // Not constant-time. The comparand is derived from a secret that ships in
     // every copy of the game and the response is replayable until nonce
     // coverage is established, so a timing side channel is not the weakest
@@ -1185,10 +944,7 @@ pub fn challenge_response_matches(secret: &str, challenge: &str, payload: &[u8])
 /// `key` must be non-empty: the schedule's `(x + 1) % key_len` divides by the
 /// key length. Callers check that; this is private.
 fn gs_encrypt(key: &[u8], buffer: &mut [u8]) {
-    let mut state = [0u8; 256];
-    for (index, slot) in state.iter_mut().enumerate() {
-        *slot = index as u8;
-    }
+    let mut state: [u8; 256] = std::array::from_fn(|index| index as u8);
 
     let mut x: u8 = 0;
     let mut y: u8 = 0;

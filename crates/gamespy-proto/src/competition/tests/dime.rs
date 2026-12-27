@@ -42,4 +42,28 @@ fn native_layout_dime_fixture_exposes_binary_report_without_utf8_conversion() {
             value: ReportValue::Int(980)
         }
     );
+
+    // parse_request_with_envelope returns the same parsed request plus the raw SOAP XML slice
+    // for both DIME and plain XML envelopes.
+    let (with_env, xml) = parse_request_with_envelope(Some("application/dime"), wire).unwrap();
+    assert_eq!(with_env, request);
+    assert!(xml.contains("SubmitReport"));
+    assert!(xml.contains("<certificate>"));
+
+    let plain_xml = format!(
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><CreateSession xmlns=\"{NAMESPACE}\"><gameid>2569</gameid><certificate><length>1</length><version>1</version><partnercode>0</partnercode><namespaceid>0</namespaceid><userid>1</userid><profileid>100001</profileid><expiretime>100</expiretime><profilenick>p</profilenick><uniquenick>u</uniquenick><cdkeyhash/><peerkeymodulus>0102</peerkeymodulus><peerkeyexponent>010001</peerkeyexponent><serverdata>{}</serverdata><signature>{}</signature></certificate><proof>{}</proof></CreateSession></s:Body></s:Envelope>",
+        "00".repeat(128),
+        "00".repeat(128),
+        "aa".repeat(16),
+    );
+    let (plain_req, returned_xml) =
+        parse_request_with_envelope(Some("text/xml; charset=utf-8"), plain_xml.as_bytes()).unwrap();
+    assert_eq!(plain_req.operation, Operation::CreateSession);
+    assert_eq!(returned_xml, plain_xml);
+    assert_eq!(
+        crate::authservice::parse_certificate(returned_xml)
+            .unwrap()
+            .profile_id,
+        100001
+    );
 }

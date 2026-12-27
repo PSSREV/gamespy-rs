@@ -257,10 +257,9 @@ async fn connection_loop(
             .title
             .as_ref()
             .map_or("unregistered", |title| title.config.title_id.as_str());
-        let category = if state.terminal || close_failure.is_none() {
-            "deregister"
-        } else {
-            close_failure.unwrap().category()
+        let category = match close_failure {
+            Some(failure) if !state.terminal => failure.category(),
+            _ => "deregister",
         };
         if let Some((operation, report)) = failure_report {
             let failure_category = close_failure.map_or("deregister", Failure::category);
@@ -305,28 +304,20 @@ async fn handle_incoming_rpc(
         let (method, body) = rpc::read_request_report(&mut recv).await?;
         operation = method;
         tracing::info!(event = "request", ?method);
-        let (response, disposition) = if method == Method::VerifyCredential {
-            let title = {
-                let guard = state.lock().unwrap();
-                if guard.terminal {
-                    return Err(report!("rpc received after terminal deregistration")
-                        .context(Failure::Protocol)
-                        .attach(format!("method={method:?}")));
-                }
-                guard.title.clone()
-            };
-            let bytes = tokio::task::spawn_blocking(move || {
-                Title::query(title.as_deref(), method, &body)
-            })
-            .await
-            .map_err(|err| {
-                report!(err)
-                    .context(Failure::Transport)
-                    .attach("stage=verify_credential_worker")
-            })??;
-            (bytes, Disposition::Continue)
-        } else {
-            dispatch(method, &body, &state, &registry, &peer)?
+        let (response, disposition) = match dispatch(method, &body, &state, &registry, &peer)? {
+            DispatchAction::Reply(bytes, disposition) => (bytes, disposition),
+            DispatchAction::VerifyCredential(title) => {
+                let bytes = tokio::task::spawn_blocking(move || {
+                    Title::query(title.as_deref(), method, &body)
+                })
+                .await
+                .map_err(|err| {
+                    report!(err)
+                        .context(Failure::Transport)
+                        .attach("stage=verify_credential_worker")
+                })??;
+                (bytes, Disposition::Continue)
+            }
         };
         rpc::reply_report(&mut send, method, &response).await?;
         if disposition == Disposition::Close {
@@ -357,13 +348,18 @@ async fn handle_incoming_rpc(
     (operation, result)
 }
 
+enum DispatchAction {
+    Reply(Vec<u8>, Disposition),
+    VerifyCredential(Option<Arc<Title>>),
+}
+
 fn dispatch(
     method: Method,
     body: &[u8],
     state: &Mutex<State>,
     registry: &Registry,
     peer: &Peer,
-) -> Result<(Vec<u8>, Disposition), Report<Failure>> {
+) -> Result<DispatchAction, Report<Failure>> {
     let mut state = state.lock().unwrap();
     if state.terminal {
         return Err(report!("rpc received after terminal deregistration")
@@ -408,19 +404,17 @@ fn dispatch(
         }
         Method::Deregister => {
             let _: DeregisterRequest = rpc::decode_report(body)?;
-            let outcome = if let Some(title) = &state.title {
+            let (outcome, disposition) = if let Some(title) = &state.title {
                 registry.remove(title);
                 state.terminal = true;
-                Outcome::accepted()
+                (Outcome::accepted(), Disposition::Close)
             } else {
-                Outcome::refused(RefusalCode::InvalidState)
+                (
+                    Outcome::refused(RefusalCode::InvalidState),
+                    Disposition::Continue,
+                )
             };
-            let disposition = if state.terminal {
-                Disposition::Close
-            } else {
-                Disposition::Continue
-            };
-            return Ok((
+            return Ok(DispatchAction::Reply(
                 DeregisterResponse {
                     outcome: Some(outcome),
                 }
@@ -428,11 +422,13 @@ fn dispatch(
                 disposition,
             ));
         }
+        Method::VerifyCredential => {
+            return Ok(DispatchAction::VerifyCredential(state.title.clone()));
+        }
         Method::Ticket
         | Method::ActiveAccounts
         | Method::ProfilePeer
         | Method::ActiveHosts
-        | Method::VerifyCredential
         | Method::CredentialActive => {
             let title = state.title.clone();
             drop(state);
@@ -444,7 +440,7 @@ fn dispatch(
                 .attach(format!("method={method:?}")));
         }
     };
-    Ok((bytes, Disposition::Continue))
+    Ok(DispatchAction::Reply(bytes, Disposition::Continue))
 }
 
 #[cfg(test)]

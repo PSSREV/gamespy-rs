@@ -68,7 +68,7 @@ impl ScopeOwner {
             let next = id.checked_add(1).expect("scope identity space exhausted");
             match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => break,
-                Err(current) => id = current,
+                Err(observed) => id = observed,
             }
         }
         Self {
@@ -166,13 +166,9 @@ impl ScopeHandle {
     fn admit_guard<F: Future>(&self, future: F) -> Option<SessionGuard<F>> {
         // Admission must happen at construction, not first poll: an unpolled
         // resource-owning future still delays scope completion.
-        match self.admit() {
-            Ok(lease) => Some(SessionGuard::new(lease, future)),
-            Err(_) => {
-                drop(future);
-                None
-            }
-        }
+        self.admit()
+            .ok()
+            .map(|lease| SessionGuard::new(lease, future))
     }
 
     /// Run selected work within cancellation. The future is destroyed before
@@ -218,6 +214,24 @@ impl ScopeHandle {
     }
 }
 
+pub(crate) fn is_active_opt(scope: Option<&ScopeHandle>) -> bool {
+    scope.is_none_or(ScopeHandle::is_active)
+}
+
+pub(crate) fn admit_opt(scope: Option<&ScopeHandle>) -> Result<Option<OperationLease>, Revoked> {
+    scope.map(ScopeHandle::admit).transpose()
+}
+
+pub(crate) async fn run_opt<F: Future>(
+    scope: Option<&ScopeHandle>,
+    future: F,
+) -> Result<F::Output, Revoked> {
+    match scope {
+        Some(scope) => scope.run(future).await,
+        None => Ok(future.await),
+    }
+}
+
 /// An admitted operation. Holding it after revocation tracks unfinished cleanup,
 /// but does not authorize more work. It releases only this generation.
 pub struct OperationLease {
@@ -252,15 +266,18 @@ impl<R> SessionGuard<R> {
     }
 }
 impl<F: Future> SessionGuard<F> {
-    /// Await work and its cleanup without cancelling it on revocation. The
-    /// caller owns polling and cancellation; dropping this future is not safe
-    /// for application state whose async cleanup has not finished.
-    pub async fn run_cooperative(self) -> F::Output {
+    fn into_tracked(self) -> TrackedFuture<F, OperationLease> {
         TrackedFuture {
             future: Some(Box::pin(self.resources)),
             guard: Some(self.lease),
         }
-        .await
+    }
+
+    /// Await work and its cleanup without cancelling it on revocation. The
+    /// caller owns polling and cancellation; dropping this future is not safe
+    /// for application state whose async cleanup has not finished.
+    pub async fn run_cooperative(self) -> F::Output {
+        self.into_tracked().await
     }
 
     /// Execute until completion or revocation, releasing local resources on exit.
@@ -272,10 +289,7 @@ impl<F: Future> SessionGuard<F> {
     pub async fn run(self) -> Result<F::Output, Revoked> {
         let cancellation = self.lease.handle.shared.cancellation.clone();
         // Keep the field-order guarantee through both ready and unwind paths.
-        let tracked = TrackedFuture {
-            future: Some(Box::pin(self.resources)),
-            guard: Some(self.lease),
-        };
+        let tracked = self.into_tracked();
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(Revoked),

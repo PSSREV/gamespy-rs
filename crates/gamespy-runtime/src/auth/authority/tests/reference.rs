@@ -14,6 +14,28 @@ fn public_verifiers_and_response_xml_roundtrip() {
         assert_eq!(verifier.fingerprint, authority.verifier().fingerprint);
         verifier.verify(&parsed).unwrap();
     }
+
+    // Standard response omits <timestamp>; WithGameId adds unsigned <timestamp>0</timestamp>
+    // while keeping transcript, signature, CredentialId, and authenticate() unchanged.
+    assert_eq!(
+        *issued.response_xml(),
+        *issued.response_xml_for(authservice::AuthDialect::Standard)
+    );
+    assert!(!issued.response_xml().contains("<timestamp>"));
+    let with_game_id_xml = issued.response_xml_for(authservice::AuthDialect::WithGameId);
+    assert!(with_game_id_xml.contains("<LoginRemoteAuthWithGameIdResult"));
+    assert!(with_game_id_xml.contains("<timestamp>0</timestamp>"));
+    let parsed_with_ts = authservice::parse_certificate(&with_game_id_xml).unwrap();
+    assert_eq!(parsed_with_ts.timestamp.as_deref(), Some("0"));
+    assert_eq!(
+        parsed_with_ts.transcript().unwrap(),
+        issued.certificate().transcript().unwrap()
+    );
+    let authenticated = authority
+        .verifier()
+        .authenticate(&parsed_with_ts, &proof(), issued.binding(), context())
+        .unwrap();
+    assert_eq!(authenticated.id(), issued.binding().id());
 }
 
 #[test]

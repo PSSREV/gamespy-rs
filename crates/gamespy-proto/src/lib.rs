@@ -25,5 +25,6 @@ pub mod ports;
 pub mod sake;
 pub mod sake_file;
 pub mod title;
+mod wire;
 #[cfg(feature = "soap")]
 mod xml;

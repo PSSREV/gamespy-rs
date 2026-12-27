@@ -248,7 +248,12 @@ fn quoted_string_equality_matches_exact_values_and_fails_closed() {
 
     assert!(Filter::parse_with_preferences("custom = '1'", |key| key == "custom").is_err());
     assert!(Filter::parse_with_preferences("custom != '0'", |key| key == "custom").is_err());
-    for bad_bool in ["custom LIKE '1'", "custom > 0", "custom <= 1", "custom = other"] {
+    for bad_bool in [
+        "custom LIKE '1'",
+        "custom > 0",
+        "custom <= 1",
+        "custom = other",
+    ] {
         assert!(
             Filter::parse_with_preferences(bad_bool, |key| key == "custom").is_err(),
             "{bad_bool}"
@@ -256,8 +261,16 @@ fn quoted_string_equality_matches_exact_values_and_fails_closed() {
     }
     // Exact i128 vs f64 comparison beyond 2^53.
     let large = [("a".into(), "9007199254740993".into())];
-    assert!(!Filter::parse("a = 9007199254740992.0").unwrap().matches(&large));
-    assert!(Filter::parse("a > 9007199254740992.0").unwrap().matches(&large));
+    assert!(
+        !Filter::parse("a = 9007199254740992.0")
+            .unwrap()
+            .matches(&large)
+    );
+    assert!(
+        Filter::parse("a > 9007199254740992.0")
+            .unwrap()
+            .matches(&large)
+    );
     assert!(Filter::parse(&format!("a = '{}'", "x".repeat(MAX_LIKE_BYTES + 1))).is_err());
     for invalid in [
         "a < 'b'",
@@ -295,9 +308,21 @@ fn typed_baseline_lookup_matches_numeric_boolean_string_and_like_predicates() {
 
     let exact_name = Filter::parse("hostname = 'O''Brien Arena'").unwrap();
     assert!(exact_name.matches_lookup(&baseline));
-    assert!(!Filter::parse("hostname = 'Other'").unwrap().matches_lookup(&baseline));
-    assert!(!Filter::parse("numplayers >= maxplayers").unwrap().matches_lookup(&baseline));
+    assert!(
+        !Filter::parse("hostname = 'Other'")
+            .unwrap()
+            .matches_lookup(&baseline)
+    );
+    assert!(
+        !Filter::parse("numplayers >= maxplayers")
+            .unwrap()
+            .matches_lookup(&baseline)
+    );
 
     baseline.hostname = Some(FieldValue::Empty);
-    assert!(Filter::parse("hostname = ''").unwrap().matches_lookup(&baseline));
+    assert!(
+        Filter::parse("hostname = ''")
+            .unwrap()
+            .matches_lookup(&baseline)
+    );
 }

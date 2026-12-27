@@ -96,11 +96,9 @@ impl Connection {
     /// Poll socket readiness directly, without applying the `read` timeout.
     pub fn poll_read(&mut self, cx: &mut Context<'_>, bytes: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut buffer = ReadBuf::new(bytes);
-        match Pin::new(&mut self.stream).poll_read(cx, &mut buffer) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(buffer.filled().len())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
+        Pin::new(&mut self.stream)
+            .poll_read(cx, &mut buffer)
+            .map_ok(|()| buffer.filled().len())
     }
     pub fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.stream).poll_write(cx, bytes)
@@ -145,6 +143,23 @@ impl Connection {
             }
         }
         Ok(())
+    }
+    pub(crate) async fn write_all_within(&mut self, timeout: Duration, bytes: &[u8]) -> bool {
+        matches!(
+            tokio::time::timeout(timeout, self.write_all(bytes)).await,
+            Ok(Ok(()))
+        )
+    }
+    pub(crate) async fn write_all_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        bytes: &[u8],
+    ) -> bool {
+        tokio::time::Instant::now() < deadline
+            && matches!(
+                tokio::time::timeout_at(deadline, self.write_all(bytes)).await,
+                Ok(Ok(()))
+            )
     }
     pub async fn flush(&mut self) -> io::Result<()> {
         poll_fn(|cx| self.poll_flush(cx)).await

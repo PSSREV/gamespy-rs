@@ -175,3 +175,89 @@ fn bounds_request_strings_and_lists() {
         Err(QueryError::InvalidField("ownerids"))
     ));
 }
+
+#[test]
+fn parses_get_my_records_with_fields_and_rejects_foreign_controls() {
+    let xml = request(
+        "GetMyRecords",
+        "<fields><string>recordid</string><string>profile</string></fields>",
+    );
+    let parsed = parse_my_records(&xml).unwrap();
+    assert_eq!(parsed.game_id, 42);
+    assert_eq!(parsed.secret_key, "synthetic-secret");
+    assert_eq!(parsed.login_ticket, "synthetic-ticket");
+    assert_eq!(parsed.table_id, "scores");
+    assert_eq!(
+        parsed.fields,
+        Some(vec!["recordid".into(), "profile".into()])
+    );
+    assert_eq!(parsed.cache_flag, None);
+
+    assert!(matches!(
+        parse_my_records(&request("SearchForRecords", "")),
+        Err(QueryError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        parse_my_records(&request("GetMyRecords", "<max>5</max>")),
+        Err(QueryError::UnexpectedField)
+    ));
+    assert!(matches!(
+        parse_my_records(&request(
+            "GetMyRecords",
+            "<fields><string>a</string><string>a</string></fields>"
+        )),
+        Err(QueryError::DuplicateItem)
+    ));
+
+    // cacheFlag parsing ("0", "1", invalid), bare operation element, and error cases.
+    assert_eq!(
+        parse_my_records(&request("GetMyRecords", "<cacheFlag>0</cacheFlag>"))
+            .unwrap()
+            .cache_flag,
+        Some(false)
+    );
+    assert_eq!(
+        parse_my_records(&request("GetMyRecords", "<cacheFlag>1</cacheFlag>"))
+            .unwrap()
+            .cache_flag,
+        Some(true)
+    );
+    assert!(matches!(
+        parse_my_records(&request("GetMyRecords", "<cacheFlag>2</cacheFlag>")),
+        Err(QueryError::InvalidField("cacheFlag"))
+    ));
+    let bare = format!(
+        "<GetMyRecords xmlns='{NAMESPACE}'><gameid>42</gameid><secretKey>s</secretKey><loginTicket>t</loginTicket><tableid>Profiles</tableid></GetMyRecords>"
+    );
+    assert_eq!(parse_my_records(&bare).unwrap().table_id, "Profiles");
+    for (field, value) in [
+        ("gameid", "42"),
+        ("secretKey", "synthetic-secret"),
+        ("loginTicket", "synthetic-ticket"),
+        ("tableid", "scores"),
+    ] {
+        let missing =
+            request("GetMyRecords", "").replace(&format!("<{field}>{value}</{field}>"), "");
+        assert!(
+            matches!(parse_my_records(&missing), Err(QueryError::MissingField(name)) if name == field)
+        );
+    }
+    assert!(matches!(
+        parse_my_records(
+            &request("GetMyRecords", "").replace("<gameid>42</gameid>", "<gameid>-1</gameid>")
+        ),
+        Err(QueryError::InvalidField("gameid"))
+    ));
+    assert!(matches!(
+        parse_my_records(&request("GetMyRecords", "<tableid>dup</tableid>")),
+        Err(QueryError::DuplicateField)
+    ));
+    assert!(matches!(
+        parse_my_records(&request("GetMyRecords", "").replace(NAMESPACE, "urn:wrong")),
+        Err(QueryError::InvalidNamespace)
+    ));
+    assert!(matches!(
+        parse_my_records(&" ".repeat(MAX_QUERY_BYTES + 1)),
+        Err(QueryError::TooLarge)
+    ));
+}

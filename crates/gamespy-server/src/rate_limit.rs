@@ -100,24 +100,16 @@ impl IpRateLimiter {
             }
         }
 
-        match shard.entries.get_mut(&ip) {
-            Some(tat) if *tat > now => {
-                if tat.saturating_duration_since(now) > BURST_TOLERANCE {
-                    false
-                } else {
-                    *tat += EMISSION_INTERVAL;
-                    true
-                }
+        let tat = shard.entries.entry(ip).or_insert(now);
+        if *tat > now {
+            if tat.saturating_duration_since(now) > BURST_TOLERANCE {
+                return false;
             }
-            Some(tat) => {
-                *tat = now + EMISSION_INTERVAL;
-                true
-            }
-            None => {
-                shard.entries.insert(ip, now + EMISSION_INTERVAL);
-                true
-            }
+            *tat += EMISSION_INTERVAL;
+        } else {
+            *tat = now + EMISSION_INTERVAL;
         }
+        true
     }
 
     /// Wrap this limiter as a shared predicate for `gamespy-runtime` services.

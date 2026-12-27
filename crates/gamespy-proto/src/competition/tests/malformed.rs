@@ -43,7 +43,8 @@ fn duplicate_aliases_malformed_scalars_and_foreign_fields_are_refused() {
         assert!(parse_request(None, invalid.as_bytes()).is_err());
     }
     // Foreign-namespace or signed profileid inside certificate is ignored.
-    let foreign_pid = envelope("<certificate><profileid xmlns='urn:evil'>7</profileid></certificate>");
+    let foreign_pid =
+        envelope("<certificate><profileid xmlns='urn:evil'>7</profileid></certificate>");
     assert_eq!(
         parse_request(None, foreign_pid.as_bytes())
             .unwrap()

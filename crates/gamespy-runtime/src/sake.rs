@@ -30,7 +30,7 @@ pub async fn serve_connection(
     };
     observer.peer_event("sake", peer, "HTTP connection accepted");
     const IO_TIMEOUT: Duration = Duration::from_secs(20);
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(None);
     let mut buffered = Vec::new();
     let Ok(Some(raw)) = tokio::time::timeout(
         IO_TIMEOUT,
@@ -47,11 +47,10 @@ pub async fn serve_connection(
     };
     if sake_file::is_endpoint(&raw) {
         if let Some(reply) = backend.download(&raw, peer) {
-            let result = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&reply)).await;
             observer.peer_event(
                 "news",
                 peer,
-                if matches!(result, Ok(Ok(()))) {
+                if stream.write_all_within(IO_TIMEOUT, &reply).await {
                     "file response sent; delivery does not prove settings application"
                 } else {
                     "file response send failed"
@@ -73,10 +72,7 @@ pub async fn serve_connection(
         return;
     };
     let reply = http::soap_response(&body, false);
-    if !matches!(
-        tokio::time::timeout(IO_TIMEOUT, stream.write_all(&reply)).await,
-        Ok(Ok(()))
-    ) {
+    if !stream.write_all_within(IO_TIMEOUT, &reply).await {
         observer.peer_event("sake", peer, "reply send failed");
         return;
     }
@@ -86,24 +82,17 @@ pub async fn serve_connection(
 /// Describe a rejected request, including its supplied HTTP `Host` if parsed.
 /// This diagnostic neither validates nor resolves that name.
 pub fn non_storage_summary(raw: &[u8]) -> String {
-    let parsed = http::parse_raw_request(raw).ok();
-    match parsed {
-        Some(request) => {
-            let path = request.target.split('?').next().unwrap_or_default();
-            let action = request
-                .soap_action
-                .unwrap_or("none")
-                .split('?')
-                .next()
-                .unwrap_or_default();
-            format!(
-                "request is not a SAKE storage POST: method={:?} path={:?} host={:?} SOAPAction={:?}; body omitted, closing",
-                request.method, path, request.host, action
-            )
-        }
-        None => {
-            "request is not a SAKE storage POST and headers are unreadable; body omitted, closing"
-                .to_owned()
-        }
+    let Ok(request) = http::parse_raw_request(raw) else {
+        return "request is not a SAKE storage POST and headers are unreadable; body omitted, closing"
+            .to_owned();
+    };
+    fn before_query(value: &str) -> &str {
+        value.split('?').next().unwrap_or_default()
     }
+    let path = before_query(request.target);
+    let action = before_query(request.soap_action.unwrap_or("none"));
+    format!(
+        "request is not a SAKE storage POST: method={:?} path={:?} host={:?} SOAPAction={:?}; body omitted, closing",
+        request.method, path, request.host, action
+    )
 }

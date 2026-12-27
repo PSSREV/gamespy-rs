@@ -111,6 +111,83 @@ fn legacy_parser_extracts_fields_only_from_matched_method_element() {
     let AuthRequest::CertLogin(parsed) = parse_request(xml).unwrap() else {
         panic!("expected cert login");
     };
+    assert_eq!(parsed.dialect, AuthDialect::Standard);
     assert_eq!(parsed.game_id, None);
     assert_eq!(parsed.version, None);
+}
+
+#[test]
+fn legacy_parser_and_builders_support_with_game_id_while_preserving_standard_bytes() {
+    let cert_xml = CERT_LOGIN.replace("LoginPs3Cert", "LoginPs3CertWithGameId");
+    let AuthRequest::CertLogin(cert_req) = parse_request(&cert_xml).unwrap() else {
+        panic!("expected cert login");
+    };
+    assert_eq!(cert_req.dialect, AuthDialect::WithGameId);
+    assert_eq!(cert_req.game_id, Some(2569));
+
+    let remote_xml = REMOTE_AUTH
+        .replace("LoginRemoteAuth", "LoginRemoteAuthWithGameId")
+        .replace(
+            "<ns1:version>1</ns1:version>",
+            "<ns1:version>1</ns1:version><ns1:gameid>5692</ns1:gameid>",
+        );
+    let AuthRequest::RemoteAuth(remote_req) = parse_request(&remote_xml).unwrap() else {
+        panic!("expected remote auth");
+    };
+    assert_eq!(remote_req.dialect, AuthDialect::WithGameId);
+    assert_eq!(remote_req.game_id, Some(5692));
+    assert_eq!(remote_req.auth_token.as_deref(), Some("token-value"));
+
+    let answer = CertLoginResponse {
+        auth_token: "aabb".into(),
+        partner_challenge: "ccdd".into(),
+    };
+    assert_eq!(
+        build_cert_login_response(&answer),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
+         <LoginPs3CertResult xmlns=\"http://gamespy.net/AuthService/\">\
+         <responseCode>0</responseCode><authToken>aabb</authToken><partnerChallenge>ccdd</partnerChallenge>\
+         </LoginPs3CertResult></Body></Envelope>"
+    );
+    assert_eq!(
+        build_cert_login_response_for(AuthDialect::WithGameId, &answer),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
+         <LoginPs3CertWithGameIdResult xmlns=\"http://gamespy.net/AuthService/\">\
+         <responseCode>0</responseCode><authToken>aabb</authToken><partnerChallenge>ccdd</partnerChallenge>\
+         </LoginPs3CertWithGameIdResult></Body></Envelope>"
+    );
+    assert_eq!(
+        build_cert_login_error(response_code::SERVER_ERROR),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
+         <LoginPs3CertResult xmlns=\"http://gamespy.net/AuthService/\">\
+         <responseCode>1</responseCode>\
+         </LoginPs3CertResult></Body></Envelope>"
+    );
+    assert_eq!(
+        build_cert_login_error_for(AuthDialect::WithGameId, response_code::SERVER_ERROR),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
+         <LoginPs3CertWithGameIdResult xmlns=\"http://gamespy.net/AuthService/\">\
+         <responseCode>1</responseCode>\
+         </LoginPs3CertWithGameIdResult></Body></Envelope>"
+    );
+    assert_eq!(
+        build_remote_auth_error(response_code::SERVER_ERROR),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
+         <LoginRemoteAuthResult xmlns=\"http://gamespy.net/AuthService/\">\
+         <responseCode>1</responseCode>\
+         </LoginRemoteAuthResult></Body></Envelope>"
+    );
+    assert_eq!(
+        build_remote_auth_error_for(AuthDialect::WithGameId, response_code::SERVER_ERROR),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
+         <LoginRemoteAuthWithGameIdResult xmlns=\"http://gamespy.net/AuthService/\">\
+         <responseCode>1</responseCode>\
+         </LoginRemoteAuthWithGameIdResult></Body></Envelope>"
+    );
 }

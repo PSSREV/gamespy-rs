@@ -1,7 +1,17 @@
 use super::LoginCertificate;
-use crate::xml::{decode_hex_vec, is_container, scalar_text};
+use crate::wire::parse_ascii_digits;
+use crate::xml::{
+    ChildError, collect_children, decode_hex_fixed, decode_hex_vec, is_container, scalar_text,
+};
+
+fn is_printable_ascii(value: &str) -> bool {
+    value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
 
 pub const MAX_CERTIFICATE_XML_BYTES: usize = 8192;
+/// Maximum byte length of the optional unsigned `<timestamp>` certificate
+/// element (matches the SDK bounded string reader's 64-character limit).
+pub const MAX_TIMESTAMP_LEN: usize = 64;
 
 /// Field names only: errors never contain credentials or XML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +54,7 @@ impl LoginCertificate {
             (&self.unique_nick, "uniquenick", 20),
             (&self.cdkey_hash, "cdkeyhash", 32),
         ] {
-            if value.len() > max || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            if value.len() > max || !is_printable_ascii(value) {
                 return Err(CertificateError::InvalidField(name));
             }
             bytes.extend_from_slice(value.as_bytes());
@@ -65,15 +75,11 @@ impl LoginCertificate {
     }
 
     pub fn signature_bytes(&self) -> Result<[u8; 128], CertificateError> {
-        decode_hex(&self.signature, "signature", 128)?
-            .try_into()
-            .map_err(|_| CertificateError::InvalidField("signature"))
+        decode_hex_fixed(&self.signature).ok_or(CertificateError::InvalidField("signature"))
     }
 
     pub fn server_data_bytes(&self) -> Result<[u8; 128], CertificateError> {
-        decode_hex(&self.server_data, "serverdata", 128)?
-            .try_into()
-            .map_err(|_| CertificateError::InvalidField("serverdata"))
+        decode_hex_fixed(&self.server_data).ok_or(CertificateError::InvalidField("serverdata"))
     }
 }
 
@@ -112,7 +118,7 @@ pub fn parse_certificate(xml: &str) -> Result<LoginCertificate, CertificateError
     if !is_container(cert) {
         return Err(CertificateError::MalformedXml);
     }
-    const FIELDS: [&str; 14] = [
+    const FIELDS: [&str; 15] = [
         "length",
         "version",
         "partnercode",
@@ -127,51 +133,53 @@ pub fn parse_certificate(xml: &str) -> Result<LoginCertificate, CertificateError
         "peerkeyexponent",
         "serverdata",
         "signature",
+        "timestamp",
     ];
-    let mut seen = std::collections::HashSet::new();
-    for field in cert.children().filter(|n| n.is_element()) {
-        if field.tag_name().namespace() != cert.tag_name().namespace() {
-            return Err(CertificateError::InvalidNamespace);
-        }
-        if !FIELDS.contains(&field.tag_name().name()) {
-            return Err(CertificateError::UnexpectedField);
-        }
-        if !seen.insert(field.tag_name().name()) {
-            return Err(CertificateError::DuplicateField);
-        }
-    }
-    let field = |name: &'static str| -> Result<String, CertificateError> {
-        let node = cert
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == name)
-            .ok_or(CertificateError::MissingField(name))?;
+    let slots = collect_children::<15>(cert, cert.tag_name().namespace(), &FIELDS).map_err(
+        |e| match e {
+            ChildError::InvalidNamespace => CertificateError::InvalidNamespace,
+            ChildError::UnexpectedField => CertificateError::UnexpectedField,
+            ChildError::DuplicateField => CertificateError::DuplicateField,
+        },
+    )?;
+    let field = |index: usize| -> Result<String, CertificateError> {
+        let name = FIELDS[index];
+        let node = slots[index].ok_or(CertificateError::MissingField(name))?;
         scalar_text(node)
             .map(str::to_owned)
             .ok_or(CertificateError::InvalidField(name))
     };
-    let int = |name| -> Result<u32, CertificateError> {
-        let s = field(name)?;
-        let s = s.trim();
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(CertificateError::InvalidField(name));
-        }
-        s.parse().map_err(|_| CertificateError::InvalidField(name))
+    let int = |index: usize| -> Result<u32, CertificateError> {
+        let name = FIELDS[index];
+        let node = slots[index].ok_or(CertificateError::MissingField(name))?;
+        let s = scalar_text(node).ok_or(CertificateError::InvalidField(name))?;
+        parse_ascii_digits(s.trim()).ok_or(CertificateError::InvalidField(name))
     };
+    let timestamp = slots[14]
+        .map(|node| {
+            let value = scalar_text(node).ok_or(CertificateError::InvalidField("timestamp"))?;
+            if value.len() > MAX_TIMESTAMP_LEN || !is_printable_ascii(value) {
+                return Err(CertificateError::InvalidField("timestamp"));
+            }
+            Ok(value.to_owned())
+        })
+        .transpose()?;
     let cert = LoginCertificate {
-        length: int("length")?,
-        version: int("version")?,
-        partner_code: int("partnercode")?,
-        namespace_id: int("namespaceid")?,
-        user_id: int("userid")?,
-        profile_id: int("profileid")?,
-        expire_time: int("expiretime")?,
-        profile_nick: field("profilenick")?,
-        unique_nick: field("uniquenick")?,
-        cdkey_hash: field("cdkeyhash")?,
-        peer_key_modulus: field("peerkeymodulus")?,
-        peer_key_exponent: field("peerkeyexponent")?,
-        server_data: field("serverdata")?,
-        signature: field("signature")?,
+        length: int(0)?,
+        version: int(1)?,
+        partner_code: int(2)?,
+        namespace_id: int(3)?,
+        user_id: int(4)?,
+        profile_id: int(5)?,
+        expire_time: int(6)?,
+        profile_nick: field(7)?,
+        unique_nick: field(8)?,
+        cdkey_hash: field(9)?,
+        peer_key_modulus: field(10)?,
+        peer_key_exponent: field(11)?,
+        server_data: field(12)?,
+        signature: field(13)?,
+        timestamp,
     };
     cert.transcript()?;
     cert.signature_bytes()?;

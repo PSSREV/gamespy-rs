@@ -897,10 +897,7 @@ struct LifecycleHarness {
 }
 
 impl LifecycleHarness {
-    fn spawn(
-        timing: Option<SessionTiming>,
-        limiter: Option<crate::net::IpLimiter>,
-    ) -> Self {
+    fn spawn(timing: Option<SessionTiming>, limiter: Option<crate::net::IpLimiter>) -> Self {
         let (server, client) = pair();
         let state = Arc::new(LifecycleState::default());
         let backend = Arc::new(LifecycleBackend {
@@ -1013,7 +1010,10 @@ async fn passive_session_never_probes_echoes_client_ka_and_resets_idle_on_any_va
 
     fx.client.write_all(b"\\logout\\\\final\\").await.unwrap();
     fx.task.await.unwrap();
-    assert_eq!(*fx.state.ended.lock().unwrap(), Some(SessionEndReason::Logout));
+    assert_eq!(
+        *fx.state.ended.lock().unwrap(),
+        Some(SessionEndReason::Logout)
+    );
     assert_eq!(fx.state.activities.load(Ordering::SeqCst), 5);
 }
 
@@ -1110,12 +1110,19 @@ async fn phase1_absolute_login_timeout_closes_unfinished_login() {
         }),
         None,
     );
-    assert!(client_message(&mut fx.client).await.starts_with("\\lc\\1\\"));
+    assert!(
+        client_message(&mut fx.client)
+            .await
+            .starts_with("\\lc\\1\\")
+    );
     fx.client
         .write_all(gp::keepalive_message().as_bytes())
         .await
         .unwrap();
-    assert_eq!(client_message(&mut fx.client).await, gp::keepalive_message());
+    assert_eq!(
+        client_message(&mut fx.client).await,
+        gp::keepalive_message()
+    );
 
     let mut remaining = String::new();
     tokio::time::timeout(
@@ -1145,7 +1152,10 @@ async fn ip_limiter_closes_over_limit_gp_session_with_rate_limited_reason() {
         .write_all(gp::keepalive_message().as_bytes())
         .await
         .unwrap();
-    assert_eq!(client_message(&mut fx.client).await, gp::keepalive_message());
+    assert_eq!(
+        client_message(&mut fx.client).await,
+        gp::keepalive_message()
+    );
 
     fx.client
         .write_all(gp::keepalive_message().as_bytes())
@@ -1436,11 +1446,7 @@ async fn scope_revocation_revokes_delivered_ticket_without_detaching_or_sliding_
         .unwrap();
     let reply = client_message(&mut client).await;
     let fields: Vec<_> = reply.split('\\').collect();
-    let ticket_val = fields
-        .windows(2)
-        .find(|pair| pair[0] == "lt")
-        .unwrap()[1]
-        .to_owned();
+    let ticket_val = fields.windows(2).find(|pair| pair[0] == "lt").unwrap()[1].to_owned();
     assert!(backend.auth.resolve_login_ticket(&ticket_val, 1).is_ok());
 
     // Wait over half the auth_token TTL before revoking the route scope.
@@ -1455,11 +1461,7 @@ async fn scope_revocation_revokes_delivered_ticket_without_detaching_or_sliding_
     );
     assert_eq!(backend.auth.live_tickets(), 0);
     assert_eq!(
-        backend
-            .auth
-            .profile_history(1, 7)
-            .unwrap()
-            .last_end_reason,
+        backend.auth.profile_history(1, 7).unwrap().last_end_reason,
         Some(SessionEndReason::Revoked)
     );
 
@@ -1510,21 +1512,147 @@ async fn scope_revocation_revokes_delivered_ticket_without_detaching_or_sliding_
         .unwrap();
     let reply2 = client_message(&mut client2).await;
     let fields2: Vec<_> = reply2.split('\\').collect();
-    let ticket2_val = fields2
-        .windows(2)
-        .find(|pair| pair[0] == "lt")
-        .unwrap()[1]
-        .to_owned();
+    let ticket2_val = fields2.windows(2).find(|pair| pair[0] == "lt").unwrap()[1].to_owned();
     client2.write_all(b"\\logout\\\\final\\").await.unwrap();
     assert_eq!(task2.await.unwrap(), Ok(()));
     assert!(backend.auth.resolve_login_ticket(&ticket2_val, 1).is_ok());
     assert_eq!(
-        backend
-            .auth
-            .profile_history(1, 8)
-            .unwrap()
-            .last_end_reason,
+        backend.auth.profile_history(1, 8).unwrap().last_end_reason,
         Some(SessionEndReason::Logout)
     );
     owner2.close().await;
+}
+
+#[tokio::test]
+async fn post_login_updatepro_status_and_updateui_are_accepted_and_validate_sesskey() {
+    let (server, mut client) = pair();
+    let backend = Arc::new(ScopedBackend {
+        tickets: Arc::new(AtomicU32::new(0)),
+        lookup: Arc::new(tokio::sync::Notify::new()),
+    });
+    let mut session = Session::new(
+        server,
+        vec![Route {
+            config: Config {
+                game_name: "title".into(),
+                game_id: 1,
+            },
+            backend,
+            scope: None,
+        }],
+    );
+    let task = tokio::spawn(async move {
+        let result = session.run().await;
+        session.close().await.unwrap();
+        result
+    });
+
+    let _challenge = client_message(&mut client).await;
+    let response = gp::expected_client_response(
+        "challenge",
+        "token",
+        &"07".repeat(SERVER_CHALLENGE_BYTES),
+        "client",
+    );
+    client
+        .write_all(
+            format!(
+                "\\login\\\\challenge\\client\\authtoken\\token\\response\\{response}\\gamename\\title\\final\\"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let login = client_message(&mut client).await;
+    let fields: Vec<_> = login.split('\\').collect();
+    let key: u32 = fields.windows(2).find(|pair| pair[0] == "sesskey").unwrap()[1]
+        .parse()
+        .unwrap();
+    let wrong_key = key.wrapping_add(1).max(1);
+
+    // Valid fire-and-forget updates (including `\status\` without `sesskey`) produce
+    // no reply and keep the session alive.
+    client
+        .write_all(
+            format!(
+                "\\updatepro\\\\sesskey\\{key}\\publicmask\\0\\partnerid\\33\\final\\\
+                 \\status\\2\\sesskey\\{key}\\statstring\\Playing\\locstring\\fxtrt\\final\\\
+                 \\status\\1\\statstring\\Online\\final\\\
+                 \\updateui\\\\sesskey\\{key}\\nick\\Tester\\final\\\
+                 \\ka\\\\final\\"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client_message(&mut client).await, "\\ka\\\\final\\");
+
+    // Wrong session key on updatepro, status, and updateui gets non-fatal GP_BAD_SESSKEY (3)
+    // without closing the session.
+    for frame in [
+        format!("\\updatepro\\\\sesskey\\{wrong_key}\\publicmask\\0\\final\\"),
+        format!("\\status\\2\\sesskey\\{wrong_key}\\statstring\\Playing\\final\\"),
+        format!("\\updateui\\\\sesskey\\{wrong_key}\\nick\\Tester\\final\\"),
+    ] {
+        client.write_all(frame.as_bytes()).await.unwrap();
+        let err = client_message(&mut client).await;
+        assert!(err.starts_with("\\error\\\\err\\3\\errmsg\\"), "{err}");
+        assert!(!err.contains("\\fatal\\"), "{err}");
+    }
+
+    // Malformed command closes the session cleanly with ProtocolError.
+    client
+        .write_all(b"\\updatepro\\\\publicmask\\0\\final\\")
+        .await
+        .unwrap();
+    assert_eq!(task.await.unwrap(), Ok(()));
+    assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+
+    // Malformed `\status\` and `\updateui\` likewise close their sessions cleanly.
+    for bad_frame in [
+        b"\\status\\notanint\\final\\".as_slice(),
+        b"\\updateui\\\\nick\\Tester\\final\\".as_slice(),
+    ] {
+        let (server, mut client) = pair();
+        let backend = Arc::new(ScopedBackend {
+            tickets: Arc::new(AtomicU32::new(0)),
+            lookup: Arc::new(tokio::sync::Notify::new()),
+        });
+        let mut session = Session::new(
+            server,
+            vec![Route {
+                config: Config {
+                    game_name: "title".into(),
+                    game_id: 1,
+                },
+                backend,
+                scope: None,
+            }],
+        );
+        let task = tokio::spawn(async move {
+            let result = session.run().await;
+            session.close().await.unwrap();
+            result
+        });
+        let _challenge = client_message(&mut client).await;
+        let response = gp::expected_client_response(
+            "challenge",
+            "token",
+            &"07".repeat(SERVER_CHALLENGE_BYTES),
+            "client",
+        );
+        client
+            .write_all(
+                format!(
+                    "\\login\\\\challenge\\client\\authtoken\\token\\response\\{response}\\gamename\\title\\final\\"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let _login = client_message(&mut client).await;
+        client.write_all(bad_frame).await.unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+    }
 }

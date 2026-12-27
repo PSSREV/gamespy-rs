@@ -14,7 +14,7 @@ pub(super) fn session(message: &str) -> String {
     let command = gp::command_of(message);
     let parsed = command.is_ok();
     let disposition = match command {
-        Ok("getprofile" | "ka" | "logout") => "handled",
+        Ok("getprofile" | "ka" | "logout" | "updatepro" | "status" | "updateui") => "handled",
         Ok(_) => "ignored",
         Err(_) => "unparsed",
     };
@@ -25,16 +25,22 @@ pub(super) fn session(message: &str) -> String {
 }
 
 fn structure(message: &str, prefix: &str) -> String {
+    let (mut delimiters, mut nul, mut cr, mut lf, mut non_ascii) = (0usize, 0, 0, 0, 0);
+    for byte in message.bytes() {
+        match byte {
+            b'\\' => delimiters += 1,
+            0 => nul += 1,
+            b'\r' => cr += 1,
+            b'\n' => lf += 1,
+            b if !b.is_ascii() => non_ascii += 1,
+            _ => {}
+        }
+    }
     let mut trace = format!(
-        "{prefix} bytes={} leading_delimiter={} terminator={} delimiters={} nul={} cr={} lf={} non_ascii={}",
+        "{prefix} bytes={} leading_delimiter={} terminator={} delimiters={delimiters} nul={nul} cr={cr} lf={lf} non_ascii={non_ascii}",
         message.len(),
         message.starts_with('\\'),
         message.ends_with("\\final\\"),
-        message.bytes().filter(|b| *b == b'\\').count(),
-        message.bytes().filter(|b| *b == 0).count(),
-        message.bytes().filter(|b| *b == b'\r').count(),
-        message.bytes().filter(|b| *b == b'\n').count(),
-        message.bytes().filter(|b| !b.is_ascii()).count(),
     );
     // Only inspect bounded messages. Field names below are static literals;
     // a malformed split must never cause a credential to be printed as a key.
@@ -42,13 +48,46 @@ fn structure(message: &str, prefix: &str) -> String {
         return trace;
     }
     const COMMANDS: &[&str] = &[
-        "login", "ka", "logout", "status", "getprofile", "bm", "addbuddy", "authadd", "delbuddy",
-        "getbuddy", "updatepro", "newprofile", "pinvite",
+        "login",
+        "ka",
+        "logout",
+        "status",
+        "getprofile",
+        "bm",
+        "addbuddy",
+        "authadd",
+        "delbuddy",
+        "getbuddy",
+        "updatepro",
+        "updateui",
+        "newprofile",
+        "pinvite",
     ];
     const FIELDS: &[&str] = &[
-        "challenge", "authtoken", "response", "partnerid", "productid", "namespaceid",
-        "sdkrevision", "quiet", "port", "gamename", "user", "uniquenick", "id", "sesskey",
-        "profileid", "status", "statstring", "locstring", "to", "from", "msg", "reason", "sig",
+        "challenge",
+        "authtoken",
+        "response",
+        "partnerid",
+        "productid",
+        "namespaceid",
+        "sdkrevision",
+        "quiet",
+        "port",
+        "gamename",
+        "user",
+        "uniquenick",
+        "id",
+        "sesskey",
+        "profileid",
+        "publicmask",
+        "status",
+        "statstring",
+        "locstring",
+        "to",
+        "from",
+        "msg",
+        "reason",
+        "sig",
     ];
     let body = message.strip_suffix("\\final\\").unwrap_or(message);
     let mut parts = body.strip_prefix('\\').unwrap_or(body).split('\\');

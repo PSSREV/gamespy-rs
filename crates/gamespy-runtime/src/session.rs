@@ -110,11 +110,11 @@ pub struct SupersedeReport {
 }
 
 impl SupersedeReport {
-    fn empty(logins_in_window: u32) -> Self {
+    fn empty() -> Self {
         Self {
             superseded_count: 0,
             superseded_auth_tokens: Vec::new(),
-            logins_in_window,
+            logins_in_window: 0,
             since_last_login: None,
         }
     }
@@ -161,13 +161,7 @@ impl DetachedPolicy {
     /// Build a sliding idle policy capped at `max(idle_ttl, MAX_DETACHED_LIFETIME)`.
     /// Returns `None` for a zero `idle_ttl` (standard GP-connection-bound lifetime).
     pub fn sliding(idle_ttl: Duration) -> Option<Self> {
-        if idle_ttl.is_zero() {
-            return None;
-        }
-        Some(Self {
-            idle_ttl,
-            max_lifetime: idle_ttl.max(MAX_DETACHED_LIFETIME),
-        })
+        Self::with_max_lifetime(idle_ttl, MAX_DETACHED_LIFETIME)
     }
 
     /// Build a policy with explicit `idle_ttl` and `max_lifetime` (clamped to at
@@ -311,6 +305,15 @@ impl<A> State<A> {
     fn prune_profile_history(&mut self, now: Instant) {
         self.profile_history
             .retain(|_, history| history.is_recent(now));
+    }
+
+    fn close_and_drain(&mut self) -> (HashMap<String, Entry<A>>, HashMap<String, TicketEntry<A>>) {
+        self.closed = true;
+        self.profile_history.clear();
+        (
+            std::mem::take(&mut self.tokens),
+            std::mem::take(&mut self.tickets),
+        )
     }
 }
 
@@ -472,6 +475,14 @@ struct TicketEntry<A> {
     identity: Arc<TicketState>,
 }
 
+impl<A> TicketEntry<A> {
+    fn matches_preauth(&self, auth_token: &str, peer: IpAddr, now: Instant) -> bool {
+        self.auth_token.as_deref() == Some(auth_token)
+            && self.peer == Some(peer)
+            && !self.identity.is_expired(now)
+    }
+}
+
 struct TicketHandle<'a, A: Account, R: Random> {
     authority: &'a TokenAuthority<A, R>,
     value: String,
@@ -482,19 +493,23 @@ struct TicketHandle<'a, A: Account, R: Random> {
 }
 
 impl<A: Account, R: Random> TicketHandle<'_, A, R> {
+    fn current_entry<'b>(&self, state: &'b State<A>) -> Option<&'b TicketEntry<A>> {
+        state
+            .tickets
+            .get(&self.value)
+            .filter(|entry| std::ptr::eq(self.identity.as_ptr(), Arc::as_ptr(&entry.identity)))
+    }
+
     fn deliver_and_supersede(&self) -> SupersedeReport {
         let now = Instant::now();
         let (expired_tickets, superseded_entries, removed_tokens, report) = {
-            let mut state = self.authority.lock();
+            let mut guard = self.authority.lock();
+            let state = &mut *guard;
             if state.closed {
-                return SupersedeReport::empty(0);
+                return SupersedeReport::empty();
             }
-            let Some(current) = state
-                .tickets
-                .get(&self.value)
-                .filter(|entry| self.identity.ptr_eq(&Arc::downgrade(&entry.identity)))
-            else {
-                return SupersedeReport::empty(0);
+            let Some(current) = self.current_entry(state) else {
+                return SupersedeReport::empty();
             };
             debug_assert!(
                 !current.identity.is_delivered(),
@@ -509,7 +524,7 @@ impl<A: Account, R: Random> TicketHandle<'_, A, R> {
             }
 
             // Prune expired detached tickets first so they are never counted as superseded.
-            let expired_tickets = self.authority.remove_expired_tickets(&mut state, now);
+            let expired_tickets = self.authority.remove_expired_tickets(state, now);
             let superseded_entries: Vec<TicketEntry<A>> = state
                 .tickets
                 .extract_if(|key, entry| {
@@ -521,45 +536,41 @@ impl<A: Account, R: Random> TicketHandle<'_, A, R> {
                 .map(|(_, entry)| entry)
                 .collect();
 
+            let is_referenced = |tickets: &HashMap<String, TicketEntry<A>>, token: &str| {
+                tickets
+                    .values()
+                    .any(|other| other.auth_token.as_deref() == Some(token))
+            };
             let mut old_tokens: Vec<String> = Vec::new();
+            let mut push_unique = |token: &str| {
+                if !old_tokens.iter().any(|seen| seen == token) {
+                    old_tokens.push(token.to_owned());
+                }
+            };
             for old in &superseded_entries {
                 if let Some(old_token) = old.auth_token.as_deref()
                     && new_auth_token.as_deref() != Some(old_token)
-                    && !state
-                        .tickets
-                        .values()
-                        .any(|other| other.auth_token.as_deref() == Some(old_token))
-                    && !old_tokens.iter().any(|seen| seen == old_token)
+                    && !is_referenced(&state.tickets, old_token)
                 {
-                    old_tokens.push(old_token.to_owned());
+                    push_unique(old_token);
                 }
             }
             // Also purge any older distinct auth_token(s) left in memory for this
             // `(game_id, profile_id)` (for example, after a prior GP logout) once
             // a login with a different `auth_token` succeeds.
+            let mut removed_tokens = Vec::new();
             if let Some(current_token) = new_auth_token.as_deref() {
-                let stale_profile_tokens: Vec<String> = state
-                    .tokens
-                    .iter()
-                    .filter(|(key, entry)| {
-                        key.as_str() != current_token
-                            && entry.record.game_id == self.game_id
-                            && entry.profile_id == self.profile_id
-                            && !state
-                                .tickets
-                                .values()
-                                .any(|other| other.auth_token.as_deref() == Some(key.as_str()))
-                    })
-                    .map(|(key, _)| key.clone())
-                    .collect();
-                for stale in stale_profile_tokens {
-                    if !old_tokens.iter().any(|seen| seen == &stale) {
-                        old_tokens.push(stale);
-                    }
+                let tickets = &state.tickets;
+                for (stale, entry) in state.tokens.extract_if(|key, entry| {
+                    key.as_str() != current_token
+                        && entry.record.game_id == self.game_id
+                        && entry.profile_id == self.profile_id
+                        && !is_referenced(tickets, key)
+                }) {
+                    push_unique(&stale);
+                    removed_tokens.push(entry);
                 }
             }
-
-            let mut removed_tokens = Vec::new();
             for old_token in &old_tokens {
                 if let Some(entry) = state.tokens.remove(old_token) {
                     removed_tokens.push(entry);
@@ -595,15 +606,10 @@ impl<A: Account, R: Random> TicketHandle<'_, A, R> {
         // Affect only this exact issuance, even if a key has been reused.
         let removed_ticket = {
             let mut state = self.authority.lock();
-            if state
-                .tickets
-                .get(&self.value)
-                .is_some_and(|entry| self.identity.ptr_eq(&Arc::downgrade(&entry.identity)))
-            {
-                state.tickets.remove(&self.value)
-            } else {
-                None
-            }
+            self.current_entry(&state)
+                .is_some()
+                .then(|| state.tickets.remove(&self.value))
+                .flatten()
         };
         drop(removed_ticket);
     }
@@ -613,42 +619,38 @@ impl<A: Account, R: Random> TicketHandle<'_, A, R> {
         // Affect only this exact issuance, even if a key has been reused.
         let (removed_ticket, is_detached) = {
             let mut state = self.authority.lock();
-            if state
-                .tickets
-                .get(&self.value)
-                .is_some_and(|entry| self.identity.ptr_eq(&Arc::downgrade(&entry.identity)))
+            let Some(entry) = self.current_entry(&state) else {
+                return false;
+            };
+            let entry_identity = entry.identity.clone();
+            let auth_token = entry.auth_token.clone();
+            state.record_profile_end(self.game_id, self.profile_id, now, reason);
+            // Preserve `auth_token` across GP logout / disconnect / idle timeout
+            // and slide its 24-hour inactivity window if still unexpired.
+            if matches!(
+                reason,
+                SessionEndReason::Logout
+                    | SessionEndReason::PeerClosed
+                    | SessionEndReason::IdleTimeout
+            ) && let Some(auth_token) = auth_token.as_deref()
             {
-                let entry_identity = state.tickets[&self.value].identity.clone();
-                let auth_token = state.tickets[&self.value].auth_token.clone();
-                state.record_profile_end(self.game_id, self.profile_id, now, reason);
-                // Preserve `auth_token` across GP logout / disconnect / idle timeout
-                // and slide its 24-hour inactivity window if still unexpired.
-                if matches!(
-                    reason,
-                    SessionEndReason::Logout
-                        | SessionEndReason::PeerClosed
-                        | SessionEndReason::IdleTimeout
-                ) && let Some(auth_token) = auth_token.as_deref()
-                {
-                    state.touch_token(auth_token, self.authority.ttl, now);
+                state.touch_token(auth_token, self.authority.ttl, now);
+            }
+            let detached_policy = detached.filter(|p| !p.idle_ttl.is_zero() && !state.closed);
+            let keep_detached = match (reason, detached_policy) {
+                (SessionEndReason::Logout | SessionEndReason::PeerClosed, Some(policy)) => {
+                    entry_identity.detach(policy, now);
+                    true
                 }
-                let detached_policy = detached.filter(|p| !p.idle_ttl.is_zero() && !state.closed);
-                match (reason, detached_policy) {
-                    (SessionEndReason::Logout | SessionEndReason::PeerClosed, Some(policy)) => {
-                        entry_identity.detach(policy, now);
-                        (None, true)
-                    }
-                    (SessionEndReason::IdleTimeout, Some(policy)) => {
-                        if entry_identity.detach_from_last_activity(policy, now) {
-                            (None, true)
-                        } else {
-                            (state.tickets.remove(&self.value), false)
-                        }
-                    }
-                    _ => (state.tickets.remove(&self.value), false),
+                (SessionEndReason::IdleTimeout, Some(policy)) => {
+                    entry_identity.detach_from_last_activity(policy, now)
                 }
+                _ => false,
+            };
+            if keep_detached {
+                (None, true)
             } else {
-                (None, false)
+                (state.tickets.remove(&self.value), false)
             }
         };
         drop(removed_ticket);
@@ -685,27 +687,23 @@ pub struct DeliveredTicket<'a, A: Account, R: Random> {
 pub struct TicketLiveness(Weak<TicketState>);
 
 impl TicketLiveness {
+    fn live_state(&self) -> Option<Arc<TicketState>> {
+        self.0
+            .upgrade()
+            .filter(|state| crate::lifecycle::is_active_opt(state.scope.as_ref()))
+    }
+
     pub fn active(&self) -> bool {
-        let Some(state) = self.0.upgrade() else {
-            return false;
-        };
-        if state.scope.as_ref().is_some_and(|scope| !scope.is_active()) {
-            return false;
-        }
-        !state.is_expired(Instant::now())
+        self.live_state()
+            .is_some_and(|state| !state.is_expired(Instant::now()))
     }
 
     /// Slide a detached ticket's idle deadline forward on authenticated use and
     /// update activity metrics. Returns `false` if the ticket has been revoked,
     /// closed, or expired.
     pub fn refresh(&self) -> bool {
-        let Some(state) = self.0.upgrade() else {
-            return false;
-        };
-        if state.scope.as_ref().is_some_and(|scope| !scope.is_active()) {
-            return false;
-        }
-        state.refresh(Instant::now())
+        self.live_state()
+            .is_some_and(|state| state.refresh(Instant::now()))
     }
 
     /// True if both handles refer to the same issued GP login ticket.
@@ -744,7 +742,12 @@ impl<'a, A: Account, R: Random> LoginTicket<'a, A, R> {
             .take()
             .expect("LoginTicket handle present until consumed or dropped");
         let report = handle.deliver_and_supersede();
-        (DeliveredTicket { inner: Some(handle) }, report)
+        (
+            DeliveredTicket {
+                inner: Some(handle),
+            },
+            report,
+        )
     }
 }
 
@@ -890,15 +893,7 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
     /// Previously returned account records are ordinary snapshots, not proof
     /// of continued permission to use a registration's resources.
     pub fn close(&self) {
-        let removed = {
-            let mut state = self.lock();
-            state.closed = true;
-            state.profile_history.clear();
-            (
-                std::mem::take(&mut state.tokens),
-                std::mem::take(&mut state.tickets),
-            )
-        };
+        let removed = self.lock().close_and_drain();
         // Account destructors, like RNG and account callbacks, run unlocked.
         drop(removed);
     }
@@ -940,6 +935,17 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
         )
     }
 
+    fn with_pruned_tickets<T>(&self, now: Instant, f: impl FnOnce(&mut State<A>) -> T) -> T {
+        let (expired, result) = {
+            let mut state = self.lock();
+            let expired = self.remove_expired_tickets(&mut state, now);
+            let result = f(&mut state);
+            (expired, result)
+        };
+        drop(expired);
+        result
+    }
+
     /// Whether this authority currently holds a live GP login ticket (connected
     /// or within its detached idle TTL) bound to `(auth_token, peer)`.
     ///
@@ -949,21 +955,13 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
     pub fn has_live_preauth_ticket(&self, auth_token: &str, peer: IpAddr) -> bool {
         let peer = crate::net::canonical_ip(peer);
         let now = Instant::now();
-        let (expired, live) = {
-            let mut state = self.lock();
-            if state.closed {
-                return false;
-            }
-            let expired = self.remove_expired_tickets(&mut state, now);
-            let live = state.tickets.values().any(|entry| {
-                entry.auth_token.as_deref() == Some(auth_token)
-                    && entry.peer == Some(peer)
-                    && !entry.identity.is_expired(now)
-            });
-            (expired, live)
-        };
-        drop(expired);
-        live
+        self.with_pruned_tickets(now, |state| {
+            !state.closed
+                && state
+                    .tickets
+                    .values()
+                    .any(|entry| entry.matches_preauth(auth_token, peer, now))
+        })
     }
 
     /// Slide the detached idle deadline of a live GP login ticket bound to
@@ -973,24 +971,21 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
     pub fn refresh_preauth_ticket(&self, auth_token: &str, peer: IpAddr) -> bool {
         let peer = crate::net::canonical_ip(peer);
         let now = Instant::now();
-        let (expired, refreshed) = {
-            let mut state = self.lock();
+        self.with_pruned_tickets(now, |state| {
             if state.closed {
                 return false;
             }
-            let expired = self.remove_expired_tickets(&mut state, now);
             let mut chosen: Option<&TicketEntry<A>> = None;
-            for entry in state.tickets.values() {
-                if entry.auth_token.as_deref() == Some(auth_token)
-                    && entry.peer == Some(peer)
-                    && !entry.identity.is_expired(now)
-                {
-                    let delivered = entry.identity.is_delivered();
-                    if chosen.is_none() || delivered {
-                        chosen = Some(entry);
-                        if delivered {
-                            break;
-                        }
+            for entry in state
+                .tickets
+                .values()
+                .filter(|entry| entry.matches_preauth(auth_token, peer, now))
+            {
+                let delivered = entry.identity.is_delivered();
+                if chosen.is_none() || delivered {
+                    chosen = Some(entry);
+                    if delivered {
+                        break;
                     }
                 }
             }
@@ -998,10 +993,8 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
             if refreshed {
                 state.touch_token(auth_token, self.ttl, now);
             }
-            (expired, refreshed)
-        };
-        drop(expired);
-        refreshed
+            refreshed
+        })
     }
 
     fn issue_ticket(
@@ -1018,48 +1011,48 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
                 return Err(TokenError::Closed);
             }
             let value = random_hex(&self.random, gamespy_proto::gp::MAX_LOGIN_TICKET_BYTES / 2);
-            // Declared before the lock so expired account destructors run unlocked.
-            let expired_tickets;
-            let expired_tokens;
-            let mut state = self.lock();
-            if state.closed {
-                return Err(TokenError::Closed);
-            }
-            let now = Instant::now();
-            expired_tickets = self.remove_expired_tickets(&mut state, now);
-            expired_tokens = self.maybe_sweep_expired_tokens(&mut state, now);
-            if state.tickets.contains_key(&value) {
-                drop(state);
-                drop(expired_tickets);
-                drop(expired_tokens);
-                continue;
-            }
-            let identity = Arc::new(TicketState::new(self.scope.clone()));
-            let telemetry = identity.telemetry.clone();
-            let liveness = Arc::downgrade(&identity);
-            state.tickets.insert(
-                value.clone(),
-                TicketEntry {
-                    record,
-                    profile_id,
-                    peer,
-                    auth_token,
-                    identity,
-                },
-            );
-            drop(state);
+            let (expired_tickets, expired_tokens, inserted) = {
+                let mut state = self.lock();
+                if state.closed {
+                    return Err(TokenError::Closed);
+                }
+                let now = Instant::now();
+                let expired_tickets = self.remove_expired_tickets(&mut state, now);
+                let expired_tokens = self.maybe_sweep_expired_tokens(&mut state, now);
+                let inserted = if state.tickets.contains_key(&value) {
+                    None
+                } else {
+                    let identity = Arc::new(TicketState::new(self.scope.clone()));
+                    let telemetry = identity.telemetry.clone();
+                    let liveness = Arc::downgrade(&identity);
+                    state.tickets.insert(
+                        value.clone(),
+                        TicketEntry {
+                            record: Arc::clone(&record),
+                            profile_id,
+                            peer,
+                            auth_token: auth_token.clone(),
+                            identity,
+                        },
+                    );
+                    Some((liveness, telemetry))
+                };
+                (expired_tickets, expired_tokens, inserted)
+            };
             drop(expired_tickets);
             drop(expired_tokens);
-            return Ok(LoginTicket {
-                inner: Some(TicketHandle {
-                    authority: self,
-                    value,
-                    game_id,
-                    profile_id,
-                    identity: liveness,
-                    telemetry,
-                }),
-            });
+            if let Some((identity, telemetry)) = inserted {
+                return Ok(LoginTicket {
+                    inner: Some(TicketHandle {
+                        authority: self,
+                        value,
+                        game_id,
+                        profile_id,
+                        identity,
+                        telemetry,
+                    }),
+                });
+            }
         }
     }
 
@@ -1067,10 +1060,8 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
     /// profile rather than the GP token. This is NOT platform authentication:
     /// accounts and report contents retain ClaimedUnverified assurance.
     pub fn active_profile_on_peer(&self, profile_id: u32, game_id: i64, peer: IpAddr) -> Option<A> {
-        let (expired, records): (Vec<_>, Vec<_>) = {
-            let mut state = self.lock();
-            let expired = self.remove_expired_tickets(&mut state, Instant::now());
-            let records = state
+        let records: Vec<_> = self.with_pruned_tickets(Instant::now(), |state| {
+            state
                 .tickets
                 .values()
                 .filter(|entry| {
@@ -1079,10 +1070,8 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
                         && entry.profile_id == profile_id
                 })
                 .map(|entry| entry.record.clone())
-                .collect();
-            (expired, records)
-        };
-        drop(expired);
+                .collect()
+        });
         records
             .into_iter()
             .find(|record| record.account.profile_id() == profile_id)
@@ -1112,40 +1101,35 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
         game_id: i64,
         peer: Option<IpAddr>,
     ) -> Result<TokenRecord<A>, TokenError> {
-        let record = {
+        let (expired, result) = {
             let mut state = self.lock();
             if state.closed {
                 return Err(TokenError::Closed);
             }
             let now = Instant::now();
-            let entry = state.tickets.get(ticket).ok_or(TokenError::Unknown)?;
-            if entry.identity.is_expired(now) {
-                let expired = state.tickets.remove(ticket);
-                drop(state);
-                drop(expired);
-                return Err(TokenError::Expired);
+            match state.tickets.get(ticket) {
+                None => (None, Err(TokenError::Unknown)),
+                Some(entry) if entry.identity.is_expired(now) => {
+                    (state.tickets.remove(ticket), Err(TokenError::Expired))
+                }
+                Some(entry) if entry.record.game_id != game_id => {
+                    (None, Err(TokenError::WrongTitle))
+                }
+                Some(entry) if peer.is_some() && entry.peer != peer => {
+                    (None, Err(TokenError::Unknown))
+                }
+                Some(entry) if !entry.identity.refresh(now) => {
+                    (state.tickets.remove(ticket), Err(TokenError::Expired))
+                }
+                Some(entry) => (None, Ok(entry.record.clone())),
             }
-            if entry.record.game_id != game_id {
-                return Err(TokenError::WrongTitle);
-            }
-            if peer.is_some() && entry.peer != peer {
-                return Err(TokenError::Unknown);
-            }
-            if !entry.identity.refresh(now) {
-                let expired = state.tickets.remove(ticket);
-                drop(state);
-                drop(expired);
-                return Err(TokenError::Expired);
-            }
-            entry.record.clone()
         };
-        Ok((*record).clone())
+        drop(expired);
+        result.map(|record| (*record).clone())
     }
 
     pub fn active_accounts(&self, game_id: i64) -> Vec<A> {
-        let (expired, records): (Vec<_>, Vec<_>) = {
-            let mut state = self.lock();
-            let expired = self.remove_expired_tickets(&mut state, Instant::now());
+        let records: Vec<_> = self.with_pruned_tickets(Instant::now(), |state| {
             let mut by_profile: HashMap<u32, (bool, Arc<TokenRecord<A>>)> = HashMap::new();
             for entry in state
                 .tickets
@@ -1153,22 +1137,18 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
                 .filter(|entry| entry.record.game_id == game_id)
             {
                 let delivered = entry.identity.is_delivered();
-                match by_profile.get_mut(&entry.profile_id) {
-                    Some((existing_delivered, existing_record)) => {
+                by_profile
+                    .entry(entry.profile_id)
+                    .and_modify(|(existing_delivered, existing_record)| {
                         if delivered && !*existing_delivered {
                             *existing_delivered = true;
                             *existing_record = entry.record.clone();
                         }
-                    }
-                    None => {
-                        by_profile.insert(entry.profile_id, (delivered, entry.record.clone()));
-                    }
-                }
+                    })
+                    .or_insert_with(|| (delivered, entry.record.clone()));
             }
-            let records = by_profile.into_values().map(|(_, record)| record).collect();
-            (expired, records)
-        };
-        drop(expired);
+            by_profile.into_values().map(|(_, record)| record).collect()
+        });
         records
             .into_iter()
             .map(|record| record.account.clone())
@@ -1176,13 +1156,7 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
     }
 
     pub fn live_tickets(&self) -> usize {
-        let (expired, count) = {
-            let mut state = self.lock();
-            let expired = self.remove_expired_tickets(&mut state, Instant::now());
-            (expired, state.tickets.len())
-        };
-        drop(expired);
-        count
+        self.with_pruned_tickets(Instant::now(), |state| state.tickets.len())
     }
 
     fn remove_expired_tickets(&self, state: &mut State<A>, now: Instant) -> Vec<TicketEntry<A>> {
@@ -1213,43 +1187,45 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
         namespace_id: i64,
     ) -> Result<IssuedToken, TokenError> {
         let profile_id = account.profile_id();
+        let mut account = Some(account);
         loop {
             if self.is_closed() {
                 return Err(TokenError::Closed);
             }
             let auth_token = random_hex(&self.random, TOKEN_BYTES);
             let partner_challenge = random_hex(&self.random, CHALLENGE_BYTES);
-            // Declared before the lock so account destructors run unlocked on
-            // every exit path, including a collision or closure refusal.
-            let expired;
-            let mut state = self.lock();
-            if state.closed {
-                return Err(TokenError::Closed);
-            }
-            let now = Instant::now();
-            expired = self.maybe_sweep_expired_tokens(&mut state, now);
-            if state.tokens.contains_key(&auth_token) {
-                continue;
-            }
-            state.tokens.insert(
-                auth_token.clone(),
-                Entry {
-                    record: Arc::new(TokenRecord {
-                        partner_challenge: partner_challenge.clone(),
-                        account,
-                        game_id,
-                        namespace_id,
-                    }),
-                    profile_id,
-                    last_used_at: now,
-                },
-            );
-            drop(state);
+            let (expired, inserted) = {
+                let mut state = self.lock();
+                if state.closed {
+                    return Err(TokenError::Closed);
+                }
+                let now = Instant::now();
+                let expired = self.maybe_sweep_expired_tokens(&mut state, now);
+                let inserted = !state.tokens.contains_key(&auth_token);
+                if inserted {
+                    state.tokens.insert(
+                        auth_token.clone(),
+                        Entry {
+                            record: Arc::new(TokenRecord {
+                                partner_challenge: partner_challenge.clone(),
+                                account: account.take().expect("account available until inserted"),
+                                game_id,
+                                namespace_id,
+                            }),
+                            profile_id,
+                            last_used_at: now,
+                        },
+                    );
+                }
+                (expired, inserted)
+            };
             drop(expired);
-            return Ok(IssuedToken {
-                auth_token,
-                partner_challenge,
-            });
+            if inserted {
+                return Ok(IssuedToken {
+                    auth_token,
+                    partner_challenge,
+                });
+            }
         }
     }
 
@@ -1320,13 +1296,8 @@ impl<A: Account, R: Random> TokenAuthority<A, R> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State<A>> {
         let mut state = lock_unpoisoned(&self.state);
-        if self.scope.as_ref().is_some_and(|scope| !scope.is_active()) {
-            state.closed = true;
-            state.profile_history.clear();
-            let removed = (
-                std::mem::take(&mut state.tokens),
-                std::mem::take(&mut state.tickets),
-            );
+        if !state.closed && !crate::lifecycle::is_active_opt(self.scope.as_ref()) {
+            let removed = state.close_and_drain();
             drop(state);
             drop(removed);
             return lock_unpoisoned(&self.state);

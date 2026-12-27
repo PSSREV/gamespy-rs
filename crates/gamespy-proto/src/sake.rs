@@ -106,27 +106,57 @@ pub enum Value {
     /// `booleanValue`, which the client compares against the literal `true`
     /// (`0x00acd920`).
     Boolean(bool),
+    /// `binaryDataValue`, carrying base64-encoded binary payload text.
+    Binary(String),
 }
 
 impl Value {
-    fn element(&self) -> &'static str {
-        match self {
-            Self::Int(_) => "intValue",
-            Self::Int64(_) => "int64Value",
-            Self::Ascii(_) => "asciiStringValue",
-            Self::Unicode(_) => "unicodeStringValue",
-            Self::Boolean(_) => "booleanValue",
-        }
+    fn write_xml(&self, out: &mut String) {
+        let _ = match self {
+            Self::Int(n) => write!(out, "<intValue><value>{n}</value></intValue>"),
+            Self::Int64(n) => write!(out, "<int64Value><value>{n}</value></int64Value>"),
+            Self::Ascii(t) => write!(
+                out,
+                "<asciiStringValue><value>{}</value></asciiStringValue>",
+                http::escape_xml_cow(t)
+            ),
+            Self::Unicode(t) => write!(
+                out,
+                "<unicodeStringValue><value>{}</value></unicodeStringValue>",
+                http::escape_xml_cow(t)
+            ),
+            Self::Boolean(b) => write!(out, "<booleanValue><value>{b}</value></booleanValue>"),
+            Self::Binary(b64) => write!(
+                out,
+                "<binaryDataValue><value>{}</value></binaryDataValue>",
+                http::escape_xml_cow(b64)
+            ),
+        };
+    }
+}
+
+fn build_records_response(
+    operation: &str,
+    field_count: usize,
+    records: &[Vec<Value>],
+) -> Option<String> {
+    if records.iter().any(|record| record.len() != field_count) {
+        return None;
     }
 
-    fn text(&self) -> String {
-        match self {
-            Self::Int(number) => number.to_string(),
-            Self::Int64(number) => number.to_string(),
-            Self::Ascii(text) | Self::Unicode(text) => http::escape_xml(text),
-            Self::Boolean(flag) => if *flag { "true" } else { "false" }.to_owned(),
+    let mut extra = String::from("<values>");
+    for record in records {
+        extra.push_str("<ArrayOfRecordValue>");
+        for value in record {
+            extra.push_str("<RecordValue>");
+            value.write_xml(&mut extra);
+            extra.push_str("</RecordValue>");
         }
+        extra.push_str("</ArrayOfRecordValue>");
     }
+    extra.push_str("</values>");
+
+    Some(result_envelope(operation, RESULT_SUCCESS, &extra))
 }
 
 /// Build a `Success` answer carrying records.
@@ -137,31 +167,17 @@ impl Value {
 /// exactly that mismatch (`0x00acd88c`) — better to refuse to build it here,
 /// where the reason can be logged, than to send a reply that cannot be read.
 pub fn build_search_response(field_count: usize, records: &[Vec<Value>]) -> Option<String> {
-    if records.iter().any(|record| record.len() != field_count) {
-        return None;
-    }
+    build_records_response("SearchForRecords", field_count, records)
+}
 
-    let mut values = String::new();
-    for record in records {
-        values.push_str("<ArrayOfRecordValue>");
-        for value in record {
-            let element = value.element();
-            let _ = write!(
-                values,
-                "<RecordValue><{element}><value>{}</value></{element}></RecordValue>",
-                value.text()
-            );
-        }
-        values.push_str("</ArrayOfRecordValue>");
-    }
+/// Build a `Success` answer to `GetMyRecords` carrying zero or more records.
+pub fn build_my_records_response(field_count: usize, records: &[Vec<Value>]) -> Option<String> {
+    build_records_response("GetMyRecords", field_count, records)
+}
 
-    Some(envelope(
-        "SearchForRecords",
-        &format!(
-            "<SearchForRecordsResult>{RESULT_SUCCESS}</SearchForRecordsResult>\
-             <values>{values}</values>"
-        ),
-    ))
+/// Build an answer to `GetMyRecords` carrying a status and no values.
+pub fn build_my_records_status(status: &str) -> String {
+    result_envelope("GetMyRecords", status, "")
 }
 
 /// Build an answer that carries a status other than `Success` and no values.
@@ -170,24 +186,19 @@ pub fn build_search_response(field_count: usize, records: &[Vec<Value>]) -> Opti
 /// this service has to say about a player nothing has ever stored anything
 /// for.
 pub fn build_search_status(status: &str) -> String {
-    envelope(
-        "SearchForRecords",
-        &format!(
-            "<SearchForRecordsResult>{}</SearchForRecordsResult>",
-            http::escape_xml(status)
-        ),
-    )
+    result_envelope("SearchForRecords", status, "")
 }
 
-/// The envelope every answer shares. `operation` names the response element,
-/// which is the only part that differs between a search and a write.
-fn envelope(operation: &str, body: &str) -> String {
+/// Build a SOAP response envelope carrying `<{operation}Result>{status}</{operation}Result>{extra}`.
+pub(super) fn result_envelope(operation: &str, status: &str, extra: &str) -> String {
+    let status = http::escape_xml_cow(status);
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
          <soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" \
          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
          xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\
-         <soap:Body><{operation}Response xmlns=\"{NAMESPACE}\">{body}\
+         <soap:Body><{operation}Response xmlns=\"{NAMESPACE}\">\
+         <{operation}Result>{status}</{operation}Result>{extra}\
          </{operation}Response></soap:Body></soap:Envelope>"
     )
 }
@@ -236,6 +247,7 @@ impl WriteField {
             },
             "asciiStringValue" if self.text.is_ascii() => Some(Value::Ascii(self.text.clone())),
             "unicodeStringValue" => Some(Value::Unicode(self.text.clone())),
+            "binaryDataValue" => compact_valid_base64(&self.text).map(Value::Binary),
             _ => None,
         }
     }
@@ -338,7 +350,11 @@ fn parse_write_impl(body: &str, retain_duplicates: bool) -> Option<WriteRequest>
     let document = roxmltree::Document::parse(body).ok()?;
     let root = document.root_element();
     let inner = if root.tag_name().name() == "Envelope" {
-        if root.tag_name().namespace().is_some_and(|ns| ns != SOAP_ENVELOPE_NS) {
+        if root
+            .tag_name()
+            .namespace()
+            .is_some_and(|ns| ns != SOAP_ENVELOPE_NS)
+        {
             return None;
         }
         let soap_body = only_element(root)?;
@@ -416,28 +432,27 @@ fn parse_write_impl(body: &str, retain_duplicates: bool) -> Option<WriteRequest>
             }
         }
     }
-    let game_id = read_scalar(inner, ns, "gameid", &mut unreadable).and_then(|text| {
+    fn read_parsed<T: std::str::FromStr>(
+        inner: roxmltree::Node<'_, '_>,
+        ns: Option<&str>,
+        name: &str,
+        unreadable: &mut usize,
+    ) -> Option<T> {
+        let text = read_scalar(inner, ns, name, unreadable)?;
         match text.trim().parse() {
             Ok(id) => Some(id),
             Err(_) => {
-                unreadable += 1;
+                *unreadable += 1;
                 None
             }
         }
-    });
+    }
+    let game_id = read_parsed(inner, ns, "gameid", &mut unreadable);
     let secret_key = read_scalar(inner, ns, "secretKey", &mut unreadable);
     let login_ticket = read_scalar(inner, ns, "loginTicket", &mut unreadable);
     let table_id =
         read_scalar(inner, ns, "tableid", &mut unreadable).map(|text| text.trim().to_owned());
-    let record_id = read_scalar(inner, ns, "recordid", &mut unreadable).and_then(|text| {
-        match text.trim().parse() {
-            Ok(id) => Some(id),
-            Err(_) => {
-                unreadable += 1;
-                None
-            }
-        }
-    });
+    let record_id = read_parsed(inner, ns, "recordid", &mut unreadable);
 
     Some(WriteRequest {
         operation,
@@ -455,17 +470,26 @@ fn parse_write_field(entry: roxmltree::Node<'_, '_>, ns: Option<&str>) -> Option
     if entry.tag_name().name() != "RecordField"
         || entry.tag_name().namespace() != ns
         || !is_container(entry)
-        || entry.children().filter(|n| n.is_element()).count() != 2
     {
         return None;
     }
-    let name = scalar_text(single_child_ns(entry, ns, "name")?)?;
+    let mut children = entry.children().filter(|n| n.is_element());
+    let (Some(first), Some(second), None) = (children.next(), children.next(), children.next())
+    else {
+        return None;
+    };
+    if first.tag_name().namespace() != ns || second.tag_name().namespace() != ns {
+        return None;
+    }
+    let (name_node, value) = match (first.tag_name().name(), second.tag_name().name()) {
+        ("name", other) if other != "name" => (first, second),
+        (other, "name") if other != "name" => (second, first),
+        _ => return None,
+    };
+    let name = scalar_text(name_node)?;
     if name.trim().is_empty() {
         return None;
     }
-    let value = entry.children().find(|n| {
-        n.is_element() && n.tag_name().namespace() == ns && n.tag_name().name() != "name"
-    })?;
     let typed = if value.tag_name().name() == "value" {
         let typed = only_element(value)?;
         if typed.tag_name().namespace() != ns {
@@ -501,49 +525,79 @@ fn parse_write_field(entry: roxmltree::Node<'_, '_>, ns: Option<&str>) -> Option
 /// a missing one is a parse error on its side (`0x00acd584`-`0x00acd5b8`), so
 /// the id is not optional.
 pub fn build_create_response(record_id: u32) -> String {
-    envelope(
+    result_envelope(
         WriteOperation::Create.element(),
-        &format!(
-            "<CreateRecordResult>{RESULT_SUCCESS}</CreateRecordResult>\
-             <recordid>{record_id}</recordid>"
-        ),
+        RESULT_SUCCESS,
+        &format!("<recordid>{record_id}</recordid>"),
     )
 }
 
 /// Build the answer to an `UpdateRecord`.
 pub fn build_update_response() -> String {
-    envelope(
-        WriteOperation::Update.element(),
-        &format!("<UpdateRecordResult>{RESULT_SUCCESS}</UpdateRecordResult>"),
-    )
+    result_envelope(WriteOperation::Update.element(), RESULT_SUCCESS, "")
 }
 
 /// Build a non-success answer to a write.
 pub fn build_write_status(operation: WriteOperation, status: &str) -> String {
-    envelope(
-        operation.element(),
-        &format!(
-            "<{0}Result>{1}</{0}Result>",
-            operation.element(),
-            http::escape_xml(status)
-        ),
-    )
+    result_envelope(operation.element(), status, "")
+}
+
+fn base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn compact_valid_base64(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if !byte.is_ascii() {
+            return None;
+        }
+        out.push(byte as char);
+    }
+    if out.is_empty() {
+        return Some(out);
+    }
+    let bytes = out.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let data = &bytes[..bytes.len() - pad];
+    if !data.iter().all(|&b| base64_sextet(b).is_some()) {
+        return None;
+    }
+    let trailing_mask = match pad {
+        1 => 0x03,
+        2 => 0x0f,
+        _ => 0,
+    };
+    if trailing_mask != 0
+        && data
+            .last()
+            .and_then(|&b| base64_sextet(b))
+            .is_none_or(|sextet| sextet & trailing_mask != 0)
+    {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests;
 
 pub fn is_storage_post(raw: &[u8]) -> bool {
-    let Some(line) = raw.split(|byte| *byte == b'\n').next() else {
-        return false;
-    };
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let Ok(line) = std::str::from_utf8(line) else {
-        return false;
-    };
-    let mut parts = line.split(' ');
-    parts.next() == Some("POST")
-        && parts.next() == Some("/SakeStorageServer/StorageServer.asmx")
-        && matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
-        && parts.next().is_none()
+    http::request_line_target(raw, "POST") == Some("/SakeStorageServer/StorageServer.asmx")
 }

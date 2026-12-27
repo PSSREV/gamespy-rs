@@ -68,11 +68,12 @@ pub fn parse_raw_request_with_limit(
     }
     let end = header_end(data).ok_or(HttpError::MalformedRequestLine)?;
     let headers = std::str::from_utf8(&data[..end]).map_err(|_| HttpError::NotUtf8)?;
-    let length = content_length_with_limit(headers, max_body_bytes)?.unwrap_or(0);
+    let (stripped, sep) = strip_header_terminator(headers)?;
+    let length = content_length_from_stripped(stripped, sep, max_body_bytes)?.unwrap_or(0);
     if data.len() - end != length {
         return Err(HttpError::BadContentLength);
     }
-    let head = parse_head(headers)?;
+    let head = parse_head_from_stripped(stripped, sep)?;
     Ok(RawRequest {
         method: head.method,
         target: head.target,
@@ -117,24 +118,38 @@ fn is_token(text: &str) -> bool {
 }
 
 fn strip_header_terminator(headers: &str) -> Result<(&str, &str), HttpError> {
-    let bytes = headers.as_bytes();
     if let Some(stripped) = headers.strip_suffix("\r\n\r\n") {
-        for (i, &byte) in bytes.iter().enumerate() {
-            if byte == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
-                return Err(HttpError::MalformedHeader);
-            }
-            if byte == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
-                return Err(HttpError::MalformedHeader);
-            }
+        if stripped
+            .split("\r\n")
+            .any(|line| line.bytes().any(|byte| matches!(byte, b'\r' | b'\n')))
+        {
+            return Err(HttpError::MalformedHeader);
         }
         Ok((stripped, "\r\n"))
     } else if let Some(stripped) = headers.strip_suffix("\n\n") {
-        if bytes.contains(&b'\r') {
+        if stripped.as_bytes().contains(&b'\r') {
             return Err(HttpError::MalformedHeader);
         }
         Ok((stripped, "\n"))
     } else {
         Err(HttpError::MalformedHeader)
+    }
+}
+
+/// Extract the request target from the first line of a raw HTTP/1.0 or HTTP/1.1
+/// request when its method matches `expected_method` (accepting CRLF or bare LF).
+pub(crate) fn request_line_target<'a>(raw: &'a [u8], expected_method: &str) -> Option<&'a str> {
+    let line = raw.split(|&byte| byte == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = std::str::from_utf8(line).ok()?;
+    let mut fields = line.split(' ');
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(method), Some(target), Some("HTTP/1.0" | "HTTP/1.1"), None)
+            if method == expected_method =>
+        {
+            Some(target)
+        }
+        _ => None,
     }
 }
 
@@ -188,6 +203,14 @@ pub fn content_length_with_limit(
     max_body_bytes: usize,
 ) -> Result<Option<usize>, HttpError> {
     let (stripped, sep) = strip_header_terminator(headers)?;
+    content_length_from_stripped(stripped, sep, max_body_bytes)
+}
+
+fn content_length_from_stripped(
+    stripped: &str,
+    sep: &str,
+    max_body_bytes: usize,
+) -> Result<Option<usize>, HttpError> {
     let mut length = None;
     for pair in header_lines(stripped, sep) {
         let (name, value) = pair?;
@@ -199,10 +222,11 @@ pub fn content_length_with_limit(
         }
         // Digits only, checked before parsing: `usize::from_str` accepts a
         // leading `+`, which an intermediary need not read the same way.
-        if length.is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        if length.is_some() {
             return Err(HttpError::BadContentLength);
         }
-        let parsed: usize = value.parse().map_err(|_| HttpError::BadContentLength)?;
+        let parsed: usize =
+            crate::wire::parse_ascii_digits(value).ok_or(HttpError::BadContentLength)?;
         if parsed > max_body_bytes {
             return Err(HttpError::TooLarge);
         }
@@ -224,8 +248,7 @@ struct Head<'a> {
 /// Parse a complete header block. The body is the caller's business, because
 /// the two public entry points disagree about what a body may contain: one
 /// requires UTF-8, the other carries DIME bytes.
-fn parse_head<'a>(headers: &'a str) -> Result<Head<'a>, HttpError> {
-    let (stripped, sep) = strip_header_terminator(headers)?;
+fn parse_head_from_stripped<'a>(stripped: &'a str, sep: &'a str) -> Result<Head<'a>, HttpError> {
     let first = stripped
         .split(sep)
         .next()
@@ -239,20 +262,21 @@ fn parse_head<'a>(headers: &'a str) -> Result<Head<'a>, HttpError> {
         keep_alive,
         content_type: None,
     };
+    let set_once = |slot: &mut Option<&'a str>, value: &'a str| -> Result<(), HttpError> {
+        if slot.replace(value).is_some() {
+            Err(HttpError::MalformedHeader)
+        } else {
+            Ok(())
+        }
+    };
     let mut saw_close = false;
     let mut saw_keep_alive = false;
     for pair in header_lines(stripped, sep) {
         let (name, value) = pair?;
         if name.eq_ignore_ascii_case("host") {
-            if head.host.is_some() {
-                return Err(HttpError::MalformedHeader);
-            }
-            head.host = Some(value);
+            set_once(&mut head.host, value)?;
         } else if name.eq_ignore_ascii_case("soapaction") {
-            if head.soap_action.is_some() {
-                return Err(HttpError::MalformedHeader);
-            }
-            head.soap_action = Some(value.trim_matches('"'));
+            set_once(&mut head.soap_action, value.trim_matches('"'))?;
         } else if name.eq_ignore_ascii_case("connection") {
             for raw_token in value.split(',') {
                 let token = raw_token.trim_matches([' ', '\t']);
@@ -269,10 +293,7 @@ fn parse_head<'a>(headers: &'a str) -> Result<Head<'a>, HttpError> {
                 }
             }
         } else if name.eq_ignore_ascii_case("content-type") {
-            if head.content_type.is_some() {
-                return Err(HttpError::MalformedHeader);
-            }
-            head.content_type = Some(value);
+            set_once(&mut head.content_type, value)?;
         }
     }
     if saw_close {
@@ -292,11 +313,12 @@ fn parse_head<'a>(headers: &'a str) -> Result<Head<'a>, HttpError> {
 /// `/x?v=HTTP/1.1` on an HTTP/1.0 request can no longer turn keep-alive on.
 fn parse_request_line(line: &str) -> Result<(&str, &str, bool), HttpError> {
     let mut fields = line.split(' ');
-    let method = fields.next().unwrap_or_default();
-    let target = fields.next().unwrap_or_default();
-    let version = fields.next().unwrap_or_default();
-    if fields.next().is_some()
-        || !is_token(method)
+    let (Some(method), Some(target), Some(version), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(HttpError::MalformedRequestLine);
+    };
+    if !is_token(method)
         || !method.bytes().all(|byte| byte.is_ascii_uppercase())
         || target.is_empty()
         || target.bytes().any(|byte| byte <= b' ' || byte == 0x7f)
@@ -409,6 +431,37 @@ fn tag_local_name(tag: &str) -> &str {
     local_name(&trimmed[..name_end])
 }
 
+enum XmlTag<'a> {
+    Open(&'a str),
+    SelfClosing(&'a str),
+    Close(&'a str),
+}
+
+fn next_tag<'a>(xml: &'a str, cursor: &mut usize) -> Option<(usize, XmlTag<'a>)> {
+    loop {
+        let start = *cursor + xml[*cursor..].find('<')?;
+        let after = scan_markup(xml, start)?;
+        let raw = &xml[start..after];
+        *cursor = after;
+        if matches!(raw.as_bytes().get(1), Some(b'!' | b'?')) {
+            continue;
+        }
+        let tag = if let Some(close_name) = raw.strip_prefix("</").and_then(|s| s.strip_suffix('>'))
+        {
+            XmlTag::Close(local_name(close_name.trim()))
+        } else {
+            let inner = &xml[start + 1..after - 1];
+            let name = tag_local_name(inner);
+            if inner.ends_with('/') {
+                XmlTag::SelfClosing(name)
+            } else {
+                XmlTag::Open(name)
+            }
+        };
+        return Some((start, tag));
+    }
+}
+
 /// Elements with this local name, in document order, as inner text.
 ///
 /// Prefixes are ignored, so `ns1:gameid` matches `gameid`, and a self-closing
@@ -418,34 +471,19 @@ fn tag_local_name(tag: &str) -> &str {
 fn elements<'a>(xml: &'a str, local: &str) -> impl Iterator<Item = &'a str> {
     let mut cursor = 0;
     std::iter::from_fn(move || {
-        loop {
-            let relative = xml[cursor..].find('<')?;
-            let start = cursor + relative;
-            let after = scan_markup(xml, start)?;
-            let raw = &xml[start..after];
-            cursor = after;
-            if raw.starts_with("<!--")
-                || raw.starts_with("<![CDATA[")
-                || raw.starts_with("<?")
-                || raw.starts_with("<!")
-                || raw.starts_with("</")
-            {
-                continue;
-            }
-            let tag = &xml[start + 1..after - 1];
-            if tag.ends_with('/') {
-                if tag_local_name(tag) == local {
-                    return Some("");
+        while let Some((_, tag)) = next_tag(xml, &mut cursor) {
+            match tag {
+                XmlTag::SelfClosing(name) if name == local => return Some(""),
+                XmlTag::Open(name) if name == local => {
+                    let (close, after_close) = find_close(xml, cursor, local)?;
+                    let inner = &xml[cursor..close];
+                    cursor = after_close;
+                    return Some(inner);
                 }
-                continue;
-            }
-            if tag_local_name(tag) == local {
-                let (close, after_close) = find_close(xml, cursor, local)?;
-                let inner = &xml[cursor..close];
-                cursor = after_close;
-                return Some(inner);
+                _ => {}
             }
         }
+        None
     })
 }
 
@@ -469,32 +507,17 @@ pub fn find_all_elements<'a>(xml: &'a str, local: &str) -> Vec<&'a str> {
 fn find_close(xml: &str, from: usize, local: &str) -> Option<(usize, usize)> {
     let mut cursor = from;
     let mut depth = 1usize;
-    while let Some(relative) = xml[cursor..].find('<') {
-        let start = cursor + relative;
-        let after = scan_markup(xml, start)?;
-        let raw = &xml[start..after];
-        if raw.starts_with("<!--")
-            || raw.starts_with("<![CDATA[")
-            || raw.starts_with("<?")
-            || raw.starts_with("<!")
-        {
-            cursor = after;
-            continue;
-        }
-        if let Some(close_name) = raw.strip_prefix("</").and_then(|s| s.strip_suffix('>')) {
-            if local_name(close_name.trim()) == local {
+    while let Some((start, tag)) = next_tag(xml, &mut cursor) {
+        match tag {
+            XmlTag::Close(name) if name == local => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some((start, after));
+                    return Some((start, cursor));
                 }
             }
-        } else {
-            let tag = &xml[start + 1..after - 1];
-            if !tag.ends_with('/') && tag_local_name(tag) == local {
-                depth += 1;
-            }
+            XmlTag::Open(name) if name == local => depth += 1,
+            _ => {}
         }
-        cursor = after;
     }
     None
 }

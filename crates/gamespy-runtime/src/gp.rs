@@ -143,6 +143,16 @@ pub struct Route<B> {
     pub scope: Option<crate::lifecycle::ScopeHandle>,
 }
 
+impl<B> Route<B> {
+    fn unscoped(config: Config, backend: Arc<B>) -> Self {
+        Self {
+            config,
+            backend,
+            scope: None,
+        }
+    }
+}
+
 /// Caller-owned GP connection execution. Drop releases the connection and leases.
 /// Use `close` when explicit write-side shutdown is desired.
 pub struct Session<B> {
@@ -262,11 +272,7 @@ impl<B: Backend> SessionSocket<B> {
             move || {
                 routes()
                     .into_iter()
-                    .map(|(config, backend)| Route {
-                        config,
-                        backend,
-                        scope: None,
-                    })
+                    .map(|(config, backend)| Route::unscoped(config, backend))
                     .collect()
             },
             listener,
@@ -297,11 +303,11 @@ impl<B: Backend> SessionSocket<B> {
     /// Accept and pin the current routes without executing or throttling sessions.
     pub async fn accept(&self) -> std::io::Result<Session<B>> {
         let connection = self.listener.accept().await?;
-        let mut session = Session::new(connection, (self.routes)()).with_timing(self.timing);
-        if let Some(limiter) = &self.ip_limiter {
-            session = session.with_ip_limiter(limiter.clone());
-        }
-        Ok(session)
+        let session = Session::new(connection, (self.routes)()).with_timing(self.timing);
+        Ok(match &self.ip_limiter {
+            Some(limiter) => session.with_ip_limiter(limiter.clone()),
+            None => session,
+        })
     }
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
@@ -316,11 +322,7 @@ async fn serve_connection<B: Backend>(
 ) {
     let routes: Vec<_> = routes
         .iter()
-        .map(|(config, backend)| Route {
-            config: config.clone(),
-            backend: backend.clone(),
-            scope: None,
-        })
+        .map(|(config, backend)| Route::unscoped(config.clone(), backend.clone()))
         .collect();
     let mut lease = None;
     let _ = serve_scoped_connection(
@@ -333,29 +335,6 @@ async fn serve_connection<B: Backend>(
     )
     .await;
     let _ = stream.close().await;
-}
-
-async fn write_until(
-    stream: &mut crate::tcp::Connection,
-    deadline: tokio::time::Instant,
-    bytes: &[u8],
-) -> bool {
-    tokio::time::Instant::now() < deadline
-        && matches!(
-            tokio::time::timeout_at(deadline, stream.write_all(bytes)).await,
-            Ok(Ok(()))
-        )
-}
-
-async fn write_within(
-    stream: &mut crate::tcp::Connection,
-    timeout: Duration,
-    bytes: &[u8],
-) -> bool {
-    matches!(
-        tokio::time::timeout(timeout, stream.write_all(bytes)).await,
-        Ok(Ok(()))
-    )
 }
 
 async fn wait_superseded(superseded: Option<&crate::listener::StopSignal>) {
@@ -375,7 +354,7 @@ async fn serve_scoped_connection<B: Backend>(
 ) -> Result<(), crate::lifecycle::Revoked> {
     let Some(first_active) = routes
         .iter()
-        .find(|route| route.scope.as_ref().is_none_or(|scope| scope.is_active()))
+        .find(|route| crate::lifecycle::is_active_opt(route.scope.as_ref()))
     else {
         return Ok(());
     };
@@ -407,7 +386,10 @@ async fn serve_scoped_connection<B: Backend>(
     let Ok(challenge) = gp::challenge_message(&server_challenge) else {
         return Ok(());
     };
-    if !write_until(stream, login_deadline, challenge.as_bytes()).await {
+    if !stream
+        .write_all_until(login_deadline, challenge.as_bytes())
+        .await
+    {
         return Ok(());
     }
 
@@ -442,77 +424,27 @@ async fn serve_scoped_connection<B: Backend>(
     };
     tokens.peer_event("gp", peer, &trace::login(&message));
     let parsed_login = gp::parse_login(&message).ok();
-    let mut chosen = None;
-    let mut active_routes = 0usize;
-    let mut single_rejection = None;
-    let mut matched_rejections = Vec::new();
-    let ambiguous = gp::error_message(error_code::BAD_PROFILE, "unknown or ambiguous title");
-    for route in routes {
-        if route.scope.as_ref().is_some_and(|scope| !scope.is_active()) {
-            continue;
-        }
-        active_routes += 1;
-        let matches_title = parsed_login.as_ref().is_some_and(|login| {
-            login
-                .game_name
-                .is_none_or(|name| name.eq_ignore_ascii_case(&route.config.game_name))
-                && route.backend.accepts_login(login, route.config.game_id)
-        });
-        match decide_parsed_login(
-            &route.config,
-            route.backend.as_ref(),
-            &server_challenge,
-            parsed_login.as_ref(),
-        ) {
-            LoginDecision::Accept(login) => {
-                if chosen.is_some() {
-                    tokens.peer_event(
-                        "gp",
-                        peer,
-                        &format!(
-                            "login rejected: sent {}",
-                            observe::printable(ambiguous.as_bytes())
-                        ),
-                    );
-                    let _ = write_until(stream, login_deadline, ambiguous.as_bytes()).await;
-                    return Ok(());
-                }
-                chosen = Some((route, login));
+    let (route, accepted) =
+        match select_login_route(routes, &server_challenge, parsed_login.as_ref()) {
+            Ok(selected) => selected,
+            Err(rejection) => {
+                tokens.peer_event(
+                    "gp",
+                    peer,
+                    &format!(
+                        "login rejected: sent {}",
+                        observe::printable(rejection.as_bytes())
+                    ),
+                );
+                let _ = stream
+                    .write_all_until(login_deadline, rejection.as_bytes())
+                    .await;
+                return Ok(());
             }
-            LoginDecision::Reject(error) => {
-                if matches_title {
-                    matched_rejections.push(error.clone());
-                }
-                single_rejection = Some(error);
-            }
-        }
-    }
-    let Some((route, accepted)) = chosen else {
-        let rejection = if parsed_login.is_none() {
-            gp::error_message(error_code::BAD_PROFILE, "malformed login")
-        } else if active_routes == 1 {
-            single_rejection.unwrap_or(ambiguous)
-        } else if matched_rejections.len() == 1 {
-            matched_rejections.pop().unwrap()
-        } else {
-            ambiguous
         };
-        tokens.peer_event(
-            "gp",
-            peer,
-            &format!(
-                "login rejected: sent {}",
-                observe::printable(rejection.as_bytes())
-            ),
-        );
-        let _ = write_until(stream, login_deadline, rejection.as_bytes()).await;
-        return Ok(());
-    };
     let tokens = route.backend.as_ref();
     let game_id = route.config.game_id;
-    if let Some(scope) = route.scope.as_ref() {
-        *lease = Some(scope.admit()?);
-    }
+    *lease = crate::lifecycle::admit_opt(route.scope.as_ref())?;
     let selected = async {
         tokens.peer_event(
             "gp",
@@ -536,7 +468,7 @@ async fn serve_scoped_connection<B: Backend>(
             Err(_) => {
                 tokens.peer_event("gp", peer, "login ticket unavailable; closing");
                 let err = gp::error_message(error_code::TIMEOUT, "Login ticket unavailable");
-                let _ = write_until(stream, login_deadline, err.as_bytes()).await;
+                let _ = stream.write_all_until(login_deadline, err.as_bytes()).await;
                 return;
             }
         };
@@ -560,11 +492,14 @@ async fn serve_scoped_connection<B: Backend>(
                     ),
                 );
                 let err = gp::error_message(error_code::BAD_PROFILE, "Profile unavailable");
-                let _ = write_until(stream, login_deadline, err.as_bytes()).await;
+                let _ = stream.write_all_until(login_deadline, err.as_bytes()).await;
                 return;
             }
         };
-        if !write_until(stream, login_deadline, response.as_bytes()).await {
+        if !stream
+            .write_all_until(login_deadline, response.as_bytes())
+            .await
+        {
             return;
         }
         let active_ticket = login_ticket.deliver();
@@ -613,18 +548,13 @@ async fn serve_scoped_connection<B: Backend>(
             SessionEndReason::Superseded => "presence session superseded",
             SessionEndReason::ProtocolError => "presence session closed after protocol error",
             SessionEndReason::RateLimited => "presence session rate limited",
-            SessionEndReason::Logout
-            | SessionEndReason::PeerClosed
-            | SessionEndReason::Revoked => "presence session ended",
+            SessionEndReason::Logout | SessionEndReason::PeerClosed | SessionEndReason::Revoked => {
+                "presence session ended"
+            }
         };
         tokens.peer_event("gp", peer, end_event);
     };
-    if let Some(scope) = route.scope.as_ref() {
-        scope.run(selected).await
-    } else {
-        selected.await;
-        Ok(())
-    }
+    crate::lifecycle::run_opt(route.scope.as_ref(), selected).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -694,10 +624,151 @@ async fn read_login_message_until(
         .map_err(|_| LoginReadError::Timeout)?
 }
 
-async fn send_superseded_error(stream: &mut crate::tcp::Connection) {
+async fn finish_superseded(stream: &mut crate::tcp::Connection) -> SessionEndReason {
     let error = gp::error_message(error_code::GENERAL, "Session replaced by newer login");
-    let _ =
-        tokio::time::timeout(SUPERSEDED_WRITE_TIMEOUT, stream.write_all(error.as_bytes())).await;
+    let _ = stream
+        .write_all_within(SUPERSEDED_WRITE_TIMEOUT, error.as_bytes())
+        .await;
+    SessionEndReason::Superseded
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_get_profile<B: Backend>(
+    stream: &mut crate::tcp::Connection,
+    tokens: &B,
+    superseded: Option<&crate::listener::StopSignal>,
+    session_key: u32,
+    peer: SocketAddr,
+    write_timeout: Duration,
+    message: &str,
+) -> Option<SessionEndReason> {
+    let Ok(request) = gp::parse_get_profile(message) else {
+        tokens.peer_event("gp", peer, "malformed getprofile; closing");
+        return Some(SessionEndReason::ProtocolError);
+    };
+    if request.session_key != session_key {
+        let err = gp::profile_info_error(request.operation_id, "Invalid session key");
+        return (!stream.write_all_within(write_timeout, err.as_bytes()).await)
+            .then_some(SessionEndReason::PeerClosed);
+    }
+    // The nickname is the application's, and it may hold one this protocol
+    // cannot carry: over 30 bytes, or containing a space or a backslash. That
+    // is the backend's data to correct, not a reason to drop a logged-in
+    // console, so it is answered as an error and recorded. The nickname itself
+    // is not logged.
+    let stored = tokio::select! {
+        biased;
+        () = wait_superseded(superseded) => return Some(finish_superseded(stream).await),
+        profile = tokens.account_for_profile_async(request.profile_id) => profile,
+    };
+    let reply = match stored {
+        Some(account) => {
+            match gp::profile_info_response(account.profile_id, request.operation_id, &account.nick)
+            {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tokens.peer_event(
+                        "gp",
+                        peer,
+                        &format!(
+                            "profile {} has a stored nickname this protocol cannot carry ({error:?}); answered with an error",
+                            request.profile_id
+                        ),
+                    );
+                    gp::profile_info_error(request.operation_id, "Profile unavailable")
+                }
+            }
+        }
+        None => gp::profile_info_error(request.operation_id, "Unknown profile"),
+    };
+    if !stream
+        .write_all_within(write_timeout, reply.as_bytes())
+        .await
+    {
+        return Some(SessionEndReason::PeerClosed);
+    }
+    tokens.peer_event(
+        "gp",
+        peer,
+        &format!(
+            "profile info answered for profile {} operation {}",
+            request.profile_id, request.operation_id
+        ),
+    );
+    None
+}
+
+async fn reject_wrong_session_key<B: Backend>(
+    stream: &mut crate::tcp::Connection,
+    tokens: &B,
+    peer: SocketAddr,
+    write_timeout: Duration,
+    command: &str,
+) -> Option<SessionEndReason> {
+    tokens.peer_event("gp", peer, &format!("{command} session key mismatch"));
+    let err = gp::error_message_non_fatal(error_code::BAD_SESSKEY, "Invalid session key");
+    (!stream.write_all_within(write_timeout, err.as_bytes()).await)
+        .then_some(SessionEndReason::PeerClosed)
+}
+
+async fn handle_update_profile<B: Backend>(
+    stream: &mut crate::tcp::Connection,
+    tokens: &B,
+    session_key: u32,
+    peer: SocketAddr,
+    write_timeout: Duration,
+    message: &str,
+) -> Option<SessionEndReason> {
+    let Ok(request) = gp::parse_update_profile(message) else {
+        tokens.peer_event("gp", peer, "malformed updatepro; closing");
+        return Some(SessionEndReason::ProtocolError);
+    };
+    if request.session_key != session_key {
+        return reject_wrong_session_key(stream, tokens, peer, write_timeout, "updatepro").await;
+    }
+    tokens.peer_event("gp", peer, "profile update accepted");
+    None
+}
+
+async fn handle_status<B: Backend>(
+    stream: &mut crate::tcp::Connection,
+    tokens: &B,
+    session_key: u32,
+    peer: SocketAddr,
+    write_timeout: Duration,
+    message: &str,
+) -> Option<SessionEndReason> {
+    let Ok(request) = gp::parse_status(message) else {
+        tokens.peer_event("gp", peer, "malformed status; closing");
+        return Some(SessionEndReason::ProtocolError);
+    };
+    if request
+        .session_key
+        .is_some_and(|provided| provided != session_key)
+    {
+        return reject_wrong_session_key(stream, tokens, peer, write_timeout, "status").await;
+    }
+    tokens.peer_event("gp", peer, "status update accepted");
+    None
+}
+
+async fn handle_update_ui<B: Backend>(
+    stream: &mut crate::tcp::Connection,
+    tokens: &B,
+    session_key: u32,
+    peer: SocketAddr,
+    write_timeout: Duration,
+    message: &str,
+) -> Option<SessionEndReason> {
+    let Ok(request) = gp::parse_update_ui(message) else {
+        tokens.peer_event("gp", peer, "malformed updateui; closing");
+        return Some(SessionEndReason::ProtocolError);
+    };
+    if request.session_key != session_key {
+        return reject_wrong_session_key(stream, tokens, peer, write_timeout, "updateui").await;
+    }
+    tokens.peer_event("gp", peer, "user info update accepted");
+    None
 }
 
 /// Post-login loop. Only the commands this service actually implements are
@@ -726,23 +797,10 @@ async fn serve_session<B: Backend, T: ActiveTicket>(
     let mut idle_deadline = tokio::time::Instant::now() + timing.session_timeout;
 
     loop {
-        if superseded
-            .as_ref()
-            .is_some_and(crate::listener::StopSignal::is_stopped)
-        {
-            send_superseded_error(stream).await;
-            return SessionEndReason::Superseded;
-        }
-
         let outcome = tokio::select! {
             biased;
-            () = wait_superseded(superseded.as_ref()) => {
-                send_superseded_error(stream).await;
-                return SessionEndReason::Superseded;
-            }
-            () = tokio::time::sleep_until(idle_deadline) => {
-                return SessionEndReason::IdleTimeout;
-            }
+            () = wait_superseded(superseded.as_ref()) => return finish_superseded(stream).await,
+            () = tokio::time::sleep_until(idle_deadline) => return SessionEndReason::IdleTimeout,
             outcome = read_message_outcome(stream, buffered) => outcome,
         };
 
@@ -774,65 +832,54 @@ async fn serve_session<B: Backend, T: ActiveTicket>(
 
         match command {
             "getprofile" => {
-                let Ok(request) = gp::parse_get_profile(&message) else {
-                    tokens.peer_event("gp", peer, "malformed getprofile; closing");
-                    return SessionEndReason::ProtocolError;
-                };
-                if request.session_key != session_key {
-                    let err = gp::profile_info_error(request.operation_id, "Invalid session key");
-                    if !write_within(stream, write_timeout, err.as_bytes()).await {
-                        return SessionEndReason::PeerClosed;
-                    }
-                    continue;
-                }
-                // The nickname is the application's, and it may hold one this
-                // protocol cannot carry: over 30 bytes, or containing a space
-                // or a backslash. That is the backend's data to correct, not a
-                // reason to drop a logged-in console, so it is answered as an
-                // error and recorded. The nickname itself is not logged.
-                let stored = tokio::select! {
-                    biased;
-                    () = wait_superseded(superseded.as_ref()) => {
-                        send_superseded_error(stream).await;
-                        return SessionEndReason::Superseded;
-                    }
-                    profile = tokens.account_for_profile_async(request.profile_id) => profile,
-                };
-                let reply = match stored {
-                    Some(account) => match gp::profile_info_response(
-                        account.profile_id,
-                        request.operation_id,
-                        &account.nick,
-                    ) {
-                        Ok(reply) => reply,
-                        Err(error) => {
-                            tokens.peer_event(
-                                "gp",
-                                peer,
-                                &format!(
-                                    "profile {} has a stored nickname this protocol cannot carry ({error:?}); answered with an error",
-                                    request.profile_id
-                                ),
-                            );
-                            gp::profile_info_error(request.operation_id, "Profile unavailable")
-                        }
-                    },
-                    None => gp::profile_info_error(request.operation_id, "Unknown profile"),
-                };
-                if !write_within(stream, write_timeout, reply.as_bytes()).await {
-                    return SessionEndReason::PeerClosed;
-                }
-                tokens.peer_event(
-                    "gp",
+                if let Some(reason) = handle_get_profile(
+                    stream,
+                    tokens,
+                    superseded.as_ref(),
+                    session_key,
                     peer,
-                    &format!(
-                        "profile info answered for profile {} operation {}",
-                        request.profile_id, request.operation_id
-                    ),
-                );
+                    write_timeout,
+                    &message,
+                )
+                .await
+                {
+                    return reason;
+                }
+            }
+            "updatepro" => {
+                if let Some(reason) = handle_update_profile(
+                    stream,
+                    tokens,
+                    session_key,
+                    peer,
+                    write_timeout,
+                    &message,
+                )
+                .await
+                {
+                    return reason;
+                }
+            }
+            "status" => {
+                if let Some(reason) =
+                    handle_status(stream, tokens, session_key, peer, write_timeout, &message).await
+                {
+                    return reason;
+                }
+            }
+            "updateui" => {
+                if let Some(reason) =
+                    handle_update_ui(stream, tokens, session_key, peer, write_timeout, &message)
+                        .await
+                {
+                    return reason;
+                }
             }
             "ka" => {
-                if !write_within(stream, write_timeout, gp::keepalive_message().as_bytes()).await {
+                if !stream
+                    .write_all_within(write_timeout, gp::keepalive_message().as_bytes())
+                    .await
+                {
                     return SessionEndReason::PeerClosed;
                 }
             }
@@ -844,11 +891,13 @@ async fn serve_session<B: Backend, T: ActiveTicket>(
             // not implement rather than implying it handled it. The structural
             // `trace::session` line above already records allowlisted command
             // names without exposing raw values or unknown tokens.
-            _ => tokens.peer_event(
-                "gp",
-                peer,
-                &format!("unimplemented command ({} bytes)", message.len()),
-            ),
+            _ => {
+                tokens.peer_event(
+                    "gp",
+                    peer,
+                    &format!("unimplemented command ({} bytes)", message.len()),
+                );
+            }
         }
     }
 }
@@ -869,6 +918,8 @@ pub struct AcceptedLogin<'a, R> {
 
 /// GP error codes used here, from the SDK's `GPErrorCode` list.
 pub mod error_code {
+    /// `GP_BAD_SESSKEY`: invalid session key (non-fatal post-login command error).
+    pub const BAD_SESSKEY: u16 = 3;
     /// `GP_GENERAL`: general fatal error (used when closing a superseded session).
     pub const GENERAL: u16 = 256;
     /// `GP_LOGIN_BAD_PASSWORD`: the client's response did not match.
@@ -887,48 +938,45 @@ pub fn decide_login<'a, B: Backend>(
     server_challenge: &str,
     message: &'a str,
 ) -> LoginDecision<'a, B::Record> {
-    decide_parsed_login(
-        config,
-        tokens,
-        server_challenge,
-        gp::parse_login(message).ok().as_ref(),
-    )
-}
-
-fn decide_parsed_login<'a, B: Backend>(
-    config: &Config,
-    tokens: &B,
-    server_challenge: &str,
-    login: Option<&gp::LoginRequest<'a>>,
-) -> LoginDecision<'a, B::Record> {
-    let Some(login) = login else {
+    let Ok(login) = gp::parse_login(message) else {
         return LoginDecision::Reject(gp::error_message(
             error_code::BAD_PROFILE,
             "malformed login",
         ));
     };
+    match decide_route_login(config, tokens, server_challenge, &login) {
+        Ok(accepted) => LoginDecision::Accept(accepted),
+        Err((_, error)) => LoginDecision::Reject(error),
+    }
+}
+
+/// Evaluate one route against a parsed login. Returns `Ok(accepted)` or
+/// `Err((title_matched, wire_error))` without invoking `accepts_login` twice.
+fn decide_route_login<'a, B: Backend>(
+    config: &Config,
+    tokens: &B,
+    server_challenge: &str,
+    login: &gp::LoginRequest<'a>,
+) -> Result<Box<AcceptedLogin<'a, B::Record>>, (bool, String)> {
     if let Some(name) = login.game_name
         && !name.eq_ignore_ascii_case(&config.game_name)
     {
-        return LoginDecision::Reject(gp::error_message(
-            error_code::BAD_PROFILE,
-            "wrong game name",
+        return Err((
+            false,
+            gp::error_message(error_code::BAD_PROFILE, "wrong game name"),
         ));
     }
     if !tokens.accepts_login(login, config.game_id) {
-        return LoginDecision::Reject(gp::error_message(
-            error_code::BAD_PROFILE,
-            "title identifiers disagree",
+        return Err((
+            false,
+            gp::error_message(error_code::BAD_PROFILE, "title identifiers disagree"),
         ));
     }
-    let record = match tokens.resolve(login.auth_token, config.game_id) {
-        Some(record) => record,
-        None => {
-            return LoginDecision::Reject(gp::error_message(
-                error_code::TIMEOUT,
-                "token not recognised",
-            ));
-        }
+    let Some(record) = tokens.resolve(login.auth_token, config.game_id) else {
+        return Err((
+            true,
+            gp::error_message(error_code::TIMEOUT, "token not recognised"),
+        ));
     };
     let expected = gp::expected_client_response(
         record.partner_challenge(),
@@ -938,16 +986,70 @@ fn decide_parsed_login<'a, B: Backend>(
     );
     match login.client_response {
         Some(response) if constant_time_eq(response.as_bytes(), expected.as_bytes()) => {
-            LoginDecision::Accept(Box::new(AcceptedLogin {
+            Ok(Box::new(AcceptedLogin {
                 record,
                 login: *login,
             }))
         }
-        _ => LoginDecision::Reject(gp::error_message(
-            error_code::BAD_PASSWORD,
-            "response mismatch",
+        _ => Err((
+            true,
+            gp::error_message(error_code::BAD_PASSWORD, "response mismatch"),
         )),
     }
+}
+
+type SelectedLogin<'a, B> = (&'a Route<B>, Box<AcceptedLogin<'a, <B as Backend>::Record>>);
+
+fn select_login_route<'a, B: Backend>(
+    routes: &'a [Route<B>],
+    server_challenge: &str,
+    parsed_login: Option<&gp::LoginRequest<'a>>,
+) -> Result<SelectedLogin<'a, B>, String> {
+    let Some(login) = parsed_login else {
+        return Err(gp::error_message(
+            error_code::BAD_PROFILE,
+            "malformed login",
+        ));
+    };
+    let ambiguous = || gp::error_message(error_code::BAD_PROFILE, "unknown or ambiguous title");
+    let mut chosen = None;
+    let mut active_routes = 0usize;
+    let mut single_rejection = None;
+    let mut matched_rejections = Vec::new();
+    for route in routes
+        .iter()
+        .filter(|route| crate::lifecycle::is_active_opt(route.scope.as_ref()))
+    {
+        active_routes += 1;
+        match decide_route_login(
+            &route.config,
+            route.backend.as_ref(),
+            server_challenge,
+            login,
+        ) {
+            Ok(accepted) => {
+                if chosen.is_some() {
+                    return Err(ambiguous());
+                }
+                chosen = Some((route, accepted));
+            }
+            Err((matched_title, error)) => {
+                if matched_title {
+                    matched_rejections.push(error.clone());
+                }
+                single_rejection = Some(error);
+            }
+        }
+    }
+    chosen.ok_or_else(|| {
+        if active_routes == 1 {
+            single_rejection.unwrap_or_else(ambiguous)
+        } else if matched_rejections.len() == 1 {
+            matched_rejections.pop().unwrap()
+        } else {
+            ambiguous()
+        }
+    })
 }
 
 /// Compare without leaking the position of the first difference. The values are
@@ -980,18 +1082,21 @@ async fn read_message_outcome(
         match decoder.feed(&buffered[scanned..]) {
             Ok(gp::FrameStep::Complete(consumed)) => {
                 let frame_len = scanned + consumed;
-                if std::str::from_utf8(&buffered[..frame_len]).is_err() {
-                    return ReadMessageOutcome::ProtocolError;
+                if frame_len == buffered.len() {
+                    return match String::from_utf8(std::mem::take(buffered)) {
+                        Ok(message) => ReadMessageOutcome::Message(message),
+                        Err(error) => {
+                            *buffered = error.into_bytes();
+                            ReadMessageOutcome::ProtocolError
+                        }
+                    };
                 }
-                let frame_bytes = if frame_len == buffered.len() {
-                    std::mem::take(buffered)
-                } else {
-                    buffered.drain(..frame_len).collect()
+                let Ok(text) = std::str::from_utf8(&buffered[..frame_len]) else {
+                    return ReadMessageOutcome::ProtocolError;
                 };
-                return match String::from_utf8(frame_bytes) {
-                    Ok(message) => ReadMessageOutcome::Message(message),
-                    Err(_) => ReadMessageOutcome::ProtocolError,
-                };
+                let message = text.to_owned();
+                buffered.drain(..frame_len);
+                return ReadMessageOutcome::Message(message);
             }
             Ok(gp::FrameStep::Incomplete) => {
                 scanned = buffered.len();

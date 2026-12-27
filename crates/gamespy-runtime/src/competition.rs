@@ -4,6 +4,16 @@
 use gamespy_proto::{competition as wire, http};
 use std::{future::Future, net::SocketAddr};
 
+const ZERO_GUID: [u8; 16] = [0; 16];
+
+fn parse_nonzero_guid(raw: &str, field: &'static str) -> Result<[u8; 16], Error> {
+    let parsed = wire::parse_guid(raw).map_err(Error::Codec)?;
+    if parsed == ZERO_GUID {
+        return Err(Error::InvalidField(field));
+    }
+    Ok(parsed)
+}
+
 /// A refusal always produces wire result 7, never a fabricated success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -155,24 +165,17 @@ pub async fn handle_request(
             .connection_id
             .as_deref()
             .ok_or(Error::MissingField("ccid"))?;
-        let session_id = wire::parse_guid(
+        let session_id = parse_nonzero_guid(
             request
                 .session_id
                 .as_deref()
                 .ok_or(Error::MissingField("csid"))?,
-        )
-        .map_err(Error::Codec)?;
-        if session_id == [0; 16] {
-            return Err(Error::InvalidField("csid"));
-        }
+            "csid",
+        )?;
         let connection_id = if allow_empty_ccid && connection_id.is_empty() {
-            [0; 16]
+            ZERO_GUID
         } else {
-            let parsed = wire::parse_guid(connection_id).map_err(Error::Codec)?;
-            if parsed == [0; 16] {
-                return Err(Error::InvalidField("ccid"));
-            }
-            parsed
+            parse_nonzero_guid(connection_id, "ccid")?
         };
         Ok(Session {
             session_id,
@@ -216,7 +219,7 @@ pub async fn handle_request(
                 .await
             {
                 Ok(session)
-                    if session.session_id == [0; 16] || session.connection_id == [0; 16] =>
+                    if session.session_id == ZERO_GUID || session.connection_id == ZERO_GUID =>
                 {
                     Err(Refusal::Session)
                 }
@@ -237,7 +240,7 @@ pub async fn handle_request(
             .intend(&principal, session, authoritative)
             .await
             .and_then(|id| {
-                if id == [0; 16] {
+                if id == ZERO_GUID {
                     Err(Refusal::Session)
                 } else {
                     Ok(wire::build_intention_response(0, &wire::format_guid(&id)))
@@ -275,7 +278,7 @@ fn refusal(request: &wire::Request<'_>, reason: Refusal) -> Result<Reply, Error>
             // An initial request has no ID; provide a syntactically valid,
             // explicitly unassigned value without authorizing membership.
             let ccid = if ccid.is_empty() {
-                wire::format_guid(&[0; 16])
+                wire::format_guid(&ZERO_GUID)
             } else {
                 ccid.to_owned()
             };

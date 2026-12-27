@@ -2,7 +2,7 @@
 
 use md5::compute as md5_digest;
 
-pub const CONNECTION_MANAGER_PORT: u16 = 29900;
+pub const CONNECTION_MANAGER_PORT: u16 = crate::ports::GP;
 pub const SEARCH_MANAGER_PORT: u16 = 29901;
 pub const MESSAGE_END: &[u8] = b"\\final\\";
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -21,6 +21,10 @@ pub const MAX_NICK_BYTES: usize = 30;
 /// the client, where this service cannot see it happen, so it is refused
 /// here instead.
 pub const MAX_UNIQUE_NICK_BYTES: usize = 20;
+
+/// Longest `\statstring\` or `\locstring\` the client can hold:
+/// `GP_STATUS_STRING_LEN` / `GP_LOCATION_STRING_LEN` (256 less terminator).
+pub const MAX_STATUS_STRING_BYTES: usize = 255;
 
 /// Longest `\lt\` login ticket the client can hold.
 ///
@@ -84,59 +88,72 @@ impl std::fmt::Debug for LoginRequest<'_> {
     }
 }
 
+fn extract_fields_with_value<'a, const N: usize>(
+    message: &'a str,
+    expected_cmd: &str,
+    keys: [&'static str; N],
+) -> Result<(&'a str, [Option<&'a str>; N]), GpError> {
+    let (command, command_value, mut tokens) = split_fields_with_value(message)?;
+    if command != expected_cmd {
+        return Err(GpError::UnexpectedCommand);
+    }
+    let mut slots = [None; N];
+    while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
+        if let Some(index) = keys.iter().position(|&known| known == key)
+            && slots[index].replace(val).is_some()
+        {
+            return Err(GpError::InvalidField(keys[index]));
+        }
+    }
+    Ok((command_value, slots))
+}
+
+fn extract_fields<'a, const N: usize>(
+    message: &'a str,
+    expected_cmd: &str,
+    keys: [&'static str; N],
+) -> Result<[Option<&'a str>; N], GpError> {
+    extract_fields_with_value(message, expected_cmd, keys).map(|(_, slots)| slots)
+}
+
 /// Parse the pre-authenticated `\login\...\final\` message. Unknown fields are
 /// ignored because the shipped client adds platform-specific ones; known
 /// fields are length- and syntax-checked.
 pub fn parse_login(message: &str) -> Result<LoginRequest<'_>, GpError> {
-    let (command, mut tokens) = split_fields(message)?;
-    if command != "login" {
-        return Err(GpError::UnexpectedCommand);
-    }
+    let [
+        user_challenge,
+        auth_token,
+        client_response,
+        partner_id,
+        product_id,
+        namespace_id,
+        sdk_revision,
+        quiet,
+        port,
+        game_name,
+        user,
+        unique_nick,
+    ] = extract_fields(
+        message,
+        "login",
+        [
+            "challenge",
+            "authtoken",
+            "response",
+            "partnerid",
+            "productid",
+            "namespaceid",
+            "sdkrevision",
+            "quiet",
+            "port",
+            "gamename",
+            "user",
+            "uniquenick",
+        ],
+    )?;
 
-    let mut user_challenge: Option<&str> = None;
-    let mut auth_token: Option<&str> = None;
-    let mut client_response: Option<&str> = None;
-    let mut partner_id: Option<&str> = None;
-    let mut product_id: Option<&str> = None;
-    let mut namespace_id: Option<&str> = None;
-    let mut sdk_revision: Option<&str> = None;
-    let mut quiet: Option<&str> = None;
-    let mut port: Option<&str> = None;
-    let mut game_name: Option<&str> = None;
-    let mut user: Option<&str> = None;
-    let mut unique_nick: Option<&str> = None;
-
-    while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
-        let slot: Option<(&mut Option<&str>, &'static str)> = match key {
-            "challenge" => Some((&mut user_challenge, "challenge")),
-            "authtoken" => Some((&mut auth_token, "authtoken")),
-            "response" => Some((&mut client_response, "response")),
-            "partnerid" => Some((&mut partner_id, "partnerid")),
-            "productid" => Some((&mut product_id, "productid")),
-            "namespaceid" => Some((&mut namespace_id, "namespaceid")),
-            "sdkrevision" => Some((&mut sdk_revision, "sdkrevision")),
-            "quiet" => Some((&mut quiet, "quiet")),
-            "port" => Some((&mut port, "port")),
-            "gamename" => Some((&mut game_name, "gamename")),
-            "user" => Some((&mut user, "user")),
-            "uniquenick" => Some((&mut unique_nick, "uniquenick")),
-            _ => None,
-        };
-        if let Some((slot, field_name)) = slot
-            && slot.replace(val).is_some()
-        {
-            return Err(GpError::InvalidField(field_name));
-        }
-    }
-
-    let user_challenge = required_str(user_challenge, "challenge", MAX_USER_CHALLENGE_BYTES)?;
-    if !is_safe_value(user_challenge) {
-        return Err(GpError::InvalidField("challenge"));
-    }
-    let auth_token = required_str(auth_token, "authtoken", MAX_AUTH_TOKEN_BYTES)?;
-    if !is_safe_value(auth_token) {
-        return Err(GpError::InvalidField("authtoken"));
-    }
+    let user_challenge = required_safe_str(user_challenge, "challenge", MAX_USER_CHALLENGE_BYTES)?;
+    let auth_token = required_safe_str(auth_token, "authtoken", MAX_AUTH_TOKEN_BYTES)?;
 
     Ok(LoginRequest {
         user_challenge,
@@ -167,44 +184,131 @@ pub struct GetProfileRequest {
     pub operation_id: u32,
 }
 
+fn parse_nonzero_id(found: Option<&str>, name: &'static str) -> Result<u32, GpError> {
+    let raw = required_str(found, name, 10)?;
+    crate::wire::parse_ascii_digits::<u32>(raw)
+        .filter(|&number| number != 0)
+        .ok_or(GpError::InvalidField(name))
+}
+
 /// The game's stats callback queues this lookup for row display names.
 /// Native request: 0x00ac1158..0x00ac11f8; response parser: 0x00ac0280.
 pub fn parse_get_profile(message: &str) -> Result<GetProfileRequest, GpError> {
+    let [profile_id, session_key, operation_id] =
+        extract_fields(message, "getprofile", ["profileid", "sesskey", "id"])?;
+    Ok(GetProfileRequest {
+        profile_id: parse_nonzero_id(profile_id, "profileid")?,
+        session_key: parse_nonzero_id(session_key, "sesskey")?,
+        operation_id: parse_nonzero_id(operation_id, "id")?,
+    })
+}
+
+/// Parsed `\updatepro\` profile-attribute update (`gpSetInfoMask`, `gpSetInfoi`,
+/// `gpSetInfos`). Fire-and-forget on the wire: the SDK expects no reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateProfileRequest {
+    pub session_key: u32,
+    pub public_mask: Option<i32>,
+    pub partner_id: Option<i32>,
+}
+
+/// Parse `\updatepro\\sesskey\<n>[\publicmask\<m>][\partnerid\<p>]...\final\`.
+/// Unknown profile attribute keys are ignored after framing validation.
+///
+/// The GameSpy GP SDK (`gpiSendLocalInfo` / `gpiAddLocalInfo`) appends
+/// repeated `gpSetInfoMask` updates into `updateproBuffer` without
+/// deduplicating, so repeated `\publicmask\` fields are validated and resolved
+/// last-value-wins while framing-added `\sesskey\` and `\partnerid\` remain
+/// single-occurrence.
+pub fn parse_update_profile(message: &str) -> Result<UpdateProfileRequest, GpError> {
     let (command, mut tokens) = split_fields(message)?;
-    if command != "getprofile" {
+    if command != "updatepro" {
         return Err(GpError::UnexpectedCommand);
     }
-    let mut profile_id: Option<&str> = None;
-    let mut session_key: Option<&str> = None;
-    let mut operation_id: Option<&str> = None;
+    let mut session_key = None;
+    let mut public_mask = None;
+    let mut partner_id = None;
     while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
-        let slot: Option<(&mut Option<&str>, &'static str)> = match key {
-            "profileid" => Some((&mut profile_id, "profileid")),
-            "sesskey" => Some((&mut session_key, "sesskey")),
-            "id" => Some((&mut operation_id, "id")),
-            _ => None,
-        };
-        if let Some((slot, field_name)) = slot
-            && slot.replace(val).is_some()
-        {
-            return Err(GpError::InvalidField(field_name));
+        match key {
+            "sesskey" => {
+                if session_key.replace(val).is_some() {
+                    return Err(GpError::InvalidField("sesskey"));
+                }
+            }
+            "partnerid" => {
+                if partner_id.replace(val).is_some() {
+                    return Err(GpError::InvalidField("partnerid"));
+                }
+            }
+            "publicmask" => {
+                public_mask = parse_optional_number(Some(val), "publicmask")?;
+            }
+            _ => {}
         }
     }
-    let parse_id = |found: Option<&str>, name: &'static str| -> Result<u32, GpError> {
-        let raw = required_str(found, name, 10)?;
-        if !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(GpError::InvalidField(name));
-        }
-        let number: u32 = raw.parse().map_err(|_| GpError::InvalidField(name))?;
-        if number == 0 {
-            return Err(GpError::InvalidField(name));
-        }
-        Ok(number)
+    Ok(UpdateProfileRequest {
+        session_key: parse_nonzero_id(session_key, "sesskey")?,
+        public_mask,
+        partner_id: parse_optional_number(partner_id, "partnerid")?,
+    })
+}
+
+/// Parsed `\status\` presence update (`gpSetStatus`). Fire-and-forget on the wire.
+///
+/// `sesskey` is optional because GameSpy GP SDK revisions differ on whether
+/// `\status\` carries it; when present it must be a nonzero session key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusUpdate<'a> {
+    pub status: i32,
+    pub session_key: Option<u32>,
+    pub status_string: Option<&'a str>,
+    pub location_string: Option<&'a str>,
+}
+
+/// Parse `\status\<code_i32>[\sesskey\<n>][\statstring\...][\locstring\...]\final\`.
+pub fn parse_status(message: &str) -> Result<StatusUpdate<'_>, GpError> {
+    let (status_raw, [session_key, status_string, location_string]) =
+        extract_fields_with_value(message, "status", ["sesskey", "statstring", "locstring"])?;
+    if status_raw.is_empty() || status_raw.starts_with('+') {
+        return Err(GpError::InvalidField("status"));
+    }
+    let status = status_raw
+        .parse::<i32>()
+        .map_err(|_| GpError::InvalidField("status"))?;
+    let session_key = match session_key {
+        Some("") => return Err(GpError::InvalidField("sesskey")),
+        Some(raw) => Some(parse_nonzero_id(Some(raw), "sesskey")?),
+        None => None,
     };
-    Ok(GetProfileRequest {
-        profile_id: parse_id(profile_id, "profileid")?,
-        session_key: parse_id(session_key, "sesskey")?,
-        operation_id: parse_id(operation_id, "id")?,
+    if let Some(value) = status_string
+        && value.len() > MAX_STATUS_STRING_BYTES
+    {
+        return Err(GpError::FieldTooLong("statstring"));
+    }
+    if let Some(value) = location_string
+        && value.len() > MAX_STATUS_STRING_BYTES
+    {
+        return Err(GpError::FieldTooLong("locstring"));
+    }
+    Ok(StatusUpdate {
+        status,
+        session_key,
+        status_string,
+        location_string,
+    })
+}
+
+/// Parsed `\updateui\` user-info update. Fire-and-forget on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateUserInfoRequest {
+    pub session_key: u32,
+}
+
+/// Parse `\updateui\\sesskey\<n>...\final\`.
+pub fn parse_update_ui(message: &str) -> Result<UpdateUserInfoRequest, GpError> {
+    let [session_key] = extract_fields(message, "updateui", ["sesskey"])?;
+    Ok(UpdateUserInfoRequest {
+        session_key: parse_nonzero_id(session_key, "sesskey")?,
     })
 }
 
@@ -237,11 +341,7 @@ pub fn profile_info_response(
 /// what routes it to that operation rather than to the connection's global
 /// error callback.
 pub fn profile_info_error(operation_id: u32, message: &str) -> String {
-    let error = error_message_non_fatal(256, message);
-    format!(
-        "{}\\id\\{operation_id}\\final\\",
-        error.strip_suffix("\\final\\").unwrap()
-    )
+    error_with(256, false, message, Some(operation_id))
 }
 
 /// Server challenge message. The connect operation is always id 1 in the SDK.
@@ -296,21 +396,17 @@ pub fn login_response(success: &LoginSuccess<'_>) -> Result<String, GpError> {
         return Err(GpError::InvalidField("proof"));
     }
 
+    // The ticket sits between the nickname and the proof, which is where
+    // the SDK's own login response carries it. The client searches by key
+    // rather than by position, so the order is convention, not contract.
+    let (lt_key, lt_val) = if success.login_ticket.is_empty() {
+        ("", "")
+    } else {
+        ("\\lt\\", success.login_ticket)
+    };
     Ok(format!(
-        "\\lc\\2\\sesskey\\{}\\userid\\{}\\profileid\\{}\\uniquenick\\{}{}\\proof\\{}\\id\\1\\final\\",
-        success.sess_key,
-        success.user_id,
-        success.profile_id,
-        success.unique_nick,
-        // The ticket sits between the nickname and the proof, which is where
-        // the SDK's own login response carries it. The client searches by key
-        // rather than by position, so the order is convention, not contract.
-        if success.login_ticket.is_empty() {
-            String::new()
-        } else {
-            format!("\\lt\\{}", success.login_ticket)
-        },
-        success.proof
+        "\\lc\\2\\sesskey\\{}\\userid\\{}\\profileid\\{}\\uniquenick\\{}{lt_key}{lt_val}\\proof\\{}\\id\\1\\final\\",
+        success.sess_key, success.user_id, success.profile_id, success.unique_nick, success.proof,
     ))
 }
 
@@ -327,16 +423,16 @@ pub fn login_response(success: &LoginSuccess<'_>) -> Result<String, GpError> {
 /// Use [`error_message_non_fatal`] for an error the connection really does
 /// survive.
 pub fn error_message(code: u16, message: &str) -> String {
-    error_with(code, true, message)
+    error_with(code, true, message, None)
 }
 
 /// [`error_message`] without `\fatal\`, for an error that leaves the
 /// connection usable.
 pub fn error_message_non_fatal(code: u16, message: &str) -> String {
-    error_with(code, false, message)
+    error_with(code, false, message, None)
 }
 
-fn error_with(code: u16, fatal: bool, message: &str) -> String {
+fn error_with(code: u16, fatal: bool, message: &str, operation_id: Option<u32>) -> String {
     let mut sanitized = String::with_capacity(message.len().min(128));
     for character in message.chars() {
         let ch = match character {
@@ -352,7 +448,12 @@ fn error_with(code: u16, fatal: bool, message: &str) -> String {
         sanitized.push('.');
     }
     let fatal = if fatal { "\\fatal\\" } else { "" };
-    format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{sanitized}\\final\\")
+    match operation_id {
+        Some(id) => {
+            format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{sanitized}\\id\\{id}\\final\\")
+        }
+        None => format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{sanitized}\\final\\"),
+    }
 }
 
 /// Keep-alive the client answers on its presence connection.
@@ -515,80 +616,38 @@ impl FrameDecoder {
             return self.fail(GpError::NotDelimited);
         }
 
-        match self.state {
-            FrameState::Start => {
-                if byte == b'\\' {
-                    self.state = FrameState::CommandStart;
-                    Ok(false)
-                } else {
-                    self.fail(GpError::NotDelimited)
-                }
+        self.state = match (self.state, byte) {
+            (FrameState::Start, b'\\') => FrameState::CommandStart,
+            (FrameState::Start, _) => return self.fail(GpError::NotDelimited),
+            (FrameState::CommandStart, b'\\') => return self.fail(GpError::OddFieldCount),
+            (FrameState::CommandStart, _) => FrameState::Command,
+            (FrameState::Command, b'\\') => FrameState::CommandValue,
+            (FrameState::CommandValue, b'\\') => FrameState::Slash,
+            (FrameState::Slash, b'f') => FrameState::FinalPrefix(1),
+            (FrameState::Slash, b'\\') => return self.fail(GpError::NotDelimited),
+            (FrameState::Slash, _) => FrameState::Key,
+            (FrameState::FinalPrefix(5), b'\\') => {
+                self.state = FrameState::Final;
+                return Ok(true);
             }
-            FrameState::CommandStart => {
-                if byte == b'\\' {
-                    self.fail(GpError::OddFieldCount)
-                } else {
-                    self.state = FrameState::Command;
-                    Ok(false)
-                }
+            (FrameState::FinalPrefix(5), _) => FrameState::Key,
+            (FrameState::FinalPrefix(_), b'\\') => FrameState::Value,
+            (FrameState::FinalPrefix(matched), b) if b == FINAL_TOKEN[matched as usize] => {
+                FrameState::FinalPrefix(matched + 1)
             }
-            FrameState::Command => {
-                if byte == b'\\' {
-                    self.state = FrameState::CommandValue;
-                }
-                Ok(false)
-            }
-            FrameState::CommandValue => {
-                if byte == b'\\' {
-                    self.state = FrameState::Slash;
-                }
-                Ok(false)
-            }
-            FrameState::Slash => match byte {
-                b'f' => {
-                    self.state = FrameState::FinalPrefix(1);
-                    Ok(false)
-                }
-                b'\\' => self.fail(GpError::NotDelimited),
-                _ => {
-                    self.state = FrameState::Key;
-                    Ok(false)
-                }
-            },
-            FrameState::FinalPrefix(matched) => {
-                if matched == 5 {
-                    if byte == b'\\' {
-                        self.state = FrameState::Final;
-                        Ok(true)
-                    } else {
-                        self.state = FrameState::Key;
-                        Ok(false)
-                    }
-                } else if byte == b'\\' {
-                    self.state = FrameState::Value;
-                    Ok(false)
-                } else if byte == FINAL_TOKEN[matched as usize] {
-                    self.state = FrameState::FinalPrefix(matched + 1);
-                    Ok(false)
-                } else {
-                    self.state = FrameState::Key;
-                    Ok(false)
-                }
-            }
-            FrameState::Key => {
-                if byte == b'\\' {
-                    self.state = FrameState::Value;
-                }
-                Ok(false)
-            }
-            FrameState::Value => {
-                if byte == b'\\' {
-                    self.state = FrameState::Slash;
-                }
-                Ok(false)
-            }
-            FrameState::Final | FrameState::Failed(_) => unreachable!(),
-        }
+            (FrameState::FinalPrefix(_), _) => FrameState::Key,
+            (FrameState::Key, b'\\') => FrameState::Value,
+            (FrameState::Value, b'\\') => FrameState::Slash,
+            (
+                FrameState::Command
+                | FrameState::CommandValue
+                | FrameState::Key
+                | FrameState::Value,
+                _,
+            ) => self.state,
+            (FrameState::Final | FrameState::Failed(_), _) => unreachable!(),
+        };
+        Ok(false)
     }
 
     /// Feed a chunk of wire bytes into the state machine.
@@ -641,6 +700,13 @@ fn parse_fields(message: &str) -> Result<Fields<'_>, GpError> {
 }
 
 fn split_fields(message: &str) -> Result<(&str, std::str::Split<'_, char>), GpError> {
+    let (command, _command_value, tokens) = split_fields_with_value(message)?;
+    Ok((command, tokens))
+}
+
+fn split_fields_with_value(
+    message: &str,
+) -> Result<(&str, &str, std::str::Split<'_, char>), GpError> {
     let bytes = message.as_bytes();
     if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(GpError::MessageTooLong);
@@ -665,8 +731,8 @@ fn split_fields(message: &str) -> Result<(&str, std::str::Split<'_, char>), GpEr
     let body = &message[1..message.len() - MESSAGE_END.len()];
     let mut tokens = body.split('\\');
     let command = tokens.next().expect("FrameDecoder validated command");
-    let _command_value = tokens.next().expect("FrameDecoder validated command value");
-    Ok((command, tokens))
+    let command_value = tokens.next().expect("FrameDecoder validated command value");
+    Ok((command, command_value, tokens))
 }
 
 #[cfg(test)]
@@ -711,6 +777,16 @@ fn parse_optional_number<T: std::str::FromStr>(
         Some(_) => Err(GpError::InvalidField(key)),
         None => Ok(None),
     }
+}
+
+fn required_safe_str<'a>(
+    found: Option<&'a str>,
+    key: &'static str,
+    max: usize,
+) -> Result<&'a str, GpError> {
+    let value = found.ok_or(GpError::MissingField(key))?;
+    check_text(value, key, max)?;
+    Ok(value)
 }
 
 fn check_text(value: &str, key: &'static str, max: usize) -> Result<(), GpError> {

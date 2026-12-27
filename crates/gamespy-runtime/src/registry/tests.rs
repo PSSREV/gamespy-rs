@@ -244,3 +244,138 @@ fn earlier_instant_from_concurrent_reader_never_panics_or_rewinds_deadline() {
         Availability::Listable
     );
 }
+
+#[test]
+fn new_instance_from_same_source_socket_replaces_unexited_session_while_preserving_other_nat_ports()
+{
+    let mut registry = SessionRegistry::<Metadata>::with_ttl(Duration::from_secs(90));
+    let start = Instant::now();
+    let host_a: SocketAddr = "203.0.113.5:6500".parse().unwrap();
+    let host_a_v6_mapped: SocketAddr = "[::ffff:203.0.113.5]:6500".parse().unwrap();
+    let host_b: SocketAddr = "203.0.113.5:51002".parse().unwrap();
+
+    let id_a_old = SessionId::new(host_a, [0, 0, 0, 1]);
+    let id_b = SessionId::new(host_b, [0, 0, 0, 2]);
+    let id_a_new = SessionId::new(host_a_v6_mapped, [0, 0, 0, 3]);
+
+    let make = |source: SocketAddr, hostport: u16| SessionData {
+        preferences: (),
+        source,
+        advertised_port: hostport,
+        local_port: Some(6500),
+        natneg: true,
+        baseline: qr2::BaselineKeys {
+            hostport: Some(hostport),
+            ..Default::default()
+        },
+        custom: HashMap::new(),
+    };
+
+    registry.heartbeat(id_a_old, make(host_a, 5476), start);
+    registry.heartbeat(id_b, make(host_b, 5476), start + Duration::from_secs(1));
+    assert_eq!(registry.listable(start + Duration::from_secs(1)).len(), 2);
+
+    // Same source socket re-announces with a new instance key (unacknowledged exit).
+    let later = start + Duration::from_secs(5);
+    registry.heartbeat(id_a_new, make(host_a_v6_mapped, 5476), later);
+
+    assert_eq!(registry.availability(&id_a_old, later), Availability::Gone);
+    assert_eq!(
+        registry.availability(&id_a_new, later),
+        Availability::Listable
+    );
+    assert_eq!(registry.availability(&id_b, later), Availability::Listable);
+    assert_eq!(registry.len(), 2);
+}
+
+#[test]
+fn locate_ref_prefers_most_recently_seen_session_on_same_ip_and_port_tie() {
+    let mut registry = SessionRegistry::<Metadata>::with_ttl(Duration::from_secs(90));
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(10);
+    let t2 = t0 + Duration::from_secs(20);
+
+    let ghost_peer: SocketAddr = "203.0.113.5:51001".parse().unwrap();
+    let fresh_peer: SocketAddr = "203.0.113.5:51002".parse().unwrap();
+    let sibling_peer: SocketAddr = "203.0.113.5:51003".parse().unwrap();
+
+    // Lexicographically smaller instance key is older; newer session must win ties.
+    let ghost_id = SessionId::new(ghost_peer, [0x00, 0x00, 0x00, 0x01]);
+    let fresh_id = SessionId::new(fresh_peer, [0xff, 0xff, 0xff, 0xff]);
+    let sibling_id = SessionId::new(sibling_peer, [0x00, 0x00, 0x00, 0x02]);
+
+    let make = |source: SocketAddr, hostport: u16| SessionData {
+        preferences: (),
+        source,
+        advertised_port: hostport,
+        local_port: Some(6500),
+        natneg: true,
+        baseline: qr2::BaselineKeys {
+            hostport: Some(hostport),
+            ..Default::default()
+        },
+        custom: HashMap::new(),
+    };
+
+    registry.heartbeat(ghost_id, make(ghost_peer, 5476), t0);
+    registry.heartbeat(sibling_id, make(sibling_peer, 7777), t0);
+    registry.heartbeat(fresh_id, make(fresh_peer, 5476), t1);
+
+    assert_eq!(
+        registry
+            .locate_ref([203, 0, 113, 5], Some(5476), 6500, t1)
+            .unwrap()
+            .0,
+        fresh_id
+    );
+    assert_eq!(
+        registry
+            .locate_ref([203, 0, 113, 5], None, 6500, t1)
+            .unwrap()
+            .0,
+        fresh_id
+    );
+    // Distinct explicit port behind the same NAT still resolves accurately despite being older.
+    assert_eq!(
+        registry
+            .locate_ref([203, 0, 113, 5], Some(7777), 6500, t1)
+            .unwrap()
+            .0,
+        sibling_id
+    );
+
+    // Refreshing the older entry makes it fresher and wins the same-port tie.
+    assert_eq!(
+        registry.keepalive(ghost_id, t2),
+        KeepaliveOutcome::Refreshed
+    );
+    assert_eq!(
+        registry
+            .locate_ref([203, 0, 113, 5], Some(5476), 6500, t2)
+            .unwrap()
+            .0,
+        ghost_id
+    );
+}
+
+#[test]
+fn heartbeat_with_zero_source_port_does_not_evict_sibling_sessions() {
+    let mut registry = SessionRegistry::<Metadata>::with_ttl(Duration::from_secs(60));
+    let t0 = Instant::now();
+    let placeholder_source: SocketAddr = "203.0.113.9:0".parse().unwrap();
+    let first = SessionId::new(placeholder_source, [1, 1, 1, 1]);
+    let second = SessionId::new(placeholder_source, [2, 2, 2, 2]);
+    let make = || SessionData {
+        preferences: (),
+        source: placeholder_source,
+        advertised_port: 6500,
+        local_port: None,
+        natneg: false,
+        baseline: qr2::BaselineKeys::default(),
+        custom: HashMap::new(),
+    };
+
+    registry.heartbeat(first, make(), t0);
+    registry.heartbeat(second, make(), t0);
+    assert_eq!(registry.listable(t0).len(), 2);
+}

@@ -101,6 +101,7 @@ impl Authority {
             peer_key_exponent: hex(&peer_key.key.e_bytes()),
             server_data: hex(&policy.server_data),
             signature: String::new(),
+            timestamp: None,
         };
         let transcript = certificate.transcript()?;
         let signature = self
@@ -114,7 +115,7 @@ impl Authority {
         let private_bytes = Zeroizing::new(peer_key.key.d().to_be_bytes());
         let private_bytes = minimal(&private_bytes);
         let binding = CredentialBinding {
-            id: CredentialId(certificate_id(&certificate)?),
+            id: CredentialId(certificate_id(&certificate, &transcript, &signature)),
             issuer: self.verifier.fingerprint,
             game_id,
             proof: Zeroizing::new(md5::compute(private_bytes).0),
@@ -203,8 +204,8 @@ impl Verifier {
             .verify(md5_padding(), &md5::compute(&transcript).0, &signature)
             .map_err(|_| Error::InvalidSignature)?;
         Ok(VerifiedCertificate {
+            id: CredentialId(certificate_id(certificate, &transcript, &signature)),
             certificate: certificate.clone(),
-            id: CredentialId(certificate_id(certificate)?),
             issuer: self.fingerprint,
         })
     }
@@ -256,7 +257,7 @@ impl Verifier {
         binding: &CredentialBinding,
         context: VerificationContext,
     ) -> Result<VerifiedCredential, Error> {
-        let request = gamespy_proto::competition::parse_request(
+        let (request, xml) = gamespy_proto::competition::parse_request_with_envelope(
             credentials.content_type,
             credentials.request_body,
         )
@@ -268,22 +269,6 @@ impl Verifier {
         {
             return Err(Error::CredentialMismatch);
         }
-        let media = credentials
-            .content_type
-            .unwrap_or("text/xml")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let records;
-        let xml = if media.eq_ignore_ascii_case("application/dime") {
-            records = gamespy_proto::competition::parse_dime(credentials.request_body)
-                .map_err(|_| Error::CredentialMismatch)?;
-            records.first().ok_or(Error::CredentialMismatch)?.data
-        } else {
-            credentials.request_body
-        };
-        let xml = std::str::from_utf8(xml).map_err(|_| Error::CredentialMismatch)?;
         self.authenticate(
             &authservice::parse_certificate(xml)?,
             credentials.proof,
@@ -330,7 +315,18 @@ impl IssuedCredential {
     /// Contains private peer d. Send on the protected login transport only;
     /// never log/cache publicly. The returned buffer is zeroized on drop.
     pub fn response_xml(&self) -> Zeroizing<String> {
-        Zeroizing::new(authservice::build_remote_auth_response(
+        self.response_xml_for(authservice::AuthDialect::Standard)
+    }
+
+    /// Dialect-aware counterpart to [`Self::response_xml`].
+    ///
+    /// For [`authservice::AuthDialect::WithGameId`], emits the
+    /// `LoginRemoteAuthWithGameIdResult` root and the dialect's unsigned extra
+    /// certificate elements without altering the signed transcript or
+    /// [`CredentialId`].
+    pub fn response_xml_for(&self, dialect: authservice::AuthDialect) -> Zeroizing<String> {
+        Zeroizing::new(authservice::build_remote_auth_response_for(
+            dialect,
             &self.certificate,
             &self.peer_private_hex,
         ))
@@ -451,10 +447,10 @@ fn md5_padding() -> Pkcs1v15Sign {
         ]),
     }
 }
-fn certificate_id(certificate: &LoginCertificate) -> Result<[u8; 32], Error> {
+fn certificate_id(certificate: &LoginCertificate, transcript: &[u8], signature: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"gamespy-credential-v1\0");
-    hash.update(certificate.transcript()?);
+    hash.update(transcript);
     // SDK signatures concatenate variable fields without lengths. Bind their
     // boundaries separately so moving bytes between nicknames cannot reuse
     // retained credentials even if the legacy signature still verifies.
@@ -475,8 +471,8 @@ fn certificate_id(certificate: &LoginCertificate) -> Result<[u8; 32], Error> {
     ] {
         hash.update((len as u32).to_le_bytes());
     }
-    hash.update(certificate.signature_bytes()?);
-    Ok(hash.finalize().into())
+    hash.update(signature);
+    hash.finalize().into()
 }
 fn minimal(bytes: &[u8]) -> &[u8] {
     &bytes[bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len())..]

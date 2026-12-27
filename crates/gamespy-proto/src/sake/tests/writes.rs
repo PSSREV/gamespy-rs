@@ -206,3 +206,40 @@ fn write_parser_enforces_size_envelope_namespaces_and_top_level_scalar_validity(
         b"POST /SakeStorageServer/StorageServer.asmx HTTP/2\r\n\r\n"
     ));
 }
+
+#[test]
+fn binary_data_write_fields_validate_base64_and_convert_via_as_value() {
+    let body = write(concat!(
+        "<RecordField><name>profile</name><value><binaryDataValue><value>AQI\r\nDBA==</value></binaryDataValue></value></RecordField>",
+        "<RecordField><name>empty</name><binaryDataValue><value/></binaryDataValue></RecordField>",
+        "<RecordField><name>pad1_ok</name><binaryDataValue><value>AQI=</value></binaryDataValue></RecordField>",
+        "<RecordField><name>pad2_ok</name><binaryDataValue><value>/w==</value></binaryDataValue></RecordField>",
+        "<RecordField><name>bad_len</name><binaryDataValue><value>ABC</value></binaryDataValue></RecordField>",
+        "<RecordField><name>bad_char</name><binaryDataValue><value>AB!D</value></binaryDataValue></RecordField>",
+        "<RecordField><name>bad_pad</name><binaryDataValue><value>A===</value></binaryDataValue></RecordField>",
+        "<RecordField><name>inner_pad</name><binaryDataValue><value>AA=A</value></binaryDataValue></RecordField>",
+        "<RecordField><name>noncanon_pad1</name><binaryDataValue><value>AAB=</value></binaryDataValue></RecordField>",
+        "<RecordField><name>noncanon_pad2</name><binaryDataValue><value>AB==</value></binaryDataValue></RecordField>"
+    ));
+    let parsed = parse_write(&body).unwrap();
+    assert_eq!(parsed.unreadable, 0);
+    assert_eq!(
+        parsed.fields[0].as_value(),
+        Some(Value::Binary("AQIDBA==".into()))
+    );
+    assert_eq!(
+        parsed.fields[1].as_value(),
+        Some(Value::Binary(String::new()))
+    );
+    assert_eq!(
+        parsed.fields[2].as_value(),
+        Some(Value::Binary("AQI=".into()))
+    );
+    assert_eq!(
+        parsed.fields[3].as_value(),
+        Some(Value::Binary("/w==".into()))
+    );
+    for bad in &parsed.fields[4..] {
+        assert_eq!(bad.as_value(), None, "{}", bad.name);
+    }
+}

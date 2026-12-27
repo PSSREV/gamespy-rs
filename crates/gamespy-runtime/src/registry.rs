@@ -66,7 +66,24 @@ pub struct SessionData<P = ()> {
     pub custom: HashMap<Arc<str>, qr2::FieldValue>,
 }
 
+/// Resolve the first non-zero game port in GameSpy's `["publicport", "hostport", "localport"]` order.
+pub(crate) fn baseline_port(baseline: &qr2::BaselineKeys) -> Option<u16> {
+    [baseline.publicport, baseline.hostport, baseline.localport]
+        .into_iter()
+        .flatten()
+        .find(|&port| port != 0)
+}
+
 impl<P> SessionData<P> {
+    /// Resolve the advertised game port for browser listings, server-info
+    /// replies, and follow-up matching, preferring `advertised_port` and
+    /// falling back to typed baseline port keys when zero.
+    pub(crate) fn effective_port(&self) -> Option<u16> {
+        std::num::NonZeroU16::new(self.advertised_port)
+            .map(u16::from)
+            .or_else(|| baseline_port(&self.baseline))
+    }
+
     /// Look up any present baseline or registered custom key as a [`qr2::FieldValue`].
     pub fn get(&self, key: &str) -> Option<qr2::FieldValue> {
         self.with_field(key, Clone::clone)
@@ -144,6 +161,12 @@ struct Entry<P> {
     last_seen: Instant,
 }
 
+impl<P> Entry<P> {
+    fn is_live(&self, now: Instant, ttl: Duration) -> bool {
+        now.saturating_duration_since(self.last_seen) <= ttl
+    }
+}
+
 /// The outcome of moving a session's deadline — by a keepalive
 /// ([`SessionRegistry::keepalive`]) or by another packet that is evidence the
 /// host is still there ([`SessionRegistry::refresh`]) — so a caller can log
@@ -194,14 +217,6 @@ pub trait Policy: Default {
     }
 }
 
-/// Which [`Policy`] hook a deadline move reports itself through. The deadline
-/// rule is one rule and lives in [`SessionRegistry::touch`]; only the hook and
-/// the reason differ.
-#[derive(Clone, Copy)]
-enum Touch {
-    Keepalive,
-    Refresh,
-}
 #[derive(Debug)]
 pub struct SessionRegistry<P: Policy> {
     entries: HashMap<SessionId, Entry<P::Preferences>>,
@@ -230,6 +245,14 @@ impl<P: Policy> SessionRegistry<P> {
     pub fn ttl(&self) -> Duration {
         self.ttl
     }
+    /// Insert or refresh a verified host session.
+    ///
+    /// When `data.source.port() != 0`, any other stored session sharing the
+    /// exact same canonical `(ip, port)` source socket is silently evicted
+    /// (without firing a [`Policy`] hook) so a host that re-announced with a
+    /// new `instance_key` after a lost UDP `statechanged=2` exit does not leave
+    /// a ghost behind. Distinct hosts behind the same NAT use distinct source
+    /// ports and stay isolated; placeholder `port == 0` entries skip eviction.
     pub fn heartbeat(
         &mut self,
         id: SessionId,
@@ -237,6 +260,12 @@ impl<P: Policy> SessionRegistry<P> {
         now: Instant,
     ) {
         self.policy.heartbeat(id, &mut data, now);
+        if data.source.port() != 0 {
+            let source = crate::net::canonical_addr(data.source);
+            self.entries.retain(|existing_id, existing| {
+                *existing_id == id || crate::net::canonical_addr(existing.data.source) != source
+            });
+        }
         let last_seen = self
             .entries
             .get(&id)
@@ -259,7 +288,7 @@ impl<P: Policy> SessionRegistry<P> {
     /// lifetime, such as how recently a profile hosted from an address, is
     /// entitled to see a keepalive that arrived too late to list anything.
     pub fn keepalive(&mut self, id: SessionId, now: Instant) -> KeepaliveOutcome {
-        self.touch(id, now, Touch::Keepalive)
+        self.touch(id, now, Policy::keepalive)
     }
 
     /// Move an admitted session's deadline without touching what it
@@ -294,29 +323,28 @@ impl<P: Policy> SessionRegistry<P> {
     /// heartbeat is strictly more evidence, carrying a key block that
     /// validated and named the right title.
     pub fn refresh(&mut self, id: SessionId, now: Instant) -> KeepaliveOutcome {
-        self.touch(id, now, Touch::Refresh)
+        self.touch(id, now, Policy::refresh)
     }
 
     /// The one deadline rule behind [`Self::keepalive`] and [`Self::refresh`].
-    fn touch(&mut self, id: SessionId, now: Instant, kind: Touch) -> KeepaliveOutcome {
-        let ttl = self.ttl;
-        match self.entries.get_mut(&id) {
-            Some(entry) => {
-                let expired = now.saturating_duration_since(entry.last_seen) > ttl;
-                if !expired {
-                    entry.last_seen = entry.last_seen.max(now);
-                }
-                match kind {
-                    Touch::Keepalive => self.policy.keepalive(id, &entry.data, now),
-                    Touch::Refresh => self.policy.refresh(id, &entry.data, now),
-                }
-                if expired {
-                    KeepaliveOutcome::Expired
-                } else {
-                    KeepaliveOutcome::Refreshed
-                }
-            }
-            None => KeepaliveOutcome::UnknownInstance,
+    fn touch(
+        &mut self,
+        id: SessionId,
+        now: Instant,
+        notify: fn(&mut P, SessionId, &SessionData<P::Preferences>, Instant),
+    ) -> KeepaliveOutcome {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return KeepaliveOutcome::UnknownInstance;
+        };
+        let live = entry.is_live(now, self.ttl);
+        if live {
+            entry.last_seen = entry.last_seen.max(now);
+        }
+        notify(&mut self.policy, id, &entry.data, now);
+        if live {
+            KeepaliveOutcome::Refreshed
+        } else {
+            KeepaliveOutcome::Expired
         }
     }
     pub fn exit(&mut self, id: &SessionId) -> bool {
@@ -330,24 +358,18 @@ impl<P: Policy> SessionRegistry<P> {
     /// message is one unacknowledged datagram and may never arrive.
     pub fn sweep(&mut self, now: Instant) -> Vec<SessionId> {
         let ttl = self.ttl;
-        let mut expired = Vec::new();
-        self.entries.retain(|id, entry| {
-            let live = now.saturating_duration_since(entry.last_seen) <= ttl;
-            if !live {
-                expired.push(*id);
-            }
-            live
-        });
-        expired
+        self.entries
+            .extract_if(|_, entry| !entry.is_live(now, ttl))
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Whether this session would be offered to a browser request now.
     pub fn availability(&self, id: &SessionId, now: Instant) -> Availability {
-        match self.entries.get(id) {
-            Some(entry) if now.saturating_duration_since(entry.last_seen) <= self.ttl => {
-                Availability::Listable
-            }
-            _ => Availability::Gone,
+        if self.live_entry(id, now).is_some() {
+            Availability::Listable
+        } else {
+            Availability::Gone
         }
     }
 
@@ -355,8 +377,24 @@ impl<P: Policy> SessionRegistry<P> {
     pub fn live_entry(&self, id: &SessionId, now: Instant) -> Option<&SessionData<P::Preferences>> {
         self.entries
             .get(id)
-            .filter(|entry| now.saturating_duration_since(entry.last_seen) <= self.ttl)
+            .filter(|entry| entry.is_live(now, self.ttl))
             .map(|entry| &entry.data)
+    }
+
+    fn live_sorted(
+        &self,
+        now: Instant,
+        mut keep: impl FnMut(&SessionId) -> bool,
+    ) -> Vec<(SessionId, &SessionData<P::Preferences>)> {
+        let mut live: Vec<(SessionId, &SessionData<P::Preferences>)> = self
+            .entries
+            .iter()
+            .filter(|(id, entry)| entry.is_live(now, self.ttl) && keep(id))
+            .map(|(id, entry)| (*id, &entry.data))
+            .collect();
+        // Stable order, so two identical states produce identical replies.
+        live.sort_by_key(|(id, _)| (id.peer_ip, id.instance_key));
+        live
     }
 
     /// Locate one live session matching a browser follow-up without cloning
@@ -368,17 +406,27 @@ impl<P: Policy> SessionRegistry<P> {
         query_port: u16,
         now: Instant,
     ) -> Option<(SessionId, &SessionData<P::Preferences>)> {
-        let mut same_host: Vec<(SessionId, &SessionData<P::Preferences>)> = self
+        let mut same_host: Vec<(SessionId, Instant, &SessionData<P::Preferences>)> = self
             .entries
             .iter()
             .filter(|(id, entry)| {
-                now.saturating_duration_since(entry.last_seen) <= self.ttl
-                    && crate::net::ipv4_octets(id.peer_ip) == Some(address)
+                entry.is_live(now, self.ttl) && crate::net::ipv4_octets(id.peer_ip) == Some(address)
             })
-            .map(|(id, entry)| (*id, &entry.data))
+            .map(|(id, entry)| (*id, entry.last_seen, &entry.data))
             .collect();
-        same_host.sort_by_key(|(id, _)| (id.peer_ip, id.instance_key));
-        crate::discovery::select_located(&same_host, port, query_port)
+        // Prefer the most recently seen live session when multiple entries on
+        // the same host IP tie on port (for example, a new session replacing an
+        // un-exited one after a NAT source-port change), with deterministic
+        // fallback ordering when timestamps are equal.
+        same_host.sort_by_key(|(id, last_seen, _)| {
+            (std::cmp::Reverse(*last_seen), id.peer_ip, id.instance_key)
+        });
+        let candidates: Vec<(SessionId, &SessionData<P::Preferences>)> = same_host
+            .into_iter()
+            .map(|(id, _, data)| (id, data))
+            .collect();
+        crate::discovery::select_located_index(&candidates, port, query_port)
+            .map(|index| candidates[index])
     }
 
     /// Every session a list reply may contain, without mutating anything.
@@ -386,15 +434,7 @@ impl<P: Policy> SessionRegistry<P> {
     /// Entries past their deadline are filtered here as well as swept, so a
     /// reply cannot list a stale host just because no sweep has run yet.
     pub fn listable(&self, now: Instant) -> Vec<(SessionId, &SessionData<P::Preferences>)> {
-        let mut live: Vec<(SessionId, &SessionData<P::Preferences>)> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| now.saturating_duration_since(entry.last_seen) <= self.ttl)
-            .map(|(id, entry)| (*id, &entry.data))
-            .collect();
-        // Stable order, so two identical states produce identical replies.
-        live.sort_by_key(|(id, _)| (id.peer_ip, id.instance_key));
-        live
+        self.live_sorted(now, |_| true)
     }
 
     pub fn len(&self) -> usize {

@@ -46,7 +46,69 @@ impl Runtime {
         remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> Result<Login, Refusal>,
         retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
     ) -> Handled {
-        handle_parsed(self, parsed, keep_alive, cert_login, remote_auth, retain)
+        let reply = |body, summary: &str| Handled {
+            outcome: Outcome::Reply { body, keep_alive },
+            summary: summary.into(),
+        };
+        match parsed {
+            Ok(AuthRequest::CertLogin(login)) => {
+                let dialect = login.dialect;
+                match cert_login(login) {
+                    Ok(answer)
+                        if valid_token(&answer.auth_token)
+                            && valid_token(&answer.partner_challenge) =>
+                    {
+                        reply(
+                            authservice::build_cert_login_response_for(dialect, &answer),
+                            "LoginPs3Cert: issued",
+                        )
+                    }
+                    _ => reply(
+                        authservice::build_cert_login_error_for(
+                            dialect,
+                            authservice::response_code::SERVER_ERROR,
+                        ),
+                        "LoginPs3Cert: refused",
+                    ),
+                }
+            }
+            Ok(AuthRequest::RemoteAuth(request_login)) => {
+                let dialect = request_login.dialect;
+                let issue = || {
+                    let login = remote_auth(request_login)?;
+                    let expected_game_id = dialect
+                        .remote_auth_requires_game_id()
+                        .then_some(i64::from(login.game_id));
+                    if request_login.partner_code != Some(i64::from(login.identity.partner_code))
+                        || request_login.namespace_id
+                            != Some(i64::from(login.identity.namespace_id))
+                        || request_login.game_id != expected_game_id
+                    {
+                        return Err(Refusal::Authentication);
+                    }
+                    let issued = self.authority.issue(login).map_err(|_| Refusal::Policy)?;
+                    retain(issued.binding())?;
+                    Ok::<_, Refusal>(issued)
+                };
+                match issue() {
+                    Ok(issued) => reply(
+                        issued.response_xml_for(dialect).to_string(),
+                        "LoginRemoteAuth: issued",
+                    ),
+                    Err(_) => reply(
+                        authservice::build_remote_auth_error_for(
+                            dialect,
+                            authservice::response_code::SERVER_ERROR,
+                        ),
+                        "LoginRemoteAuth: refused",
+                    ),
+                }
+            }
+            Err(error) => Handled {
+                outcome: Outcome::Drop,
+                summary: format!("AuthService: malformed request ({error:?})"),
+            },
+        }
     }
 }
 impl std::fmt::Debug for Runtime {
@@ -86,71 +148,13 @@ pub fn handle_request(
     retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
 ) -> Handled {
     let parsed = authservice::parse_request_strict(&request.body);
-    handle_parsed(
-        runtime,
+    runtime.handle_parsed_request(
         parsed.as_ref().map_err(|error| *error),
         request.keep_alive,
         cert_login,
         remote_auth,
         retain,
     )
-}
-
-fn handle_parsed(
-    runtime: &Runtime,
-    parsed: Result<&AuthRequest, authservice::AuthError>,
-    keep_alive: bool,
-    cert_login: impl FnOnce(&authservice::CertLoginRequest) -> Result<CertLoginResponse, Refusal>,
-    remote_auth: impl FnOnce(&authservice::RemoteAuthRequest) -> Result<Login, Refusal>,
-    retain: impl FnOnce(&CredentialBinding) -> Result<(), Refusal>,
-) -> Handled {
-    let reply = |body, summary: &str| Handled {
-        outcome: Outcome::Reply { body, keep_alive },
-        summary: summary.into(),
-    };
-    match parsed {
-        Ok(AuthRequest::CertLogin(login)) => match cert_login(login) {
-            Ok(answer)
-                if valid_token(&answer.auth_token) && valid_token(&answer.partner_challenge) =>
-            {
-                reply(
-                    authservice::build_cert_login_response(&answer),
-                    "LoginPs3Cert: issued",
-                )
-            }
-            _ => reply(
-                authservice::build_cert_login_error(authservice::response_code::SERVER_ERROR),
-                "LoginPs3Cert: refused",
-            ),
-        },
-        Ok(AuthRequest::RemoteAuth(request_login)) => {
-            let issue = || {
-                let login = remote_auth(request_login)?;
-                if request_login.partner_code != Some(i64::from(login.identity.partner_code))
-                    || request_login.namespace_id != Some(i64::from(login.identity.namespace_id))
-                {
-                    return Err(Refusal::Authentication);
-                }
-                let issued = runtime
-                    .authority
-                    .issue(login)
-                    .map_err(|_| Refusal::Policy)?;
-                retain(issued.binding())?;
-                Ok::<_, Refusal>(issued)
-            };
-            match issue() {
-                Ok(issued) => reply(issued.response_xml().to_string(), "LoginRemoteAuth: issued"),
-                Err(_) => reply(
-                    authservice::build_remote_auth_error(authservice::response_code::SERVER_ERROR),
-                    "LoginRemoteAuth: refused",
-                ),
-            }
-        }
-        Err(error) => Handled {
-            outcome: Outcome::Drop,
-            summary: format!("AuthService: malformed request ({error:?})"),
-        },
-    }
 }
 
 fn valid_token(value: &str) -> bool {

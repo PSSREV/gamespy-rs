@@ -8,7 +8,7 @@ use crate::{
         VerifyCredentialResponse, WireError, active_accounts_response, active_hosts_response,
         profile_peer_response, ticket_response, verify_credential_response,
     },
-    bootstrap,
+    auth_hooks::{AuthHookFactory, HookRegistration, TitleAuthHooks},
     credentials::{Credentials, ParsedRemoteAuthPolicy},
     rpc::{self, Failure, Peer},
 };
@@ -32,6 +32,7 @@ const MIN_REQUEST_BYTES: u32 = 1024;
 const MAX_REQUEST_BYTES: u32 = 1024 * 1024;
 const MAX_HTTP_HOSTS: usize = 16;
 const MAX_BROWSER_FIELDS: usize = 64;
+const MAX_REGISTERED_KEYS: usize = 256;
 const MAX_DETACHED_SESSION_TTL_SECONDS: u64 = session::MAX_DETACHED_LIFETIME.as_secs();
 
 pub(crate) fn exactly_one<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
@@ -44,10 +45,18 @@ pub(crate) fn exactly_one<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so
 /// dual-stack listeners and IPv4 reverse-proxy headers agree on peer identity.
 pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-    }
+    ip.to_canonical()
+}
+
+pub(crate) fn is_valid_game_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(gamespy_proto::natneg::is_routing_name_byte)
+}
+
+fn saturating_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
@@ -62,6 +71,27 @@ pub(crate) fn strip_host_port(host: &str) -> &str {
     } else {
         host.split_once(':').map_or(host, |(name, _)| name)
     }
+}
+
+fn is_valid_filter_field(field: &str) -> bool {
+    (1..=64).contains(&field.len())
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Custom QR2 keys (`qr2_register_key`) are NUL-terminated on the wire and
+/// backslash-delimited in ServerBrowser field lists, so some titles register
+/// keys with internal spaces (e.g. `SERVER FLAGS`). Keep leading/trailing or
+/// repeated spaces, punctuation, and control bytes rejected.
+fn is_valid_qr2_registered_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && !key.starts_with(' ')
+        && !key.ends_with(' ')
+        && !key.contains("  ")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' '))
 }
 
 pub(crate) struct TitleConfig {
@@ -87,20 +117,10 @@ impl TryFrom<Registration> for TitleConfig {
     type Error = &'static str;
 
     fn try_from(reg: Registration) -> Result<Self, Self::Error> {
-        if !(1..=64).contains(&reg.title_id.len())
-            || !reg
-                .title_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !crate::auth_hooks::is_valid_title_id(&reg.title_id) {
             return Err("invalid title_id");
         }
-        if !(1..=63).contains(&reg.game_name.len())
-            || !reg
-                .game_name
-                .bytes()
-                .all(gamespy_proto::natneg::is_routing_name_byte)
-        {
+        if !is_valid_game_name(&reg.game_name) {
             return Err("invalid game name");
         }
         if reg.game_id <= 0
@@ -160,17 +180,16 @@ impl TryFrom<Registration> for TitleConfig {
         }
         if reg.boolean_fields.len() > MAX_BROWSER_FIELDS
             || reg.deferred_fields.len() > MAX_BROWSER_FIELDS
+            || reg.registered_keys.len() > MAX_REGISTERED_KEYS
             || reg
                 .boolean_fields
                 .iter()
                 .chain(&reg.deferred_fields)
-                .chain(&reg.registered_keys)
-                .any(|field| {
-                    !(1..=64).contains(&field.len())
-                        || !field
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
+                .any(|field| !is_valid_filter_field(field))
+            || reg
+                .registered_keys
+                .iter()
+                .any(|key| !is_valid_qr2_registered_key(key))
         {
             return Err("invalid browser field policy");
         }
@@ -217,6 +236,14 @@ impl TitleConfig {
             .iter()
             .any(|known| known.eq_ignore_ascii_case(host))
     }
+
+    pub(crate) fn remote_auth_ids(&self) -> Option<(u32, u32, u32)> {
+        Some((
+            u32::try_from(self.game_id).ok()?,
+            u32::try_from(self.partner_code).ok()?,
+            u32::try_from(self.namespace_id).ok()?,
+        ))
+    }
 }
 
 pub struct Random;
@@ -255,7 +282,7 @@ pub struct Title {
     enabled: AtomicBool,
     pub tokens: session::TokenAuthority<Player, Random>,
     pub(crate) credentials: Option<Credentials>,
-    pub(crate) bootstrap: Option<bootstrap::State>,
+    pub(crate) auth_hooks: TitleAuthHooks,
     hosts: Mutex<registry::SessionRegistry<Policy>>,
     owner: lifecycle::ScopeOwner,
     pub peer: Peer,
@@ -266,7 +293,7 @@ impl Title {
         config: TitleConfig,
         peer: Peer,
         credentials: Option<Credentials>,
-        bootstrap: Option<bootstrap::State>,
+        auth_hooks: TitleAuthHooks,
     ) -> Self {
         let owner = lifecycle::ScopeOwner::new();
         let tokens =
@@ -275,7 +302,7 @@ impl Title {
             config,
             tokens,
             credentials,
-            bootstrap,
+            auth_hooks,
             peer,
             owner,
             enabled: AtomicBool::new(true),
@@ -400,16 +427,13 @@ impl Title {
         if !self.config.http_enabled {
             return Ok(None);
         }
-        match self
+        Ok(self
             .invoke_report(HttpRequest {
                 raw,
                 peer: Some(peer.into()),
             })
             .await?
-        {
-            Ok(raw) => Ok(Some(raw)),
-            Err(_) => Ok(None),
-        }
+            .ok())
     }
 
     pub fn query(
@@ -595,16 +619,208 @@ impl Title {
     }
 }
 
-impl Observer for Title {
-    fn event(&self, _: &str, _: &str) {}
-    fn peer_event(&self, service: &str, _: SocketAddr, message: &str) {
-        // Runtime diagnostics can contain credentials and player data. Map only
-        // known lifecycle messages to static labels; never forward the message.
-        if service == "gp"
-            && let Some(event) = gp_event(message)
-        {
-            tracing::info!(service = "gp", title = %self.config.title_id, event);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiagnosticLevel {
+    Debug,
+    Info,
+    Warn,
+}
+
+impl Title {
+    fn emit_observer_event(&self, service: &str, message: &str) {
+        // Runtime diagnostics can contain credentials, IPs, filters, and player
+        // data. Map only known lifecycle/error messages to static labels; never
+        // forward raw message text or peer addresses.
+        let classified = match service {
+            "gp" => gp_event(message).map(|event| ("gp", DiagnosticLevel::Info, event)),
+            "qr2" => qr2_event(message).map(|(level, event)| ("qr2", level, event)),
+            "browser" => browser_event(message).map(|(level, event)| ("browser", level, event)),
+            "availability" => {
+                availability_event(message).map(|(level, event)| ("availability", level, event))
+            }
+            _ => None,
+        };
+        if let Some((service, level, event)) = classified {
+            match level {
+                DiagnosticLevel::Debug => {
+                    tracing::debug!(service, title = %self.config.title_id, event);
+                }
+                DiagnosticLevel::Info => {
+                    tracing::info!(service, title = %self.config.title_id, event);
+                }
+                DiagnosticLevel::Warn => {
+                    tracing::warn!(service, title = %self.config.title_id, event);
+                }
+            }
         }
+    }
+}
+
+impl Observer for Title {
+    fn event(&self, service: &str, message: &str) {
+        self.emit_observer_event(service, message);
+    }
+    fn peer_event(&self, service: &str, _: SocketAddr, message: &str) {
+        self.emit_observer_event(service, message);
+    }
+}
+
+fn availability_event(message: &str) -> Option<(DiagnosticLevel, &'static str)> {
+    match message {
+        _ if message.starts_with("probe answer failed:") => {
+            Some((DiagnosticLevel::Warn, "probe_answer_failed"))
+        }
+        _ if message.starts_with("datagram receive failed") => {
+            Some((DiagnosticLevel::Warn, "datagram_receive_failed"))
+        }
+        _ => None,
+    }
+}
+
+fn qr2_event(message: &str) -> Option<(DiagnosticLevel, &'static str)> {
+    match message {
+        _ if message.starts_with("session from ") && message.contains(" expired:") => {
+            Some((DiagnosticLevel::Info, "session_expired"))
+        }
+        _ if message.starts_with("host is exiting (statechanged=2); session removed") => {
+            Some((DiagnosticLevel::Info, "host_exit_removed"))
+        }
+        _ if message
+            .starts_with("host is exiting (statechanged=2); session was not registered") =>
+        {
+            Some((DiagnosticLevel::Debug, "host_exit_unregistered"))
+        }
+        _ if message.starts_with("exit refused:") => Some((DiagnosticLevel::Warn, "exit_refused")),
+        _ if message.starts_with("heartbeat key block refused:") => {
+            Some((DiagnosticLevel::Warn, "heartbeat_malformed"))
+        }
+        _ if message.starts_with("heartbeat refused:") => {
+            Some((DiagnosticLevel::Warn, "heartbeat_refused"))
+        }
+        _ if message.starts_with("cannot answer a heartbeat from an IPv6 peer") => {
+            Some((DiagnosticLevel::Warn, "heartbeat_ipv6_unsupported"))
+        }
+        _ if message.starts_with("challenge sent (") => {
+            Some((DiagnosticLevel::Debug, "challenge_sent"))
+        }
+        _ if message.starts_with("challenge could not be sent") => {
+            Some((DiagnosticLevel::Warn, "challenge_send_failed"))
+        }
+        _ if message.starts_with("challenge response verified") => {
+            Some((DiagnosticLevel::Info, "challenge_verified"))
+        }
+        _ if message.starts_with("challenge response refused:") => {
+            Some((DiagnosticLevel::Warn, "challenge_refused"))
+        }
+        _ if message.starts_with("challenge response does not match") => {
+            Some((DiagnosticLevel::Warn, "challenge_mismatch"))
+        }
+        _ if message.starts_with("keepalive: session deadline refreshed and answered") => {
+            Some((DiagnosticLevel::Debug, "keepalive_refreshed"))
+        }
+        _ if message.starts_with(
+            "keepalive: session deadline refreshed but the answer could not be sent",
+        ) =>
+        {
+            Some((DiagnosticLevel::Warn, "keepalive_send_failed"))
+        }
+        _ if message.starts_with("keepalive for a session whose deadline had already passed") => {
+            Some((DiagnosticLevel::Info, "keepalive_expired"))
+        }
+        _ if message.starts_with("keepalive for an instance with no heartbeat on record") => {
+            Some((DiagnosticLevel::Debug, "keepalive_unknown"))
+        }
+        _ if message
+            .starts_with("keepalive for an instance whose registration is still pending") =>
+        {
+            Some((DiagnosticLevel::Debug, "keepalive_pending"))
+        }
+        _ if message.starts_with("drop trace: not routable to a configured title:")
+            && message
+                .contains("already holds this instance key for a different source socket") =>
+        {
+            Some((DiagnosticLevel::Warn, "route_instance_held_by_other_source"))
+        }
+        _ if message.starts_with("drop trace: not routable to a configured title:")
+            && message.contains("not a QR2 host packet:") =>
+        {
+            Some((DiagnosticLevel::Debug, "route_not_qr2"))
+        }
+        _ if message.starts_with("drop trace: not routable to a configured title:")
+            && message.contains("no gamename to route on, and ") =>
+        {
+            Some((DiagnosticLevel::Debug, "route_no_session"))
+        }
+        _ if message.starts_with("drop trace: not routable to a configured title:") => {
+            Some((DiagnosticLevel::Warn, "route_dropped"))
+        }
+        _ if message.starts_with("drop trace: host sent type ") => {
+            Some((DiagnosticLevel::Warn, "unhandled_packet_type"))
+        }
+        _ if message.starts_with("anomaly:") => Some((DiagnosticLevel::Warn, "protocol_anomaly")),
+        _ if message.starts_with("pending registration for instance ")
+            && message.contains(" expired unanswered") =>
+        {
+            Some((DiagnosticLevel::Debug, "pending_expired"))
+        }
+        _ => None,
+    }
+}
+
+fn browser_event(message: &str) -> Option<(DiagnosticLevel, &'static str)> {
+    match message {
+        _ if message.starts_with("list sent (") => Some((DiagnosticLevel::Debug, "list_sent")),
+        _ if message.starts_with("empty list sent (") => {
+            Some((DiagnosticLevel::Debug, "empty_list_sent"))
+        }
+        _ if message.starts_with("header sent (") => Some((DiagnosticLevel::Debug, "header_sent")),
+        _ if message == "could not build a reply" => {
+            Some((DiagnosticLevel::Warn, "reply_build_failed"))
+        }
+        _ if message.starts_with("server info sent (") => {
+            Some((DiagnosticLevel::Debug, "server_info_sent"))
+        }
+        _ if message == "no registered session matches that address; nothing to answer with" => {
+            Some((DiagnosticLevel::Warn, "server_info_not_found"))
+        }
+        _ if message.starts_with("could not build a server-info reply") => {
+            Some((DiagnosticLevel::Warn, "server_info_build_failed"))
+        }
+        _ if message.starts_with("relay sent:") => Some((DiagnosticLevel::Debug, "relay_sent")),
+        _ if message.starts_with("relay refused:") => {
+            Some((DiagnosticLevel::Warn, "relay_refused"))
+        }
+        _ if message.starts_with("relay copy ") && message.contains(" failed:") => {
+            Some((DiagnosticLevel::Warn, "relay_send_failed"))
+        }
+        _ if message.starts_with("drop trace: request searches title ")
+            && message.contains("does not serve") =>
+        {
+            Some((DiagnosticLevel::Warn, "unserved_title_query"))
+        }
+        _ if message.starts_with("drop trace: request searches title ")
+            && message.contains("more than one") =>
+        {
+            Some((DiagnosticLevel::Warn, "ambiguous_title_query"))
+        }
+        _ if message.starts_with("invalid follow-up frame") => {
+            Some((DiagnosticLevel::Warn, "invalid_followup_frame"))
+        }
+        _ if message.starts_with("follow-up rate limited") => {
+            Some((DiagnosticLevel::Warn, "followup_rate_limited"))
+        }
+        _ if message == "no title secret configured; cannot answer" => {
+            Some((DiagnosticLevel::Warn, "missing_title_secret"))
+        }
+        _ if message.starts_with("request type ") && message.contains(" is not implemented") => {
+            Some((DiagnosticLevel::Warn, "unsupported_request_type"))
+        }
+        _ if message.starts_with("follow-up request type ")
+            && message.contains(" is not served") =>
+        {
+            Some((DiagnosticLevel::Warn, "unsupported_followup_type"))
+        }
+        _ => None,
     }
 }
 
@@ -619,6 +835,15 @@ fn gp_event(message: &str) -> Option<&'static str> {
         "client logged out" => Some("logout"),
         "login ticket unavailable; closing" => Some("ticket_unavailable"),
         "malformed getprofile; closing" => Some("malformed_profile_request"),
+        "malformed updatepro; closing" => Some("malformed_update_profile"),
+        "malformed status; closing" => Some("malformed_status"),
+        "malformed updateui; closing" => Some("malformed_update_ui"),
+        "profile update accepted" => Some("profile_update_accepted"),
+        "status update accepted" => Some("status_update_accepted"),
+        "user info update accepted" => Some("user_info_update_accepted"),
+        "updatepro session key mismatch"
+        | "status session key mismatch"
+        | "updateui session key mismatch" => Some("session_key_mismatch"),
         _ if message.starts_with("login accepted:") => Some("login_accepted"),
         _ if message.starts_with("login rejected:") => Some("login_rejected"),
         _ if message.starts_with("profile info answered for profile ") => {
@@ -641,8 +866,6 @@ pub struct ActiveTitleTicket<'a> {
     title: &'a Title,
     ticket: Option<session::DeliveredTicket<'a, Player, Random>>,
     auth_token: Option<String>,
-    profile_id: u32,
-    bootstrap_session: Option<u64>,
 }
 
 impl<'a> gp::Ticket for TitleTicket<'a> {
@@ -654,10 +877,10 @@ impl<'a> gp::Ticket for TitleTicket<'a> {
 
     fn deliver(self) -> Self::Active {
         let (active, report) = self.ticket.deliver();
+        if let Some(auth_token) = &self.auth_token {
+            self.title.touch_credential_token(auth_token);
+        }
         if let Some(credentials) = &self.title.credentials {
-            if let Some(auth_token) = &self.auth_token {
-                credentials.touch_token(auth_token);
-            }
             // Purge RemoteAuth credentials belonging to any older distinct auth_token
             // superseded by this login.
             for old_token in &report.superseded_auth_tokens {
@@ -671,22 +894,14 @@ impl<'a> gp::Ticket for TitleTicket<'a> {
                 event = "login_superseded",
                 superseded_count = report.superseded_count,
                 logins_in_window = report.logins_in_window,
-                since_last_login_ms = report
-                    .since_last_login
-                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+                since_last_login_ms = report.since_last_login.map(saturating_millis),
             );
         }
-        let bootstrap_session = self
-            .title
-            .bootstrap
-            .as_ref()
-            .and_then(|bootstrap| bootstrap.gp_login(self.profile_id));
+        self.title.auth_hooks.on_gp_login_confirmed(self.profile_id);
         ActiveTitleTicket {
             title: self.title,
             ticket: Some(active),
             auth_token: self.auth_token,
-            profile_id: self.profile_id,
-            bootstrap_session,
         }
     }
 }
@@ -702,33 +917,21 @@ impl ActiveTitleTicket<'_> {
         } else {
             reason
         };
-        // Note: on titles that also configure `detached_session_ttl_seconds > 0`,
-        // GP session end still resets bootstrap staging immediately even if
-        // `finish_with_policy` detaches the ticket below. Only GP-connected
-        // titles (such as F.E.A.R. 2) are currently intended to opt in.
-        if effective_reason != gp::SessionEndReason::Superseded
-            && let Some(bootstrap) = &self.title.bootstrap
-            && let Some(session_id) = self.bootstrap_session
-        {
-            bootstrap.gp_session_end(self.profile_id, session_id);
-        }
         if matches!(
             effective_reason,
             gp::SessionEndReason::Logout
                 | gp::SessionEndReason::PeerClosed
                 | gp::SessionEndReason::IdleTimeout
-        ) && let Some(credentials) = &self.title.credentials
-            && let Some(auth_token) = &self.auth_token
+        ) && let Some(auth_token) = &self.auth_token
         {
-            credentials.touch_token(auth_token);
+            self.title.touch_credential_token(auth_token);
         }
         let metrics = ticket.metrics();
         let detached =
             ticket.finish_with_policy(effective_reason, self.title.config.detached_session);
         let now = Instant::now();
-        let session_age_ms =
-            u64::try_from(metrics.session_age(now).as_millis()).unwrap_or(u64::MAX);
-        let idle_ms = u64::try_from(metrics.idle_for(now).as_millis()).unwrap_or(u64::MAX);
+        let session_age_ms = saturating_millis(metrics.session_age(now));
+        let idle_ms = saturating_millis(metrics.idle_for(now));
         tracing::info!(
             service = "gp",
             title = %self.title.config.title_id,
@@ -745,7 +948,9 @@ impl ActiveTitleTicket<'_> {
 
 impl gp::ActiveTicket for ActiveTitleTicket<'_> {
     fn superseded(&self) -> Option<gamespy_runtime::listener::StopSignal> {
-        self.ticket.as_ref().map(session::DeliveredTicket::superseded)
+        self.ticket
+            .as_ref()
+            .map(session::DeliveredTicket::superseded)
     }
 
     fn record_activity(&self) {
@@ -770,6 +975,24 @@ impl Drop for ActiveTitleTicket<'_> {
 }
 
 impl Title {
+    fn touch_credential_token(&self, token: &str) {
+        if let Some(credentials) = &self.credentials {
+            credentials.touch_token(token);
+        }
+    }
+
+    fn with_active_hosts<T>(
+        &self,
+        fallback: T,
+        f: impl FnOnce(&mut registry::SessionRegistry<Policy>) -> T,
+    ) -> T {
+        let mut hosts = self.hosts.lock().unwrap();
+        if !self.active() {
+            return fallback;
+        }
+        f(&mut hosts)
+    }
+
     fn new_ticket<'a>(
         &'a self,
         ticket: session::LoginTicket<'a, Player, Random>,
@@ -790,12 +1013,20 @@ impl gp::Backend for Title {
     type Ticket<'a> = TitleTicket<'a>;
 
     fn accepts_login(&self, login: &gamespy_proto::gp::LoginRequest<'_>, game: i64) -> bool {
+        let expected_partner_id = self
+            .auth_hooks
+            .gp_partner_id_override()
+            .unwrap_or(self.config.partner_code);
+        let expected_namespace_id = self
+            .auth_hooks
+            .gp_namespace_id_override()
+            .unwrap_or(self.config.namespace_id);
         self.active()
             && game == self.config.game_id
             && [
                 (login.product_id, self.config.product_id),
-                (login.partner_id, self.config.partner_code),
-                (login.namespace_id, self.config.namespace_id),
+                (login.partner_id, expected_partner_id),
+                (login.namespace_id, expected_namespace_id),
             ]
             .into_iter()
             .all(|(sent, expected)| sent.is_none_or(|value| i64::from(value) == expected))
@@ -806,9 +1037,7 @@ impl gp::Backend for Title {
             return None;
         }
         let record = self.tokens.resolve(token, game).ok()?;
-        if let Some(credentials) = &self.credentials {
-            credentials.touch_token(token);
-        }
+        self.touch_credential_token(token);
         Some(record)
     }
 
@@ -837,9 +1066,7 @@ impl gp::Backend for Title {
             .tokens
             .issue_login_ticket_for_preauth(record, peer, auth_token)
             .map_err(|_| "ticket authority closed".to_owned())?;
-        if let Some(credentials) = &self.credentials {
-            credentials.touch_token(auth_token);
-        }
+        self.touch_credential_token(auth_token);
         Ok(self.new_ticket(ticket, Some(auth_token.to_owned()), profile_id))
     }
 
@@ -877,27 +1104,29 @@ impl gp::Backend for Title {
 
 impl discovery::Backend for Title {
     fn heartbeat(&self, id: registry::SessionId, data: registry::SessionData, now: Instant) {
-        let mut hosts = self.hosts.lock().unwrap();
-        if !self.active() {
-            return;
-        }
-        if hosts.len() >= MAX_HOSTS
-            && hosts.availability(&id, now) != registry::Availability::Listable
-        {
-            hosts.sweep(now);
-            if hosts.len() >= MAX_HOSTS {
-                return;
+        self.with_active_hosts((), |hosts| {
+            if hosts.len() >= MAX_HOSTS
+                && hosts.availability(&id, now) != registry::Availability::Listable
+            {
+                hosts.sweep(now);
+                if hosts.len() >= MAX_HOSTS {
+                    return;
+                }
             }
-        }
-        hosts.heartbeat(id, data, now);
+            hosts.heartbeat(id, data, now);
+        });
     }
 
     fn keepalive(&self, id: registry::SessionId, now: Instant) -> registry::KeepaliveOutcome {
-        let mut hosts = self.hosts.lock().unwrap();
-        if !self.active() {
-            return registry::KeepaliveOutcome::UnknownInstance;
-        }
-        hosts.keepalive(id, now)
+        self.with_active_hosts(registry::KeepaliveOutcome::UnknownInstance, |hosts| {
+            hosts.keepalive(id, now)
+        })
+    }
+
+    fn refresh(&self, id: registry::SessionId, now: Instant) -> registry::KeepaliveOutcome {
+        self.with_active_hosts(registry::KeepaliveOutcome::UnknownInstance, |hosts| {
+            hosts.refresh(id, now)
+        })
     }
 
     fn exit(&self, id: &registry::SessionId) -> bool {
@@ -918,15 +1147,13 @@ impl discovery::Backend for Title {
         peer: SocketAddr,
         now: Instant,
     ) -> discovery::LiveSource {
-        let hosts = self.hosts.lock().unwrap();
-        if !self.active() {
-            return discovery::LiveSource::None;
-        }
-        match hosts.live_entry(id, now) {
-            Some(data) if data.source == peer => discovery::LiveSource::SameSource,
-            Some(_) => discovery::LiveSource::OtherSource,
-            None => discovery::LiveSource::None,
-        }
+        self.with_active_hosts(discovery::LiveSource::None, |hosts| {
+            match hosts.live_entry(id, now) {
+                Some(data) if data.source == peer => discovery::LiveSource::SameSource,
+                Some(_) => discovery::LiveSource::OtherSource,
+                None => discovery::LiveSource::None,
+            }
+        })
     }
 
     fn locate(
@@ -935,25 +1162,21 @@ impl discovery::Backend for Title {
         port: Option<u16>,
         now: Instant,
     ) -> Option<(registry::SessionId, registry::SessionData)> {
-        let hosts = self.hosts.lock().unwrap();
-        if !self.active() {
-            return None;
-        }
-        hosts
-            .locate_ref(address, port, self.query_port(), now)
-            .map(|(id, data)| (id, data.clone()))
+        self.with_active_hosts(None, |hosts| {
+            hosts
+                .locate_ref(address, port, self.query_port(), now)
+                .map(|(id, data)| (id, data.clone()))
+        })
     }
 
     fn listable(&self, now: Instant) -> Vec<(registry::SessionId, registry::SessionData)> {
-        let hosts = self.hosts.lock().unwrap();
-        if !self.active() {
-            return Vec::new();
-        }
-        hosts
-            .listable(now)
-            .into_iter()
-            .map(|(id, data)| (id, data.clone()))
-            .collect()
+        self.with_active_hosts(Vec::new(), |hosts| {
+            hosts
+                .listable(now)
+                .into_iter()
+                .map(|(id, data)| (id, data.clone()))
+                .collect()
+        })
     }
 
     fn select(
@@ -965,6 +1188,12 @@ impl discovery::Backend for Title {
         let Ok(filter) = Filter::parse_with_preferences(text, |field| {
             self.config.boolean_fields.contains(field)
         }) else {
+            tracing::warn!(
+                service = "browser",
+                title = %self.config.title_id,
+                event = "filter_parse_error",
+                candidates = sessions.len(),
+            );
             return Vec::new();
         };
         if self
@@ -973,6 +1202,12 @@ impl discovery::Backend for Title {
             .iter()
             .any(|field| filter.references_field(field))
         {
+            tracing::debug!(
+                service = "browser",
+                title = %self.config.title_id,
+                event = "filter_deferred",
+                candidates = sessions.len(),
+            );
             return Vec::new();
         }
         sessions
@@ -1002,7 +1237,7 @@ impl discovery::Backend for Title {
 pub struct Registry {
     titles: Mutex<HashMap<String, Arc<Title>>>,
     remote_auth: Option<(Verifier, ParsedRemoteAuthPolicy)>,
-    bootstrap: Option<bootstrap::Policy>,
+    auth_hook_factories: Vec<Box<dyn AuthHookFactory>>,
 }
 
 impl Registry {
@@ -1010,12 +1245,15 @@ impl Registry {
         Self {
             titles: Mutex::default(),
             remote_auth,
-            bootstrap: None,
+            auth_hook_factories: Vec::new(),
         }
     }
 
-    pub(crate) fn with_bootstrap(mut self, bootstrap: Option<bootstrap::Policy>) -> Self {
-        self.bootstrap = bootstrap;
+    pub(crate) fn with_auth_hook_factories(
+        mut self,
+        factories: Vec<Box<dyn AuthHookFactory>>,
+    ) -> Self {
+        self.auth_hook_factories = factories;
         self
     }
 
@@ -1096,29 +1334,20 @@ impl Registry {
                     .is_ok_and(|game_id| policy.game_ids.contains(&game_id))
             })
             .map(|(verifier, policy)| {
-                if u32::try_from(config.partner_code).is_err()
-                    || u32::try_from(config.namespace_id).is_err()
-                {
-                    return Err(RefusalCode::InvalidRegistration);
-                }
+                config
+                    .remote_auth_ids()
+                    .ok_or(RefusalCode::InvalidRegistration)?;
                 Credentials::new(verifier.clone(), policy.clone())
             })
             .transpose()?;
-        let bootstrap = match (&self.bootstrap, &credentials) {
-            (Some(policy), Some(_)) if policy.allows_title(&config.title_id) => {
-                Some(policy.state())
-            }
-            (Some(policy), None) if policy.allows_title(&config.title_id) => {
-                tracing::warn!(
-                    service = "frontend",
-                    title = %config.title_id,
-                    event = "stock_client_bootstrap_ignored_without_remote_auth",
-                );
-                None
-            }
-            _ => None,
-        };
-        let title = Arc::new(Title::new(config, peer, credentials, bootstrap));
+        let auth_hooks = TitleAuthHooks::from_factories(
+            &self.auth_hook_factories,
+            &HookRegistration {
+                config: &config,
+                has_remote_auth: credentials.is_some(),
+            },
+        );
+        let title = Arc::new(Title::new(config, peer, credentials, auth_hooks));
         titles.insert(title.config.title_id.clone(), title.clone());
         tracing::info!(service = "frontend", title = %title.config.title_id, event = "registered");
         Ok(title)
@@ -1183,10 +1412,29 @@ mod tests {
                 "presence session closed after protocol error",
                 Some("session_protocol_error"),
             ),
-            ("presence session rate limited", Some("session_rate_limited")),
+            (
+                "presence session rate limited",
+                Some("session_rate_limited"),
+            ),
             (
                 "login ticket unavailable; closing",
                 Some("ticket_unavailable"),
+            ),
+            ("profile update accepted", Some("profile_update_accepted")),
+            ("status update accepted", Some("status_update_accepted")),
+            (
+                "user info update accepted",
+                Some("user_info_update_accepted"),
+            ),
+            (
+                "malformed updatepro; closing",
+                Some("malformed_update_profile"),
+            ),
+            ("malformed status; closing", Some("malformed_status")),
+            ("malformed updateui; closing", Some("malformed_update_ui")),
+            (
+                "updatepro session key mismatch",
+                Some("session_key_mismatch"),
             ),
             ("login rate limit reached; closing", None),
         ] {
@@ -1270,19 +1518,103 @@ mod tests {
         reg.deferred_fields = vec!["s18".into()];
         reg.registered_keys = vec![
             "PROPERTY_OPTION_1".into(),
+            "SERVER FLAGS".into(),
             "hostname".into(), // baseline key; stays in typed BaselineKeys
         ];
         let parsed = TitleConfig::try_from(reg).unwrap();
         assert!(parsed.registered_keys.contains("PROPERTY_OPTION_1"));
+        assert!(parsed.registered_keys.contains("SERVER FLAGS"));
         assert!(parsed.registered_keys.contains("s11"));
         assert!(parsed.registered_keys.contains("s18"));
         assert!(!parsed.registered_keys.contains("hostname"));
         assert!(!parsed.registered_keys.contains("unregistered"));
 
-        for bad_key in ["", "bad key", "bad-key", &"k".repeat(65)] {
+        // Filter-referenced fields still require strict SQL identifiers (no spaces).
+        let mut bad_bool = valid_registration();
+        bad_bool.boolean_fields = vec!["SERVER FLAGS".into()];
+        assert!(TitleConfig::try_from(bad_bool).is_err());
+        let mut bad_deferred = valid_registration();
+        bad_deferred.deferred_fields = vec!["SERVER FLAGS".into()];
+        assert!(TitleConfig::try_from(bad_deferred).is_err());
+
+        for bad_key in [
+            "",
+            " leading",
+            "trailing ",
+            "two  spaces",
+            "bad-key",
+            "bad\\key",
+            "bad\0key",
+            &"k".repeat(65),
+        ] {
             let mut bad = valid_registration();
             bad.registered_keys = vec![bad_key.into()];
             assert!(TitleConfig::try_from(bad).is_err(), "{bad_key:?}");
         }
+
+        let mut too_many = valid_registration();
+        too_many.registered_keys = (0..=MAX_REGISTERED_KEYS)
+            .map(|i| format!("key_{i}"))
+            .collect();
+        assert!(TitleConfig::try_from(too_many).is_err());
+    }
+
+    #[test]
+    fn discovery_diagnostics_only_emit_static_labels() {
+        assert_eq!(
+            qr2_event(
+                "session from 203.0.113.5 instance [01, 02, 03, 04] expired: no keepalive within the deadline"
+            ),
+            Some((DiagnosticLevel::Info, "session_expired"))
+        );
+        assert_eq!(
+            qr2_event("host is exiting (statechanged=2); session removed"),
+            Some((DiagnosticLevel::Info, "host_exit_removed"))
+        );
+        assert_eq!(
+            qr2_event(
+                "drop trace: not routable to a configured title: title \"alpha\" already holds this instance key for a different source socket; ..."
+            ),
+            Some((DiagnosticLevel::Warn, "route_instance_held_by_other_source"))
+        );
+        assert_eq!(
+            qr2_event(
+                "drop trace: not routable to a configured title: not a QR2 host packet: packet shorter than a QR2 header"
+            ),
+            Some((DiagnosticLevel::Debug, "route_not_qr2"))
+        );
+        assert_eq!(
+            qr2_event(
+                "drop trace: not routable to a configured title: no gamename to route on, and 0 live session(s) and 0 pending registration(s) match this source and instance key, so there is no single title to attribute it to"
+            ),
+            Some((DiagnosticLevel::Debug, "route_no_session"))
+        );
+        assert_eq!(
+            qr2_event(
+                "drop trace: not routable to a configured title: heartbeat names title \"other\", which this listener does not serve"
+            ),
+            Some((DiagnosticLevel::Warn, "route_dropped"))
+        );
+        assert_eq!(
+            qr2_event("session state: hostname=PRIVATE NpId=PRIVATE"),
+            None
+        );
+        assert_eq!(
+            browser_event("no registered session matches that address; nothing to answer with"),
+            Some((DiagnosticLevel::Warn, "server_info_not_found"))
+        );
+        assert_eq!(
+            browser_event("relay refused: no registered session at that address"),
+            Some((DiagnosticLevel::Warn, "relay_refused"))
+        );
+        assert_eq!(
+            browser_event("list request: filter \"OwningPlayerId!=100001\" fields 18"),
+            None
+        );
+        assert_eq!(
+            availability_event("datagram receive failed, packet lost: error"),
+            Some((DiagnosticLevel::Warn, "datagram_receive_failed"))
+        );
+        assert_eq!(availability_event("probe answered available"), None);
     }
 }

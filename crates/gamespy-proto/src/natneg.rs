@@ -345,22 +345,24 @@ impl std::fmt::Display for NatNegError {
             Self::TooShort => formatter.write_str("datagram shorter than a negotiation header"),
             Self::WrongMagic => formatter.write_str("not a negotiation packet"),
             Self::UnsupportedVersion { version, accepted } => {
-                let listed = accepted
-                    .iter()
-                    .map(Version::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 if accepted.len() == Version::SUPPORTED.len() {
                     write!(
                         formatter,
-                        "protocol version {version} is not a generation this crate serves (serving {listed})"
-                    )
+                        "protocol version {version} is not a generation this crate serves (serving "
+                    )?;
                 } else {
                     write!(
                         formatter,
-                        "protocol version {version} is not accepted by this deployment (accepting {listed})"
-                    )
+                        "protocol version {version} is not accepted by this deployment (accepting "
+                    )?;
                 }
+                for (index, item) in accepted.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "{item}")?;
+                }
+                formatter.write_str(")")
             }
             Self::UnhandledType(value) => {
                 write!(formatter, "unhandled negotiation packet type {value:#04x}")
@@ -541,28 +543,28 @@ pub enum Packet {
 }
 
 impl Packet {
+    fn header(&self) -> (Version, u32) {
+        match self {
+            Self::Init(init) => (init.version, init.cookie),
+            Self::Preinit(preinit) => (preinit.version, preinit.cookie),
+            Self::Report(report) => (report.version, report.cookie),
+            Self::AddressCheck(check) => (check.version, check.cookie),
+            Self::NatifyRequest(request) => (request.version, request.cookie),
+            Self::ConnectAck { version, cookie }
+            | Self::Unacted {
+                version, cookie, ..
+            } => (*version, *cookie),
+        }
+    }
+
     /// The version the sender announced, whichever type this is.
     pub fn version(&self) -> Version {
-        match self {
-            Self::Init(init) => init.version,
-            Self::Preinit(preinit) => preinit.version,
-            Self::Report(report) => report.version,
-            Self::AddressCheck(check) => check.version,
-            Self::NatifyRequest(request) => request.version,
-            Self::ConnectAck { version, .. } | Self::Unacted { version, .. } => *version,
-        }
+        self.header().0
     }
 
     /// The cookie naming the negotiation this packet belongs to.
     pub fn cookie(&self) -> u32 {
-        match self {
-            Self::Init(init) => init.cookie,
-            Self::Preinit(preinit) => preinit.cookie,
-            Self::Report(report) => report.cookie,
-            Self::AddressCheck(check) => check.cookie,
-            Self::NatifyRequest(request) => request.cookie,
-            Self::ConnectAck { cookie, .. } | Self::Unacted { cookie, .. } => *cookie,
-        }
+        self.header().1
     }
 }
 
@@ -579,20 +581,15 @@ const REPORT_NAT_OFFSET: usize = HEADER_LEN + 3;
 /// Offset of the 50-byte game name inside a REPORT.
 const REPORT_NAME_OFFSET: usize = REPORT_NAT_OFFSET + 8;
 
-/// Read the fields of a REPORT that are safe to read; see [`Report`].
-///
-/// Lenient about length on purpose: a peer that sent a short report is still
-/// waiting for an acknowledgement, and refusing to parse one would mean
-/// refusing to release it. Absent fields are reported absent.
-pub fn report_of(datagram: &[u8]) -> Option<Report> {
-    if datagram.len() < HEADER_LEN
-        || !datagram.starts_with(&MAGIC)
-        || datagram[7] != packet_type::REPORT
-    {
+fn parse_header_bytes(datagram: &[u8], min_len: usize) -> Option<(u8, u8, [u8; 4])> {
+    if datagram.len() < min_len || !datagram.starts_with(&MAGIC) {
         return None;
     }
-    let cookie = cookie_of(datagram)?;
-    let version = Version::from_byte(datagram[6])?;
+    let cookie = datagram[8..HEADER_LEN].try_into().ok()?;
+    Some((datagram[6], datagram[7], cookie))
+}
+
+fn parse_report_body(version: Version, cookie: u32, datagram: &[u8]) -> Report {
     let game_name = datagram
         .get(REPORT_NAME_OFFSET..REPORT_NAME_OFFSET + 50)
         .and_then(|field| {
@@ -600,20 +597,33 @@ pub fn report_of(datagram: &[u8]) -> Option<Report> {
             let name = std::str::from_utf8(&field[..end]).ok()?;
             (!name.is_empty() && name.bytes().all(is_routing_name_byte)).then(|| name.to_owned())
         });
-    Some(Report {
+    Report {
         version,
         cookie,
         client_index: datagram.get(13).copied().unwrap_or(0),
         success: datagram.get(14).copied().unwrap_or(0) != 0,
         nat_bytes: datagram
             .get(REPORT_NAT_OFFSET..REPORT_NAT_OFFSET + 8)
-            .map(|bytes| {
-                let mut copy = [0u8; 8];
-                copy.copy_from_slice(bytes);
-                copy
-            }),
+            .and_then(|bytes| bytes.try_into().ok()),
         game_name,
-    })
+    }
+}
+
+/// Read the fields of a REPORT that are safe to read; see [`Report`].
+///
+/// Lenient about length on purpose: a peer that sent a short report is still
+/// waiting for an acknowledgement, and refusing to parse one would mean
+/// refusing to release it. Absent fields are reported absent.
+pub fn report_of(datagram: &[u8]) -> Option<Report> {
+    let (version_byte, kind, cookie) = parse_header_bytes(datagram, HEADER_LEN)?;
+    if kind != packet_type::REPORT {
+        return None;
+    }
+    Some(parse_report_body(
+        Version::from_byte(version_byte)?,
+        u32::from_be_bytes(cookie),
+        datagram,
+    ))
 }
 
 /// Length of an INIT that carries a complete local address.
@@ -724,9 +734,7 @@ pub fn parse_accepting(
             }))
         }
         packet_type::CONNECT_ACK => Ok(Packet::ConnectAck { version, cookie }),
-        packet_type::REPORT => Ok(Packet::Report(
-            report_of(datagram).ok_or(NatNegError::TooShort)?,
-        )),
+        packet_type::REPORT => Ok(Packet::Report(parse_report_body(version, cookie, datagram))),
         packet_type::ADDRESS_CHECK => Ok(Packet::AddressCheck(AddressCheck {
             version,
             cookie,
@@ -822,31 +830,38 @@ fn packet_with_header(version: u8, kind: u8, cookie: [u8; 4], len: usize) -> Vec
 }
 
 fn echo_packet(src: &[u8], min_len: usize, kind: u8, target_len: usize) -> Option<Vec<u8>> {
-    if src.len() < min_len || !src.starts_with(&MAGIC) {
-        return None;
-    }
-    let cookie: [u8; 4] = src[8..HEADER_LEN].try_into().ok()?;
-    let mut packet = packet_with_header(src[6], kind, cookie, target_len);
+    let (version, _, cookie) = parse_header_bytes(src, min_len)?;
+    let mut packet = packet_with_header(version, kind, cookie, target_len);
     let copy_len = src.len().min(target_len).saturating_sub(HEADER_LEN);
     packet[HEADER_LEN..HEADER_LEN + copy_len]
         .copy_from_slice(&src[HEADER_LEN..HEADER_LEN + copy_len]);
     Some(packet)
 }
 
+fn fields_ack(src: &[u8], kind: u8, port_type: u8) -> Option<Vec<u8>> {
+    let (version_byte, _, cookie) = parse_header_bytes(src, HEADER_LEN)?;
+    let version = Version::from_byte(version_byte)?;
+    let mut packet = packet_with_header(version.as_byte(), kind, cookie, INIT_WITH_ADDRESS_LEN);
+    packet[12] = port_type;
+    packet[13] = src.get(13).copied().unwrap_or(0);
+    Some(packet)
+}
+
 /// [`init_ack`] with the body shape chosen explicitly.
 pub fn init_ack_shaped(init: &[u8], shape: InitAckShape) -> Option<Vec<u8>> {
-    if init.len() < HEADER_LEN || !init.starts_with(&MAGIC) {
-        return None;
-    }
-    if let InitAckShape::Fields = shape {
-        return Some(init_ack_fields(
-            Version::from_byte(init[6])?,
-            cookie_of(init)?,
+    match shape {
+        InitAckShape::Fields => fields_ack(
+            init,
+            packet_type::INIT_ACK,
             init.get(12).copied().unwrap_or(0),
-            init.get(13).copied().unwrap_or(0),
-        ));
+        ),
+        InitAckShape::Echoed => echo_packet(
+            init,
+            HEADER_LEN,
+            packet_type::INIT_ACK,
+            INIT_WITH_ADDRESS_LEN,
+        ),
     }
-    echo_packet(init, HEADER_LEN, packet_type::INIT_ACK, INIT_WITH_ADDRESS_LEN)
 }
 
 /// Build an INIT_ACK from fields rather than from the INIT's bytes.
@@ -914,20 +929,12 @@ pub enum ReportAckShape {
 
 /// [`report_ack`] with the length and body shape chosen explicitly.
 pub fn report_ack_shaped(report: &[u8], shape: ReportAckShape) -> Option<Vec<u8>> {
-    if report.len() < HEADER_LEN || !report.starts_with(&MAGIC) {
-        return None;
+    match shape {
+        ReportAckShape::InitBody => fields_ack(report, packet_type::REPORT_ACK, 0),
+        ReportAckShape::Echoed => {
+            echo_packet(report, HEADER_LEN, packet_type::REPORT_ACK, REPORT_LEN)
+        }
     }
-    if let ReportAckShape::InitBody = shape {
-        let mut packet = init_ack_fields(
-            Version::from_byte(report[6])?,
-            cookie_of(report)?,
-            0,
-            report.get(13).copied().unwrap_or(0),
-        );
-        packet[7] = packet_type::REPORT_ACK;
-        return Some(packet);
-    }
-    echo_packet(report, HEADER_LEN, packet_type::REPORT_ACK, REPORT_LEN)
 }
 
 /// Build the CONNECT that introduces a peer to its counterpart.
@@ -993,19 +1000,16 @@ pub fn connect_ack_client_index(datagram: &[u8]) -> Option<u8> {
         .then(|| datagram[13])
 }
 
+fn natify_reply(request: &[u8], kind: u8) -> Option<Vec<u8>> {
+    let (version, _, cookie) = parse_header_bytes(request, HEADER_LEN + 1)?;
+    let mut packet = packet_with_header(version, kind, cookie, INIT_WITH_ADDRESS_LEN);
+    packet[12] = request[12];
+    Some(packet)
+}
+
 /// Build an `NN_ADDRESS_REPLY` answering a NATify [`packet_type::ADDRESS_CHECK`].
 pub fn address_reply(request: &[u8], observed_ip: [u8; 4], observed_port: u16) -> Option<Vec<u8>> {
-    if request.len() <= HEADER_LEN || !request.starts_with(&MAGIC) {
-        return None;
-    }
-    let cookie: [u8; 4] = request[8..HEADER_LEN].try_into().ok()?;
-    let mut packet = packet_with_header(
-        request[6],
-        packet_type::ADDRESS_REPLY,
-        cookie,
-        INIT_WITH_ADDRESS_LEN,
-    );
-    packet[12] = request[12];
+    let mut packet = natify_reply(request, packet_type::ADDRESS_REPLY)?;
     packet[LOCAL_ADDRESS_OFFSET..LOCAL_ADDRESS_OFFSET + 4].copy_from_slice(&observed_ip);
     packet[LOCAL_ADDRESS_OFFSET + 4..INIT_WITH_ADDRESS_LEN]
         .copy_from_slice(&observed_port.to_be_bytes());
@@ -1014,18 +1018,7 @@ pub fn address_reply(request: &[u8], observed_ip: [u8; 4], observed_port: u16) -
 
 /// Build an `NN_ERTTEST` answering a NATify [`packet_type::NATIFY_REQUEST`].
 pub fn ert_test(request: &[u8]) -> Option<Vec<u8>> {
-    if request.len() <= HEADER_LEN || !request.starts_with(&MAGIC) {
-        return None;
-    }
-    let cookie: [u8; 4] = request[8..HEADER_LEN].try_into().ok()?;
-    let mut packet = packet_with_header(
-        request[6],
-        packet_type::ERT_TEST,
-        cookie,
-        INIT_WITH_ADDRESS_LEN,
-    );
-    packet[12] = request[12];
-    Some(packet)
+    natify_reply(request, packet_type::ERT_TEST)
 }
 
 #[cfg(test)]
@@ -1125,7 +1118,7 @@ pub fn parse_named_init_accepting<'a>(
             datagram[7],
         )));
     };
-    if datagram.len() < 23 {
+    if datagram.len() < INIT_WITH_ADDRESS_LEN + 2 {
         return Err(NamedInitRefusal::TooShort(datagram.len()));
     }
     Ok((init, routing_name(datagram)?))
@@ -1133,7 +1126,7 @@ pub fn parse_named_init_accepting<'a>(
 
 /// The NUL-terminated title name an INIT carries after its body, validated.
 fn routing_name(datagram: &[u8]) -> Result<&str, NamedInitRefusal> {
-    let tail = &datagram[21..];
+    let tail = &datagram[INIT_WITH_ADDRESS_LEN..];
     let end = tail
         .iter()
         .position(|b| *b == 0)

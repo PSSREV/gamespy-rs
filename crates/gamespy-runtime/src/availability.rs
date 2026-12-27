@@ -31,6 +31,30 @@ struct Route {
     scope: Option<crate::lifecycle::ScopeHandle>,
 }
 
+impl Route {
+    fn unverified(
+        title: String,
+        registry: SharedRegistry,
+        scope: Option<crate::lifecycle::ScopeHandle>,
+    ) -> Self {
+        Self {
+            title,
+            registry,
+            verified: None,
+            scope,
+        }
+    }
+
+    fn verified(route: DiscoveryRoute, scope: Option<crate::lifecycle::ScopeHandle>) -> Self {
+        Self {
+            title: route.title.game_name().to_owned(),
+            registry: route.backend,
+            verified: Some(route.title),
+            scope,
+        }
+    }
+}
+
 /// Datagram buffer.
 ///
 /// The probe itself is six bytes plus a game name, but this socket also
@@ -90,15 +114,7 @@ impl Server {
     /// challenges and protocol state. Drop the server afterward; do not resume a
     /// cancelled run expecting its previous state to be intact.
     pub async fn run(&mut self) -> Result<(), String> {
-        self.socket
-            .set_nonblocking(true)
-            .map_err(|e| e.to_string())?;
-        self.socket
-            .set_read_timeout(None)
-            .map_err(|e| e.to_string())?;
-        let socket =
-            tokio::net::UdpSocket::from_std(self.socket.try_clone().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        let socket = to_tokio_udp(&self.socket).map_err(|e| e.to_string())?;
         tokio::select! {
             biased;
             () = self.stop.cancelled() => {},
@@ -136,12 +152,7 @@ impl Server {
         socket: UdpSocket,
     ) -> Result<Self, String> {
         Self::from_routes(
-            vec![Route {
-                title: game_name,
-                registry,
-                verified: None,
-                scope: None,
-            }],
+            vec![Route::unverified(game_name, registry, None)],
             socket,
             false,
         )
@@ -159,12 +170,7 @@ impl Server {
         Self::from_routes(
             routes
                 .into_iter()
-                .map(|(title, registry)| Route {
-                    title,
-                    registry,
-                    verified: None,
-                    scope: None,
-                })
+                .map(|(title, registry)| Route::unverified(title, registry, None))
                 .collect(),
             socket,
             true,
@@ -204,12 +210,7 @@ impl Server {
         Self::from_routes(
             routes
                 .into_iter()
-                .map(|route| Route {
-                    title: route.title.game_name().to_owned(),
-                    registry: route.backend,
-                    verified: Some(route.title),
-                    scope: None,
-                })
+                .map(|route| Route::verified(route, None))
                 .collect(),
             socket,
             true,
@@ -280,14 +281,7 @@ impl Server {
                 },
             ),
         );
-        Ok(Self {
-            socket,
-            routes: Box::new(move || routes.clone()),
-            strict,
-            relay: None,
-            ip_limiter: None,
-            stop: StopSignal::default(),
-        })
+        Ok(Self::with_provider(move || routes.clone(), socket, strict))
     }
 
     /// Live unverified routes, preserving the embedded admission policy.
@@ -295,21 +289,53 @@ impl Server {
         routes: impl Fn() -> Vec<(String, SharedRegistry)> + Send + Sync + 'static,
         socket: UdpSocket,
     ) -> Result<Self, String> {
-        Self::from_provider(
+        Ok(Self::with_provider(
             move || {
                 routes()
                     .into_iter()
-                    .map(|(title, registry)| Route {
-                        title,
-                        registry,
-                        verified: None,
-                        scope: None,
-                    })
+                    .map(|(title, registry)| Route::unverified(title, registry, None))
                     .collect()
             },
             socket,
-        )
+            true,
+        ))
     }
+
+    /// Live registration generations. Revocation wakes the worker even without
+    /// traffic. Its generation lease is released only after pending challenges are
+    /// purged, so scope shutdown observes cleanup completion. Replacing a title
+    /// never inherits its previous generation's challenge table.
+    pub fn scoped_dynamic(
+        routes: impl Fn() -> Vec<ScopedRoute> + Send + Sync + 'static,
+        socket: UdpSocket,
+    ) -> Result<Self, String> {
+        Ok(Self::with_provider(
+            move || routes().into_iter().map(|route| route.route).collect(),
+            socket,
+            true,
+        ))
+    }
+
+    fn with_provider(
+        routes: impl Fn() -> Vec<Route> + Send + Sync + 'static,
+        socket: UdpSocket,
+        strict: bool,
+    ) -> Self {
+        Self {
+            socket,
+            routes: Box::new(routes),
+            strict,
+            relay: None,
+            ip_limiter: None,
+            stop: StopSignal::default(),
+        }
+    }
+}
+
+fn to_tokio_udp(socket: &UdpSocket) -> std::io::Result<tokio::net::UdpSocket> {
+    socket.set_nonblocking(true)?;
+    socket.set_read_timeout(None)?;
+    tokio::net::UdpSocket::from_std(socket.try_clone()?)
 }
 
 /// A registration generation served by availability and QR2.
@@ -327,54 +353,14 @@ impl ScopedRoute {
         scope: crate::lifecycle::ScopeHandle,
     ) -> Self {
         Self {
-            route: Route {
-                title,
-                registry,
-                verified: None,
-                scope: Some(scope),
-            },
+            route: Route::unverified(title, registry, Some(scope)),
         }
     }
 
     pub fn verified(route: DiscoveryRoute, scope: crate::lifecycle::ScopeHandle) -> Self {
         Self {
-            route: Route {
-                title: route.title.game_name().to_owned(),
-                registry: route.backend,
-                verified: Some(route.title),
-                scope: Some(scope),
-            },
+            route: Route::verified(route, Some(scope)),
         }
-    }
-}
-
-impl Server {
-    /// Live registration generations. Revocation wakes the worker even without
-    /// traffic. Its generation lease is released only after pending challenges are
-    /// purged, so scope shutdown observes cleanup completion. Replacing a title
-    /// never inherits its previous generation's challenge table.
-    pub fn scoped_dynamic(
-        routes: impl Fn() -> Vec<ScopedRoute> + Send + Sync + 'static,
-        socket: UdpSocket,
-    ) -> Result<Self, String> {
-        Self::from_provider(
-            move || routes().into_iter().map(|route| route.route).collect(),
-            socket,
-        )
-    }
-
-    fn from_provider(
-        routes: impl Fn() -> Vec<Route> + Send + Sync + 'static,
-        socket: UdpSocket,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            socket,
-            routes: Box::new(routes),
-            strict: true,
-            relay: None,
-            ip_limiter: None,
-            stop: StopSignal::default(),
-        })
     }
 }
 
@@ -409,7 +395,9 @@ async fn serve(
                 let routes = reconcile_routes(provider(), &mut generations, &mut challenges);
                 let registry = routes.first().map(|r| &r.registry);
                 for route in &routes {
-                    if route.scope.as_ref().is_none_or(|scope| scope.is_active()) { sweep(&route.registry); }
+                    if crate::lifecycle::is_active_opt(route.scope.as_ref()) {
+                        sweep(&route.registry);
+                    }
                 }
                 // Pending registrations expire on the same tick. This drops
                 // only unverified claims; an admitted session's deadline is
@@ -461,98 +449,84 @@ async fn serve(
         };
         let datagram = &buffer[..length];
         let available = routes.iter().find_map(|route| {
-            if route.scope.as_ref().is_some_and(|scope| !scope.is_active()) {
-                return None;
-            }
-            answer(datagram, &route.title)
+            crate::lifecycle::is_active_opt(route.scope.as_ref())
+                .then(|| answer(datagram, &route.title))
+                .flatten()
                 .map(|reply| (reply, route.scope.as_ref(), &route.registry))
         });
-        match available {
-            Some((reply, scope, route_registry)) => {
-                let sent = match scope {
-                    Some(scope) => match scope.run(socket.send_to(&reply, peer)).await {
-                        Ok(sent) => sent,
-                        Err(_) => continue,
-                    },
-                    None => socket.send_to(&reply, peer).await,
-                };
-                route_registry.peer_event(
-                    "availability",
+        if let Some((reply, scope, route_registry)) = available {
+            let Ok(sent) = crate::lifecycle::run_opt(scope, socket.send_to(&reply, peer)).await
+            else {
+                continue;
+            };
+            route_registry.peer_event(
+                "availability",
+                peer,
+                &match sent {
+                    Ok(_) => "probe answered available".to_owned(),
+                    Err(error) => format!("probe answer failed: {error}"),
+                },
+            );
+            continue;
+        }
+        // Either another title's probe or the other protocol on this
+        // port. QR2 is served; anything else is recorded and unanswered.
+        let selected = if strict {
+            // Why a datagram was not attributed, not merely that it
+            // was not: a host naming a title this deployment does not
+            // serve is a configuration or DNS problem, and used to
+            // look exactly like a stray packet.
+            route_qr2(&routes, peer, datagram, Instant::now(), &challenges).inspect_err(|refusal| {
+                registry.peer_event(
+                    "qr2",
                     peer,
-                    &match sent {
-                        Ok(_) => "probe answered available".to_owned(),
-                        Err(error) => format!("probe answer failed: {error}"),
-                    },
+                    &format!("drop trace: not routable to a configured title: {refusal}"),
                 );
-            }
-            // Either another title's probe or the other protocol on this
-            // port. QR2 is served; anything else is recorded and unanswered.
-            None => {
-                let selected = if strict {
-                    // Why a datagram was not attributed, not merely that it
-                    // was not: a host naming a title this deployment does not
-                    // serve is a configuration or DNS problem, and used to
-                    // look exactly like a stray packet.
-                    route_qr2(&routes, peer, datagram, Instant::now(), &challenges).inspect_err(
-                        |refusal| {
-                            registry.peer_event(
-                                "qr2",
-                                peer,
-                                &format!(
-                                    "drop trace: not routable to a configured title: {refusal}"
-                                ),
-                            );
-                        },
-                    )
-                } else {
-                    Ok(0)
+            })
+        } else {
+            Ok(0)
+        };
+        // Routable is not admitted. Which route a packet belongs to
+        // and whether it may list a session are separate decisions,
+        // and the second one lives in the handler.
+        let handled = match selected {
+            Ok(index) => {
+                let Ok(_operation) = crate::lifecycle::admit_opt(routes[index].scope.as_ref())
+                else {
+                    continue;
                 };
-                // Routable is not admitted. Which route a packet belongs to
-                // and whether it may list a session are separate decisions,
-                // and the second one lives in the handler.
-                let handled = match selected {
-                    Ok(index) => {
-                        let _operation = match &routes[index].scope {
-                            Some(scope) => match scope.admit() {
-                                Ok(lease) => Some(lease),
-                                Err(_) => continue,
-                            },
-                            None => None,
-                        };
-                        qr2_handler::handle_async(
-                            socket,
-                            peer,
-                            datagram,
-                            &routes[index].registry,
-                            routes[index]
-                                .verified
-                                .as_deref()
-                                .map(|title| (title, &mut challenges)),
-                            routes[index].scope.as_ref(),
-                        )
-                        .await
-                    }
-                    Err(_) => false,
-                };
-                if handled {
-                    if let Some(relay) = relay
-                        && let Ok(gamespy_proto::qr2::HostPacket::ClientMessageAck {
-                            instance_key,
-                            message_id,
-                        }) = gamespy_proto::qr2::parse_host_packet(datagram)
-                    {
-                        relay.acknowledge(peer, instance_key, message_id);
-                    }
-                } else {
-                    registry.bytes(
-                        "availability",
-                        peer,
-                        "unanswered datagram",
-                        datagram,
-                        MAX_LOGGED_BYTES,
-                    );
-                }
+                qr2_handler::handle_async(
+                    socket,
+                    peer,
+                    datagram,
+                    &routes[index].registry,
+                    routes[index]
+                        .verified
+                        .as_deref()
+                        .map(|title| (title, &mut challenges)),
+                    routes[index].scope.as_ref(),
+                )
+                .await
             }
+            Err(_) => false,
+        };
+        if handled {
+            if let Some(relay) = relay
+                && let Ok(gamespy_proto::qr2::HostPacket::ClientMessageAck {
+                    instance_key,
+                    message_id,
+                }) = gamespy_proto::qr2::parse_host_packet(datagram)
+            {
+                relay.acknowledge(peer, instance_key, message_id);
+            }
+        } else {
+            registry.bytes(
+                "availability",
+                peer,
+                "unanswered datagram",
+                datagram,
+                MAX_LOGGED_BYTES,
+            );
         }
     }
 }
@@ -794,6 +768,9 @@ fn route_qr2(
         | HostPacket::Reply { instance_key, .. }
         | HostPacket::ClientMessageAck { instance_key, .. } => (*instance_key, None, true),
     };
+    if name.is_none() && !exiting {
+        return Err(Qr2Refusal::NoTitleToRouteOn);
+    }
     let id = crate::registry::SessionId::new(peer, key);
     let statuses: Vec<LiveSource> = routes
         .iter()
@@ -805,25 +782,23 @@ fn route_qr2(
         .filter(|(_, status)| **status == LiveSource::SameSource)
         .map(|(i, _)| i)
         .collect();
+    let matching_routes = |target: &str| -> Vec<usize> {
+        routes
+            .iter()
+            .enumerate()
+            .filter(|(_, route)| route.title.eq_ignore_ascii_case(target))
+            .map(|(i, _)| i)
+            .collect()
+    };
     // The pending binding is keyed on the full source socket, so unlike the
     // admitted lookup above it needs no separate `data.source == peer` test:
     // the port is already part of the key.
-    let pending: Vec<_> = match challenges.pending_title(peer, key, now) {
-        Some(title) => routes
-            .iter()
-            .enumerate()
-            .filter(|(_, route)| route.title.eq_ignore_ascii_case(title))
-            .map(|(i, _)| i)
-            .collect(),
-        None => Vec::new(),
-    };
+    let pending = challenges
+        .pending_title(peer, key, now)
+        .map(matching_routes)
+        .unwrap_or_default();
     if let Some(name) = name {
-        let matches: Vec<_> = routes
-            .iter()
-            .enumerate()
-            .filter(|(_, route)| route.title.eq_ignore_ascii_case(name))
-            .map(|(i, _)| i)
-            .collect();
+        let matches = matching_routes(name);
         let selected = match matches.as_slice() {
             [selected] => *selected,
             [] => return Err(Qr2Refusal::UnknownTitle(name.to_owned())),
@@ -844,7 +819,7 @@ fn route_qr2(
             return Err(Qr2Refusal::InstanceHeldByAnotherSource(name.to_owned()));
         }
         Ok(selected)
-    } else if exiting {
+    } else {
         match (admitted.as_slice(), pending.as_slice()) {
             // An admitted session and a pending re-verification of the same
             // title: one route, nothing to disambiguate.
@@ -853,16 +828,13 @@ fn route_qr2(
                 admitted: routes[*one].title.clone(),
                 pending: routes[*other].title.clone(),
             }),
-            ([one], []) => Ok(*one),
-            // The first challenge response of a host that has never been
-            // listed arrives here, and this is the arm that routes it.
-            ([], [one]) => Ok(*one),
+            // Either a single admitted session or the first challenge response
+            // of a host that has never been listed yet.
+            ([one], []) | ([], [one]) => Ok(*one),
             (admitted, pending) => Err(Qr2Refusal::NoSessionToAttributeTo {
                 live: admitted.len(),
                 pending: pending.len(),
             }),
         }
-    } else {
-        Err(Qr2Refusal::NoTitleToRouteOn)
     }
 }

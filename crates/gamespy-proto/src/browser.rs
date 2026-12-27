@@ -108,9 +108,7 @@ impl<'a> ListRequest<'a> {
             });
         }
 
-        let mut reader = Reader {
-            remaining: &bytes[2..],
-        };
+        let mut reader = Reader(crate::wire::ByteReader::new(&bytes[2..]));
         let request_type = reader.byte()?;
         let protocol_version = reader.byte()?;
         let encoding_version = reader.byte()?;
@@ -172,50 +170,39 @@ pub fn declared_len(bytes: &[u8]) -> Option<usize> {
     Some(u16::from_be_bytes([prefix[0], prefix[1]]) as usize)
 }
 
-struct Reader<'a> {
-    remaining: &'a [u8],
-}
+struct Reader<'a>(crate::wire::ByteReader<'a>);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ParseError> {
-        let (head, tail) = self
-            .remaining
-            .split_at_checked(n)
-            .ok_or(ParseError::TooShort)?;
-        self.remaining = tail;
-        Ok(head)
-    }
-
     fn byte(&mut self) -> Result<u8, ParseError> {
-        Ok(self.take(1)?[0])
+        self.0.byte().ok_or(ParseError::TooShort)
     }
 
     fn be_u32(&mut self) -> Result<u32, ParseError> {
-        self.array::<4>().map(u32::from_be_bytes)
+        self.0.be_u32().ok_or(ParseError::TooShort)
     }
 
     /// The one little-endian integer in this request; see [`ListRequest::max_servers`].
     fn le_u32(&mut self) -> Result<u32, ParseError> {
-        self.array::<4>().map(u32::from_le_bytes)
+        self.0.le_u32().ok_or(ParseError::TooShort)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ParseError> {
-        Ok(self.take(N)?.try_into().unwrap())
+        self.0.array::<N>().ok_or(ParseError::TooShort)
     }
 
     fn cstr(&mut self) -> Result<&'a str, ParseError> {
-        let end = self
-            .remaining
+        let rest = self.0.rest();
+        let end = rest
             .iter()
             .position(|byte| *byte == 0)
             .ok_or(ParseError::UnterminatedString)?;
-        let text = std::str::from_utf8(&self.remaining[..end]).map_err(|_| ParseError::NotUtf8)?;
-        self.remaining = &self.remaining[end + 1..];
+        let text = std::str::from_utf8(&rest[..end]).map_err(|_| ParseError::NotUtf8)?;
+        let _ = self.0.take(end + 1);
         Ok(text)
     }
 
     fn rest(&self) -> &'a [u8] {
-        self.remaining
+        self.0.rest()
     }
 }
 
@@ -287,10 +274,9 @@ impl std::error::Error for FollowUpError {}
 /// is invalid (`< 3` or `> 0x1000`), so stream framing cannot recover and the
 /// caller must close the connection.
 pub fn parse_follow_up(bytes: &[u8]) -> Result<Option<(FollowUp, usize)>, FollowUpError> {
-    if bytes.len() < 2 {
+    let Some(length) = declared_len(bytes) else {
         return Ok(None);
-    }
-    let length = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    };
     // The client caps what it accepts at 0x1000 and so does this.
     if !(3..=MAX_FOLLOW_UP_BYTES).contains(&length) {
         return Err(FollowUpError::InvalidLength(length));
@@ -300,17 +286,19 @@ pub fn parse_follow_up(bytes: &[u8]) -> Result<Option<(FollowUp, usize)>, Follow
     }
     let request_type = bytes[2];
     let payload = &bytes[3..length];
-    let message = match request_type {
-        REQUEST_TYPE_SERVER_INFO if payload.len() >= 6 => FollowUp::ServerInfo {
-            address: [payload[0], payload[1], payload[2], payload[3]],
-            port: u16::from_be_bytes([payload[4], payload[5]]),
+    let message = match (request_type, payload.split_first_chunk::<6>()) {
+        (REQUEST_TYPE_SERVER_INFO, Some((&[a, b, c, d, p0, p1], _))) => FollowUp::ServerInfo {
+            address: [a, b, c, d],
+            port: u16::from_be_bytes([p0, p1]),
         },
-        REQUEST_TYPE_SEND_MESSAGE if payload.len() > 6 => FollowUp::SendMessage {
-            address: [payload[0], payload[1], payload[2], payload[3]],
-            port: u16::from_be_bytes([payload[4], payload[5]]),
-            message: payload[6..].to_vec(),
-        },
-        other => FollowUp::Other {
+        (REQUEST_TYPE_SEND_MESSAGE, Some((&[a, b, c, d, p0, p1], rest))) if !rest.is_empty() => {
+            FollowUp::SendMessage {
+                address: [a, b, c, d],
+                port: u16::from_be_bytes([p0, p1]),
+                message: rest.to_vec(),
+            }
+        }
+        (other, _) => FollowUp::Other {
             request_type: other,
             payload: payload.to_vec(),
         },

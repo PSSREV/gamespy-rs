@@ -376,7 +376,8 @@ fn a_pending_keepalive_creates_nothing() {
     let mut fx = Harness::new();
     fx.feed(&heartbeat(&[]));
     assert_eq!(
-        fx.challenges.pending_title(fx.wire.peer, INSTANCE, Instant::now()),
+        fx.challenges
+            .pending_title(fx.wire.peer, INSTANCE, Instant::now()),
         Some(TITLE)
     );
     fx.feed(&keepalive_packet(INSTANCE));
@@ -405,7 +406,10 @@ fn an_expired_generation_admits_nothing() {
     let challenge = fx.wire.challenge_sent().unwrap();
 
     let after = Instant::now() + CHALLENGE_TTL + Duration::from_secs(1);
-    assert_eq!(fx.challenges.pending_title(fx.wire.peer, INSTANCE, after), None);
+    assert_eq!(
+        fx.challenges.pending_title(fx.wire.peer, INSTANCE, after),
+        None
+    );
     assert_eq!(fx.challenges.sweep(after), vec![(fx.wire.peer, INSTANCE)]);
     assert_eq!(fx.challenges.len(), 0);
 
@@ -474,7 +478,8 @@ fn pending_registrations_have_no_hidden_ceiling() {
     fx.feed_from(overflow, &heartbeat(&[]));
     assert_eq!(fx.challenges.len(), 1025);
     assert_eq!(
-        fx.challenges.pending_title(overflow, INSTANCE, Instant::now()),
+        fx.challenges
+            .pending_title(overflow, INSTANCE, Instant::now()),
         Some(fx.title.game_name())
     );
     assert_eq!(fx.recorder.hook_calls(), 0);
@@ -491,7 +496,10 @@ fn the_legacy_handler_still_lists_on_the_heartbeat_alone() {
     ));
     assert_eq!(fx.recorder.hook_calls(), 1);
     assert_eq!(fx.recorder.listed().len(), 1);
-    assert_eq!(fx.wire.challenge_sent().unwrap().len(), qr2::CHALLENGE_TAIL_LEN);
+    assert_eq!(
+        fx.wire.challenge_sent().unwrap().len(),
+        qr2::CHALLENGE_TAIL_LEN
+    );
 }
 
 #[test]
@@ -600,7 +608,10 @@ fn baseline_keys_are_typed_and_only_registered_custom_keys_enter_wildcard_map() 
     assert_eq!(listed.len(), 1);
     let data = &listed[0].1;
     assert_eq!(data.baseline.gamename, Some(qr2::FieldValue::parse(TITLE)));
-    assert_eq!(data.baseline.hostname, Some(qr2::FieldValue::parse("Lobby")));
+    assert_eq!(
+        data.baseline.hostname,
+        Some(qr2::FieldValue::parse("Lobby"))
+    );
     assert_eq!(data.baseline.hostport, Some(7777));
     assert_eq!(
         data.baseline.localip0,

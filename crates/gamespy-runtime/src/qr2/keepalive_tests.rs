@@ -76,7 +76,10 @@ impl Observer for Live {
 
 impl Backend for Live {
     fn heartbeat(&self, id: SessionId, data: SessionData, _: Instant) {
-        self.registry.lock().unwrap().heartbeat(id, data, self.now());
+        self.registry
+            .lock()
+            .unwrap()
+            .heartbeat(id, data, self.now());
     }
     fn keepalive(&self, id: SessionId, _: Instant) -> KeepaliveOutcome {
         self.registry.lock().unwrap().keepalive(id, self.now())

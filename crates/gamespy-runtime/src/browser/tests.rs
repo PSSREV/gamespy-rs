@@ -476,7 +476,11 @@ fn make_session(
     }
 }
 
-fn list_request(game: &'static str, options: u32, max_servers: Option<u32>) -> ListRequest<'static> {
+fn list_request(
+    game: &'static str,
+    options: u32,
+    max_servers: Option<u32>,
+) -> ListRequest<'static> {
     ListRequest {
         request_type: 0,
         protocol_version: 1,
@@ -884,15 +888,36 @@ fn default_locate_matches_hostport_and_source_port_when_publicport_differs() {
     let id_a = SessionId::new(host_a, [0, 0, 0, 1]);
     let id_b = SessionId::new(host_b, [0, 0, 0, 2]);
     let shared_nat = DefaultLocateRegistry(vec![
-        (id_a, make_session(host_a, 7778, Some(7778), &[("hostport", "7778")])),
+        (
+            id_a,
+            make_session(host_a, 7778, Some(7778), &[("hostport", "7778")]),
+        ),
         (id_b, make_session(host_b, 0, None, &[])),
     ]);
-    assert_eq!(shared_nat.locate([203, 0, 113, 5], Some(6500), now).unwrap().0, id_b);
-    assert_eq!(shared_nat.locate([203, 0, 113, 5], Some(7778), now).unwrap().0, id_a);
+    assert_eq!(
+        shared_nat
+            .locate([203, 0, 113, 5], Some(6500), now)
+            .unwrap()
+            .0,
+        id_b
+    );
+    assert_eq!(
+        shared_nat
+            .locate([203, 0, 113, 5], Some(7778), now)
+            .unwrap()
+            .0,
+        id_a
+    );
 
     let explicit_vs_source = DefaultLocateRegistry(vec![
-        (id_a, make_session(host_a, 7778, Some(7778), &[("hostport", "7778")])),
-        (id_b, make_session(host_b, 7777, Some(7777), &[("hostport", "7777")])),
+        (
+            id_a,
+            make_session(host_a, 7778, Some(7778), &[("hostport", "7778")]),
+        ),
+        (
+            id_b,
+            make_session(host_b, 7777, Some(7777), &[("hostport", "7777")]),
+        ),
     ]);
     assert_eq!(
         explicit_vs_source
@@ -1123,4 +1148,235 @@ fn list_reply_encodes_typed_baseline_and_custom_keys_directly() {
     assert!(payload.windows(3).any(|w| w == b"\xff3\0"));
     assert!(payload.windows(3).any(|w| w == b"\xff1\0"));
     assert!(payload.windows(8).any(|w| w == b"\xffranked\0"));
+}
+
+#[test]
+fn partial_session_does_not_strip_requested_fields_from_other_sessions() {
+    let host_a = SocketAddr::from(([203, 0, 113, 10], 6500));
+    let host_b = SocketAddr::from(([203, 0, 113, 11], 6500));
+    let registry = Arc::new(Registry {
+        entries: vec![
+            (
+                SessionId::new(host_a, [0, 0, 0, 1]),
+                make_session(
+                    host_a,
+                    5476,
+                    Some(6500),
+                    &[
+                        ("hostname", "HealthyLobby"),
+                        ("NpId", "?Np1=hostA"),
+                        ("PROPERTY_OPTION_1", "ranked"),
+                    ],
+                ),
+            ),
+            (
+                SessionId::new(host_b, [0, 0, 0, 2]),
+                make_session(host_b, 5476, Some(6500), &[("hostname", "PartialLobby")]),
+            ),
+        ],
+        listings: AtomicUsize::new(0),
+        indexed: false,
+        events: Mutex::new(Vec::new()),
+    });
+    let shared: SharedRegistry = registry.clone();
+    let mut request = list_request("kaosmpr", 0, None);
+    request.fields = "\\hostname\\NpId\\PROPERTY_OPTION_1\\absent_key";
+    let (reply, _, declared, listed) =
+        build_list_reply(&request, "secret", IpAddr::from([198, 51, 100, 2]), &shared)
+            .expect("a reply must be composed");
+    assert_eq!(listed, 2);
+    assert_eq!(
+        declared,
+        vec![
+            "hostname".to_string(),
+            "NpId".to_string(),
+            "PROPERTY_OPTION_1".to_string(),
+        ]
+    );
+
+    let len1 = (reply[0] ^ browser_crypt::LEN1_XOR).wrapping_add(2) as usize;
+    let len2 = (reply[len1 - 1] ^ browser_crypt::LEN2_XOR) as usize;
+    let key =
+        browser_crypt::derive_key(request.challenge, b"secret", &reply[len1..len1 + len2]).unwrap();
+    let mut decoder = browser_crypt::Cipher::new(&key).unwrap();
+    let mut payload = reply[len1 + len2..].to_vec();
+    decoder.apply_decrypt(&mut payload);
+
+    // HealthyLobby retains its NpId and custom property; PartialLobby encodes
+    // missing declared keys as empty literals (`0xFF 0x00`).
+    let healthy_wire = b"\xffHealthyLobby\0\xff?Np1=hostA\0\xffranked\0";
+    let partial_wire = b"\xffPartialLobby\0\xff\0\xff\0";
+    assert!(
+        payload
+            .windows(healthy_wire.len())
+            .any(|w| w == healthy_wire),
+        "healthy session must keep its declared field values"
+    );
+    assert!(
+        payload
+            .windows(partial_wire.len())
+            .any(|w| w == partial_wire),
+        "partial session must encode absent declared fields as empty literals"
+    );
+}
+
+#[tokio::test]
+async fn server_info_encodes_empty_literal_when_declared_key_is_absent_on_target_session() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let mut connection = crate::tcp::Connection::from_stream(server).unwrap();
+
+    let host: SocketAddr = "127.0.0.1:6500".parse().unwrap();
+    let backend = Arc::new(Registry {
+        entries: vec![(
+            SessionId::new(host, INSTANCE_KEY),
+            make_session(host, 5476, Some(6500), &[("hostname", "PartialLobby")]),
+        )],
+        listings: AtomicUsize::new(0),
+        indexed: true,
+        events: Mutex::new(Vec::new()),
+    });
+    let registry: SharedRegistry = backend.clone();
+    let declared = vec!["hostname".to_string(), "NpId".to_string()];
+    let qr2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay = Relay::from_qr2_socket(&qr2).unwrap();
+    let context = FollowUpContext {
+        registry: &registry,
+        declared: &declared,
+        relay: &relay,
+    };
+    let mut encoder = browser_crypt::Cipher::new(&[9u8; KEY_LEN]).unwrap();
+    let mut decoder = browser_crypt::Cipher::new(&[9u8; KEY_LEN]).unwrap();
+
+    assert!(
+        answer_server_info(
+            &mut connection,
+            CLIENT,
+            &mut encoder,
+            &context,
+            [127, 0, 0, 1],
+            5476,
+        )
+        .await
+    );
+
+    use std::io::Read;
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let n = client.read(&mut buf).unwrap();
+    assert!(n > 0);
+    let mut plain = buf[..n].to_vec();
+    decoder.apply_decrypt(&mut plain);
+    assert_eq!(plain[2], browser_response::PUSH_SERVER_INFO);
+    assert_ne!(plain[3] & browser_response::ENTRY_HAS_FULL_RULES, 0);
+    let declared_values = b"\xffPartialLobby\0\xff\0";
+    assert!(
+        plain
+            .windows(declared_values.len())
+            .any(|w| w == declared_values),
+        "declared slot for absent NpId must encode as empty literal"
+    );
+}
+
+#[tokio::test]
+async fn no_server_list_server_info_omits_has_keys_flag_and_delivers_full_rules() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host: SocketAddr = "127.0.0.1:6500".parse().unwrap();
+    let backend = Arc::new(Registry {
+        entries: vec![(
+            SessionId::new(host, INSTANCE_KEY),
+            make_session(
+                host,
+                7777,
+                Some(6500),
+                &[
+                    ("hostname", "LobbyOne"),
+                    ("hostport", "7777"),
+                    ("NpId", "?Np1=host?Np2=1?Np3=2"),
+                ],
+            ),
+        )],
+        listings: AtomicUsize::new(0),
+        indexed: true,
+        events: Mutex::new(Vec::new()),
+    });
+    let registry: SharedRegistry = backend.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let socket = SessionSocket::new(
+        Config {
+            game_name: "title".into(),
+            secret_key: Some("ABC123".into()),
+        },
+        registry,
+        listener,
+        None,
+    )
+    .unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut session = socket.accept().await.unwrap();
+        session.run().await.unwrap();
+        session.close().await.unwrap();
+    });
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req_bytes = scoped_browser_request("title");
+    let req = ListRequest::parse(&req_bytes).unwrap();
+    client.write_all(&req_bytes).await.unwrap();
+
+    // Read the NO_SERVER_LIST encrypted 6-byte header (header + 6 bytes).
+    let mut first = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    let len1 = (first[0] ^ browser_crypt::LEN1_XOR).wrapping_add(2) as usize;
+    let len2 = (first[len1 - 1] ^ browser_crypt::LEN2_XOR) as usize;
+    let key =
+        browser_crypt::derive_key(req.challenge, b"ABC123", &first[len1..len1 + len2]).unwrap();
+    let mut decoder = browser_crypt::Cipher::new(&key).unwrap();
+    let mut header_plain = first[len1 + len2..n].to_vec();
+    decoder.apply_decrypt(&mut header_plain);
+    assert_eq!(header_plain.len(), 6);
+
+    // Send FollowUp::ServerInfo for 127.0.0.1:7777.
+    let mut follow_up = vec![0, 9, browser::REQUEST_TYPE_SERVER_INFO, 127, 0, 0, 1];
+    follow_up.extend_from_slice(&7777u16.to_be_bytes());
+    client.write_all(&follow_up).await.unwrap();
+
+    let mut reply_buf = [0u8; 512];
+    let m = tokio::time::timeout(Duration::from_secs(2), client.read(&mut reply_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut plain = reply_buf[..m].to_vec();
+    decoder.apply_decrypt(&mut plain);
+
+    assert_eq!(
+        u16::from_be_bytes([plain[0], plain[1]]) as usize,
+        plain.len()
+    );
+    assert_eq!(plain[2], browser_response::PUSH_SERVER_INFO);
+    assert_eq!(
+        plain[3] & browser_response::ENTRY_HAS_KEYS,
+        0,
+        "NO_SERVER_LIST PUSH_SERVER_INFO must not set ENTRY_HAS_KEYS"
+    );
+    assert_ne!(plain[3] & browser_response::ENTRY_HAS_FULL_RULES, 0);
+    assert_ne!(plain[3] & browser_response::ENTRY_HAS_PORT, 0);
+    assert!(
+        plain
+            .windows(b"NpId\0?Np1=host?Np2=1?Np3=2\0".len())
+            .any(|w| w == b"NpId\0?Np1=host?Np2=1?Np3=2\0"),
+        "full-rules block must carry host custom keys"
+    );
+
+    client.shutdown().await.unwrap();
+    server_task.await.unwrap();
 }

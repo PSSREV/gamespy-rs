@@ -26,34 +26,30 @@ fn has_explicit_port<P>(data: &SessionData<P>, port: u16) -> bool {
         || data.baseline.localport == Some(port)
 }
 
-pub(crate) fn select_located<'a, P>(
-    same_host: &[(SessionId, &'a SessionData<P>)],
+pub(crate) fn select_located_index<P, D: std::borrow::Borrow<SessionData<P>>>(
+    same_host: &[(SessionId, D)],
     port: Option<u16>,
     query_port: u16,
-) -> Option<(SessionId, &'a SessionData<P>)> {
+) -> Option<usize> {
     let Some(port) = port else {
-        return same_host.first().copied();
+        return (!same_host.is_empty()).then_some(0);
+    };
+    let find = |pred: fn(&SessionData<P>, u16) -> bool| {
+        same_host
+            .iter()
+            .position(|(_, data)| pred(data.borrow(), port))
     };
     // Pass 1: exact advertised / local / key port match (publicport / hostport / localport).
-    if let Some(&found) = same_host
-        .iter()
-        .find(|(_, data)| has_explicit_port(data, port))
-    {
-        return Some(found);
-    }
     // Pass 2: fallback to UDP source port only when no host explicitly advertised `port`.
-    if let Some(&found) = same_host.iter().find(|(_, data)| data.source.port() == port) {
-        return Some(found);
-    }
-    if port == query_port {
-        if let Some(&found) = same_host.iter().find(|(_, data)| {
-            crate::browser::session_port(data.advertised_port, &data.baseline).is_none()
-        }) {
-            return Some(found);
-        }
-        return same_host.first().copied();
-    }
-    None
+    // Pass 3: default query port fallback (preferring hosts with no explicit port).
+    find(has_explicit_port)
+        .or_else(|| find(|data, p| data.source.port() == p))
+        .or_else(|| {
+            (port == query_port).then(|| {
+                find(|data, _| data.effective_port().is_none())
+                    .or((!same_host.is_empty()).then_some(0))
+            })?
+        })
 }
 
 /// Registration and discovery policy for one title.
@@ -130,22 +126,26 @@ pub trait Backend: Observer + Sync {
     ///
     /// The default answers out of [`Backend::listable`], which clones every
     /// session in order to return one of them, including each one's whole
-    /// advertised key block. This is called once per browser follow-up, and a
-    /// client may send follow-ups in a loop, so an implementation that keeps an
-    /// index of its own should override it and clone only the session found.
+    /// advertised key block, and resolves same-IP/same-port ties in `listable`
+    /// key order rather than by most-recently-seen timestamp. This is called
+    /// once per browser follow-up, and a client may send follow-ups in a loop,
+    /// so an implementation backed by [`crate::registry::SessionRegistry`]
+    /// should override it with [`crate::registry::SessionRegistry::locate_ref`],
+    /// which clones only the matched session and prefers the freshest entry on
+    /// ties.
     fn locate(
         &self,
         address: [u8; 4],
         port: Option<u16>,
         now: Instant,
     ) -> Option<(SessionId, SessionData)> {
-        let same_host: Vec<_> = self
+        let mut same_host: Vec<_> = self
             .listable(now)
             .into_iter()
             .filter(|(id, _)| crate::net::ipv4_octets(id.peer_ip) == Some(address))
             .collect();
-        let refs: Vec<_> = same_host.iter().map(|(id, data)| (*id, data)).collect();
-        select_located(&refs, port, self.query_port()).map(|(id, data)| (id, data.clone()))
+        select_located_index(&same_host, port, self.query_port())
+            .map(|index| same_host.swap_remove(index))
     }
     fn select(
         &self,

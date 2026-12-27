@@ -1,17 +1,21 @@
-use gamespy_server::{api, rpc};
 #[cfg(test)]
 use gamespy_server::error;
+use gamespy_server::{api, rpc};
 use rootcause::prelude::*;
 use std::process::ExitCode;
 use tracing_subscriber::{filter::Targets, fmt::format::FmtSpan, prelude::*};
 
+mod auth_hooks;
 mod bootstrap;
 mod credentials;
 mod daemon;
+mod fixture_sequence;
 mod frontend_service;
+mod gp_login;
 mod rate_limit;
 mod report;
 mod state;
+mod with_game_id;
 
 fn main() -> ExitCode {
     tracing_subscriber::registry()

@@ -1,9 +1,9 @@
 use crate::{
     api::ALPN,
-    bootstrap,
-    frontend_service,
+    auth_hooks, bootstrap, fixture_sequence, frontend_service, gp_login,
     rate_limit::IpRateLimiter,
     state::{Player, Registry, Title, canonical_socket_addr, exactly_one, strip_host_port},
+    with_game_id,
 };
 use gamespy_proto::{authservice, ports};
 use gamespy_runtime::{auth, browser, discovery, gp, listener::StopSignal};
@@ -68,6 +68,15 @@ pub struct Config {
     /// Optional title-gated first-login bootstrap response for stock clients.
     #[serde(default)]
     pub stock_client_bootstrap: Option<bootstrap::Config>,
+    /// Optional title-gated ordered bootstrap fixture sequence for stock clients.
+    #[serde(default)]
+    pub stock_client_fixture_sequence: Option<fixture_sequence::Config>,
+    /// Optional title-gated `WithGameId` AuthService dialect admission.
+    #[serde(default)]
+    pub stock_client_with_game_id: Option<with_game_id::Config>,
+    /// Optional title-gated GP login identifier overrides (`partnerid`/`namespaceid`).
+    #[serde(default)]
+    pub stock_client_gp_login: Option<gp_login::Config>,
     #[serde(default)]
     pub ready_file: Option<PathBuf>,
 }
@@ -94,15 +103,14 @@ impl Config {
         if let Some(policy) = &config.remote_auth {
             policy.validate()?;
         }
-        if let Some(bootstrap) = &mut config.stock_client_bootstrap {
-            bootstrap.validate()?;
-            if bootstrap.response_file.is_relative() {
-                bootstrap.response_file = base.join(&bootstrap.response_file);
-            }
-        }
-        if config.stock_client_bootstrap.is_some() && config.remote_auth.is_none() {
-            bail!("stock_client_bootstrap requires remote_auth");
-        }
+        auth_hooks::prepare_configs(
+            base,
+            config.remote_auth.is_some(),
+            config.stock_client_bootstrap.as_mut(),
+            config.stock_client_fixture_sequence.as_mut(),
+            config.stock_client_with_game_id.as_ref(),
+            config.stock_client_gp_login.as_ref(),
+        )?;
         if config.natneg.max_negotiations == Some(0) {
             bail!("invalid natneg max_negotiations");
         }
@@ -147,19 +155,35 @@ pub fn run(config: Config) -> rootcause::Result<()> {
 }
 
 #[track_caller]
+fn bind_socket<S>(
+    service: &'static str,
+    context: &'static str,
+    address: SocketAddr,
+    bind: impl FnOnce(SocketAddr) -> std::io::Result<S>,
+    local_addr: impl FnOnce(&S) -> std::io::Result<SocketAddr>,
+) -> rootcause::Result<(S, SocketAddr)> {
+    let socket = bind(address)
+        .context(context)
+        .attach_with(|| format!("service={service}"))
+        .attach_with(|| format!("address={address}"))?;
+    let local = local_addr(&socket)
+        .context("read local address")
+        .attach_with(|| format!("service={service}"))?;
+    Ok((socket, local))
+}
+
+#[track_caller]
 fn bind_tcp(
     service: &'static str,
     address: SocketAddr,
 ) -> rootcause::Result<(std::net::TcpListener, SocketAddr)> {
-    let listener = std::net::TcpListener::bind(address)
-        .context("bind TCP listener")
-        .attach_with(|| format!("service={service}"))
-        .attach_with(|| format!("address={address}"))?;
-    let local = listener
-        .local_addr()
-        .context("read local address")
-        .attach_with(|| format!("service={service}"))?;
-    Ok((listener, local))
+    bind_socket(
+        service,
+        "bind TCP listener",
+        address,
+        std::net::TcpListener::bind,
+        std::net::TcpListener::local_addr,
+    )
 }
 
 #[track_caller]
@@ -167,15 +191,13 @@ fn bind_udp(
     service: &'static str,
     address: SocketAddr,
 ) -> rootcause::Result<(std::net::UdpSocket, SocketAddr)> {
-    let socket = std::net::UdpSocket::bind(address)
-        .context("bind UDP socket")
-        .attach_with(|| format!("service={service}"))
-        .attach_with(|| format!("address={address}"))?;
-    let local = socket
-        .local_addr()
-        .context("read local address")
-        .attach_with(|| format!("service={service}"))?;
-    Ok((socket, local))
+    bind_socket(
+        service,
+        "bind UDP socket",
+        address,
+        std::net::UdpSocket::bind,
+        std::net::UdpSocket::local_addr,
+    )
 }
 
 #[track_caller]
@@ -186,6 +208,44 @@ fn runtime_report(service: &'static str, stage: &'static str, message: String) -
         .into_dynamic()
 }
 
+#[track_caller]
+fn title_report(title: &Title, message: &'static str) -> Report {
+    report!(message)
+        .attach(format!("title={}", title.config.title_id))
+        .into_dynamic()
+}
+
+#[track_caller]
+fn title_refusal_report(title: &Title, message: &'static str, refusal: auth::Refusal) -> Report {
+    report!(message)
+        .attach(format!("title={}", title.config.title_id))
+        .attach(format!("refusal={refusal:?}"))
+        .into_dynamic()
+}
+
+fn title_routes<T>(
+    registry: &Arc<Registry>,
+    map: impl Fn(Arc<Title>) -> T + Send + Sync + 'static,
+) -> impl Fn() -> Vec<T> + Send + Sync + 'static {
+    let shared = registry.clone();
+    move || shared.snapshot().into_iter().map(&map).collect()
+}
+
+fn spawn_core<E>(
+    tasks: &mut tokio::task::JoinSet<rootcause::Result<()>>,
+    signal: &StopSignal,
+    work: impl Future<Output = Result<(), E>> + Send + 'static,
+    map_err: impl FnOnce(E) -> Report + Send + 'static,
+) {
+    let stop = signal.clone();
+    tasks.spawn(async move {
+        until_stopped(&stop, work)
+            .await
+            .unwrap_or(Ok(()))
+            .map_err(map_err)
+    });
+}
+
 async fn run_async(config: Config) -> rootcause::Result<()> {
     let remote_auth_policy = config
         .remote_auth
@@ -193,12 +253,12 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
         .map(RemoteAuthPolicy::parse)
         .transpose()
         .context("parse remote_auth policy")?;
-    let stock_client_bootstrap = config
-        .stock_client_bootstrap
-        .as_ref()
-        .map(bootstrap::Policy::load)
-        .transpose()
-        .context("load stock_client_bootstrap policy")?;
+    let auth_hook_factories = auth_hooks::load_factories(
+        config.stock_client_bootstrap.as_ref(),
+        config.stock_client_fixture_sequence.as_ref(),
+        config.stock_client_with_game_id.as_ref(),
+        config.stock_client_gp_login.as_ref(),
+    )?;
     let frontend_tls = config
         .frontend_service
         .server_config()
@@ -217,7 +277,8 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
     let (http_socket, http_addr) = bind_tcp("http", config.http.bind)?;
     let (gp_socket, gp_addr) = bind_tcp("gp", SocketAddr::new(ip, ports::GP))?;
     let (browser_socket, browser_addr) = bind_tcp("browser", SocketAddr::new(ip, ports::BROWSER))?;
-    let (available, avail_addr) = bind_udp("availability", SocketAddr::new(ip, ports::AVAILABILITY))?;
+    let (available, avail_addr) =
+        bind_udp("availability", SocketAddr::new(ip, ports::AVAILABILITY))?;
     let nat_bind_addrs = if config.natneg.binds.is_empty() {
         vec![SocketAddr::new(ip, ports::NATNEG)]
     } else {
@@ -248,10 +309,12 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
     if nat_addrs.len() > 1 {
         ready["natneg_binds"] = serde_json::json!(nat_addrs);
     }
-    let registry =
-        Arc::new(Registry::new(remote_auth_policy.map(|policy| {
-            (authority.authority().verifier().clone(), policy)
-        })).with_bootstrap(stock_client_bootstrap));
+    let registry = Arc::new(
+        Registry::new(
+            remote_auth_policy.map(|policy| (authority.authority().verifier().clone(), policy)),
+        )
+        .with_auth_hook_factories(auth_hook_factories),
+    );
     let relay = browser::Relay::from_qr2_socket(&available).context("create browser relay")?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -262,70 +325,50 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
     .context("create frontend QUIC endpoint")?;
     let stop = StopSignal::default();
     let ip_limiter = Arc::new(IpRateLimiter::new());
+    let ip_check = ip_limiter.as_check();
 
-    let shared = registry.clone();
     let gp = gp::SessionSocket::scoped_dynamic(
-        move || {
-            shared
-                .snapshot()
-                .into_iter()
-                .map(|title| gp::Route {
-                    config: gp::Config {
-                        game_name: title.config.game_name.clone(),
-                        game_id: title.config.game_id,
-                    },
-                    scope: Some(title.scope()),
-                    backend: title,
-                })
-                .collect()
-        },
+        title_routes(&registry, |title| gp::Route {
+            config: gp::Config {
+                game_name: title.config.game_name.clone(),
+                game_id: title.config.game_id,
+            },
+            scope: Some(title.scope()),
+            backend: title,
+        }),
         gp_socket,
     )
     .map_err(|message| runtime_report("gp", "initialize gp listener", message))?
-    .with_ip_limiter(ip_limiter.as_check());
+    .with_ip_limiter(ip_check.clone());
 
-    let shared = registry.clone();
     let browser = browser::SessionSocket::scoped_dynamic(
-        move || {
-            shared
-                .snapshot()
-                .into_iter()
-                .map(|title| browser::Route {
-                    config: browser::Config {
-                        game_name: title.config.game_name.clone(),
-                        secret_key: Some(title.config.secret_key.clone()),
-                    },
-                    scope: Some(title.scope()),
-                    registry: title as discovery::SharedRegistry,
-                })
-                .collect()
-        },
+        title_routes(&registry, |title| browser::Route {
+            config: browser::Config {
+                game_name: title.config.game_name.clone(),
+                secret_key: Some(title.config.secret_key.clone()),
+            },
+            scope: Some(title.scope()),
+            registry: title as discovery::SharedRegistry,
+        }),
         browser_socket,
         relay.clone(),
     )
     .map_err(|message| runtime_report("browser", "initialize browser listener", message))?
-    .with_ip_limiter(ip_limiter.as_check());
+    .with_ip_limiter(ip_check.clone());
 
-    let shared = registry.clone();
     let mut availability = gamespy_runtime::availability::Server::scoped_dynamic(
-        move || {
-            shared
-                .snapshot()
-                .into_iter()
-                .map(|title| {
-                    gamespy_runtime::availability::ScopedRoute::unverified(
-                        title.config.game_name.clone(),
-                        title.clone() as discovery::SharedRegistry,
-                        title.scope(),
-                    )
-                })
-                .collect()
-        },
+        title_routes(&registry, |title| {
+            gamespy_runtime::availability::ScopedRoute::unverified(
+                title.config.game_name.clone(),
+                title.clone() as discovery::SharedRegistry,
+                title.scope(),
+            )
+        }),
         available,
     )
     .map_err(|message| runtime_report("availability", "initialize availability server", message))?
     .with_relay(relay.clone())
-    .with_ip_limiter(ip_limiter.as_check());
+    .with_ip_limiter(ip_check.clone());
 
     let natneg_policy = gamespy_runtime::natneg::Policy {
         versions: gamespy_runtime::natneg::BOTH_VERSIONS,
@@ -346,24 +389,17 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
         ..gamespy_runtime::natneg::Policy::default()
     };
 
-    let shared = registry.clone();
     let mut natneg = gamespy_runtime::natneg::Server::scoped_dynamic_with_policy(
         nat_sockets,
         NatNegObserver,
         natneg_policy,
-        move || {
-            shared
-                .snapshot()
-                .into_iter()
-                .map(|title| gamespy_runtime::natneg::ScopedRoute {
-                    title: title.config.game_name.clone(),
-                    scope: title.scope(),
-                })
-                .collect()
-        },
+        title_routes(&registry, |title| gamespy_runtime::natneg::ScopedRoute {
+            title: title.config.game_name.clone(),
+            scope: title.scope(),
+        }),
     )
     .map_err(|message| runtime_report("natneg", "initialize natneg server", message))?
-    .with_ip_limiter(ip_limiter.as_check());
+    .with_ip_limiter(ip_check);
 
     let http = gamespy_runtime::tcp::ManagedListener::from_listener(http_socket)
         .context("register HTTP listener")?;
@@ -382,31 +418,29 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
         let mut core_tasks: tokio::task::JoinSet<rootcause::Result<()>> =
             tokio::task::JoinSet::new();
         let mut tasks: tokio::task::JoinSet<rootcause::Result<()>> = tokio::task::JoinSet::new();
-        let stop = signal.clone();
-        core_tasks.spawn(async move {
-            until_stopped(&stop, relay.run())
-                .await
-                .unwrap_or(Ok(()))
-                .context("browser relay stopped")
-                .attach("service=relay")?;
-            Ok(())
-        });
-        let stop = signal.clone();
-        core_tasks.spawn(async move {
-            until_stopped(&stop, availability.run())
-                .await
-                .unwrap_or(Ok(()))
-                .map_err(|message| {
-                    runtime_report("availability", "availability server stopped", message)
-                })
-        });
-        let stop = signal.clone();
-        core_tasks.spawn(async move {
-            until_stopped(&stop, natneg.run())
-                .await
-                .unwrap_or(Ok(()))
-                .map_err(|message| runtime_report("natneg", "natneg server stopped", message))
-        });
+        spawn_core(
+            &mut core_tasks,
+            &signal,
+            async move { relay.run().await },
+            |err| {
+                report!(err)
+                    .context("browser relay stopped")
+                    .attach("service=relay")
+                    .into_dynamic()
+            },
+        );
+        spawn_core(
+            &mut core_tasks,
+            &signal,
+            async move { availability.run().await },
+            |message| runtime_report("availability", "availability server stopped", message),
+        );
+        spawn_core(
+            &mut core_tasks,
+            &signal,
+            async move { natneg.run().await },
+            |message| runtime_report("natneg", "natneg server stopped", message),
+        );
         let mut fatal_service_error: Option<Report> = None;
         while !signal.is_stopped() {
             tokio::select! {
@@ -484,13 +518,7 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
                                 Ok(())
                             }
                         };
-                        let close_result = connection
-                            .close()
-                            .await
-                            .context("close http connection")
-                            .attach("service=http")
-                            .map_err(Report::into_dynamic);
-                        crate::report::combine_reports(handle_result, close_result)
+                        close_session("http", connection.close().await, handle_result)
                     }.instrument(span));
                 },
             }
@@ -538,16 +566,19 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
             endpoint.close(0u32.into(), b"daemon stopped");
             stop.stop();
             let serve_result = serve.await;
-            let network_result = flatten_network_join(network.await);
+            let network_result =
+                crate::report::flatten_join(network.await, "network task join error");
             (serve_result, network_result, true)
         }
         serve_result = &mut serve => {
             stop.stop();
-            let network_result = flatten_network_join(network.await);
+            let network_result =
+                crate::report::flatten_join(network.await, "network task join error");
             (serve_result, network_result, false)
         }
         network_outcome = &mut network => {
-            let network_result = flatten_network_join(network_outcome);
+            let network_result =
+                crate::report::flatten_join(network_outcome, "network task join error");
             endpoint.close(0u32.into(), b"network stopped");
             stop.stop();
             let serve_result = serve.await;
@@ -561,17 +592,6 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
         return network_result;
     }
     crate::report::combine_reports(network_result, serve_result)
-}
-
-fn flatten_network_join(
-    outcome: Result<rootcause::Result<()>, tokio::task::JoinError>,
-) -> rootcause::Result<()> {
-    match outcome {
-        Ok(result) => result,
-        Err(join_error) => Err(report!(join_error)
-            .context("network task join error")
-            .into_dynamic()),
-    }
 }
 
 async fn shutdown_signal() {
@@ -619,7 +639,10 @@ fn spawn_rate_limited_session<F>(
 ) where
     F: Future<Output = rootcause::Result<()>> + Send + 'static,
 {
-    if peer_addr.ok().is_some_and(|peer| !ip_limiter.allow(peer.ip())) {
+    if peer_addr
+        .ok()
+        .is_some_and(|peer| !ip_limiter.allow(peer.ip()))
+    {
         tracing::warn!(service, event = "connection_rate_limited");
         return;
     }
@@ -662,18 +685,19 @@ async fn run_scoped_session(
     }
 }
 
-fn is_auth_service_path(target: &str) -> bool {
+fn target_path_eq(target: &str, expected: &str) -> bool {
     target
         .split('?')
         .next()
-        .is_some_and(|path| path.eq_ignore_ascii_case(AUTH_SERVICE_PATH))
+        .is_some_and(|path| path.eq_ignore_ascii_case(expected))
 }
 
-fn is_motd_path(target: &str) -> bool {
-    target
-        .split('?')
-        .next()
-        .is_some_and(|path| path.eq_ignore_ascii_case(MOTD_PATH))
+#[derive(Clone, Copy)]
+struct AuthHttpMeta<'a> {
+    host: Option<&'a str>,
+    keep_alive: bool,
+    bytes: usize,
+    peer: SocketAddr,
 }
 
 async fn handle_auth_http(
@@ -717,44 +741,35 @@ async fn handle_auth_http(
             .as_ref()
             .ok()
             .and_then(|auth_req| auth_title(registry, auth_req, peer.ip()));
-        if let Some(title) = title {
-            let scope = title.scope();
-            let title_id = title.config.title_id.clone();
-            scope
-                .run(async {
-                    let outcome = handle_auth_with_title(
-                        authority,
-                        registry,
-                        Some(title),
-                        request.host,
-                        request.keep_alive,
-                        parsed,
-                        bytes,
-                        peer,
-                    )
-                    .await;
-                    write_auth_outcome(stream, outcome).await
-                })
-                .await
-                .map_err(|_| {
-                    tracing::Span::current().record("outcome", "title_closed");
-                    report!("title scope revoked during auth request")
-                        .attach(format!("title={title_id}"))
-                        .into_dynamic()
-                })?
-        } else {
-            let outcome = handle_auth_with_title(
-                authority,
-                registry,
-                None,
-                request.host,
-                request.keep_alive,
-                parsed,
-                bytes,
-                peer,
-            )
-            .await;
+        // Gate unadmitted non-standard dialects before entering `title.scope()`
+        // so non-extension titles never even acquire a lifecycle lease for them.
+        if let Ok(ref auth_req) = parsed
+            && !dialect_admitted(registry, title.as_deref(), auth_req)
+        {
+            return write_auth_outcome(stream, reject_unadmitted_dialect(auth_req.dialect())).await;
+        }
+        let meta = AuthHttpMeta {
+            host: request.host,
+            keep_alive: request.keep_alive,
+            bytes,
+            peer,
+        };
+        let scope = title
+            .as_ref()
+            .map(|t| (t.scope(), t.config.title_id.clone()));
+        let work = async {
+            let outcome = handle_auth_with_title(authority, registry, title, parsed, meta).await;
             write_auth_outcome(stream, outcome).await
+        };
+        if let Some((scope, title_id)) = scope {
+            scope.run(work).await.map_err(|_| {
+                tracing::Span::current().record("outcome", "title_closed");
+                report!("title scope revoked during auth request")
+                    .attach(format!("title={title_id}"))
+                    .into_dynamic()
+            })?
+        } else {
+            work.await
         }
     }
     .instrument(span)
@@ -773,6 +788,30 @@ struct AuthOutcome {
     auth_error: Option<Report>,
 }
 
+impl AuthOutcome {
+    fn refused(
+        authority: &auth::Runtime,
+        parsed: Result<&authservice::AuthRequest, authservice::AuthError>,
+        keep_alive: bool,
+        auth_error: Option<Report>,
+    ) -> Self {
+        Self {
+            reply: AuthReply::Handled(refuse_auth(authority, parsed, keep_alive)),
+            auth_error,
+        }
+    }
+
+    fn dropped(summary: &'static str, auth_error: Report) -> Self {
+        Self {
+            reply: AuthReply::Handled(auth::Handled {
+                outcome: auth::Outcome::Drop,
+                summary: summary.into(),
+            }),
+            auth_error: Some(auth_error),
+        }
+    }
+}
+
 fn auth_xml_http_response(body: &[u8]) -> Vec<u8> {
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -784,6 +823,23 @@ fn auth_xml_http_response(body: &[u8]) -> Vec<u8> {
     reply
 }
 
+async fn send_auth_reply(
+    stream: &mut gamespy_runtime::tcp::Connection,
+    reply: &[u8],
+    context: &'static str,
+) -> rootcause::Result<()> {
+    match write_http_response(stream, reply).await {
+        Ok(()) => {
+            tracing::Span::current().record("outcome", "reply_sent");
+            Ok(())
+        }
+        Err(error) => {
+            tracing::Span::current().record("outcome", "write_failed");
+            Err(error.context(context).into_dynamic())
+        }
+    }
+}
+
 async fn write_auth_outcome(
     stream: &mut gamespy_runtime::tcp::Connection,
     outcome: AuthOutcome,
@@ -792,32 +848,14 @@ async fn write_auth_outcome(
     let write_result = match reply {
         AuthReply::RawXml(body) => {
             let reply = auth_xml_http_response(&body);
-            match write_http_response(stream, &reply).await {
-                Ok(()) => {
-                    tracing::Span::current().record("outcome", "reply_sent");
-                    Ok(())
-                }
-                Err(error) => {
-                    tracing::Span::current().record("outcome", "write_failed");
-                    Err(error.context("write auth bootstrap response").into_dynamic())
-                }
-            }
+            send_auth_reply(stream, &reply, "write auth bootstrap response").await
         }
         AuthReply::Handled(handled) => match handled.outcome {
             auth::Outcome::Reply { body, .. } => {
                 let body = zeroize::Zeroizing::new(body);
                 let reply =
                     zeroize::Zeroizing::new(gamespy_proto::http::soap_response(&body, false));
-                match write_http_response(stream, &reply).await {
-                    Ok(()) => {
-                        tracing::Span::current().record("outcome", "reply_sent");
-                        Ok(())
-                    }
-                    Err(error) => {
-                        tracing::Span::current().record("outcome", "write_failed");
-                        Err(error.context("write auth SOAP response").into_dynamic())
-                    }
-                }
+                send_auth_reply(stream, &reply, "write auth SOAP response").await
             }
             auth::Outcome::Drop => {
                 tracing::Span::current().record("outcome", "no_reply");
@@ -841,18 +879,20 @@ pub(crate) async fn handle_auth(
         .as_ref()
         .ok()
         .and_then(|auth_req| auth_title(registry, auth_req, peer.ip()));
-    handle_auth_with_title(
-        authority,
-        registry,
-        title,
-        request.host.as_deref(),
-        request.keep_alive,
-        parsed,
+    if let Ok(ref auth_req) = parsed
+        && !dialect_admitted(registry, title.as_deref(), auth_req)
+    {
+        return reject_unadmitted_dialect(auth_req.dialect()).reply;
+    }
+    let meta = AuthHttpMeta {
+        host: request.host.as_deref(),
+        keep_alive: request.keep_alive,
         bytes,
         peer,
-    )
-    .await
-    .reply
+    };
+    handle_auth_with_title(authority, registry, title, parsed, meta)
+        .await
+        .reply
 }
 
 fn refuse_auth(
@@ -869,23 +909,54 @@ fn refuse_auth(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn dialect_admitted(
+    registry: &Registry,
+    title: Option<&Title>,
+    auth_req: &authservice::AuthRequest,
+) -> bool {
+    let dialect = auth_req.dialect();
+    if dialect == authservice::AuthDialect::Standard {
+        return true;
+    }
+    if let Some(title) = title {
+        return title.auth_hooks.admits_dialect(dialect);
+    }
+    // RemoteAuth requests in dialects carrying `<gameid>` may fail token
+    // lookup (e.g. replayed or expired token). Consult the game's opted-in
+    // hooks for dialect admission only (never ownership) so opted-in titles
+    // still receive a typed refusal rather than a silent connection drop.
+    match auth_req {
+        authservice::AuthRequest::RemoteAuth(remote) => remote
+            .game_id
+            .and_then(|game_id| registry.by_game(game_id))
+            .is_some_and(|candidate| candidate.auth_hooks.admits_dialect(dialect)),
+        authservice::AuthRequest::CertLogin(_) => false,
+    }
+}
+
+fn reject_unadmitted_dialect(dialect: authservice::AuthDialect) -> AuthOutcome {
+    tracing::info!(
+        service = "auth",
+        event = "auth_dialect_not_admitted",
+        ?dialect,
+    );
+    AuthOutcome::dropped(
+        "AuthService: dialect not admitted",
+        report!("auth dialect not admitted for title").into_dynamic(),
+    )
+}
+
 async fn handle_auth_with_title(
     authority: &Arc<auth::Runtime>,
     registry: &Arc<Registry>,
     title: Option<Arc<Title>>,
-    host: Option<&str>,
-    keep_alive: bool,
     parsed: Result<authservice::AuthRequest, authservice::AuthError>,
-    bytes: usize,
-    peer: SocketAddr,
+    meta: AuthHttpMeta<'_>,
 ) -> AuthOutcome {
     match parsed {
         Ok(ref auth_req @ authservice::AuthRequest::CertLogin(ref cert_login)) => {
             let result = match title.as_deref() {
-                Some(title) => {
-                    login(registry, title, host, cert_login, bytes, peer.ip()).await
-                }
+                Some(title) => login(registry, title, cert_login, meta).await,
                 None => Err((
                     auth::Refusal::Policy,
                     Some(report!("unknown auth title for cert login").into_dynamic()),
@@ -897,7 +968,7 @@ async fn handle_auth_with_title(
             };
             let handled = authority.handle_parsed_request(
                 Ok(auth_req),
-                keep_alive,
+                meta.keep_alive,
                 |_| cert_result,
                 |_| Err(auth::Refusal::Policy),
                 |_| Err(auth::Refusal::Policy),
@@ -910,66 +981,52 @@ async fn handle_auth_with_title(
         Ok(auth_req @ authservice::AuthRequest::RemoteAuth(_)) => {
             // Avoid spawning a blocking thread when no title owns the token.
             let Some(title) = title else {
-                return AuthOutcome {
-                    reply: AuthReply::Handled(refuse_auth(authority, Ok(&auth_req), keep_alive)),
-                    auth_error: Some(report!("unknown auth title for remote auth").into_dynamic()),
-                };
+                return AuthOutcome::refused(
+                    authority,
+                    Ok(&auth_req),
+                    meta.keep_alive,
+                    Some(report!("unknown auth title for remote auth").into_dynamic()),
+                );
             };
             // Keep a scope lease inside the blocking RSA worker so registration teardown
             // waits until credential preparation/retention finishes.
-            let lease = match title.scope().admit() {
-                Ok(lease) => lease,
-                Err(_) => {
-                    return AuthOutcome {
-                        reply: AuthReply::Handled(refuse_auth(
-                            authority,
-                            Ok(&auth_req),
-                            keep_alive,
-                        )),
-                        auth_error: Some(
-                            report!("title scope closed before remote auth")
-                                .attach(format!("title={}", title.config.title_id))
-                                .into_dynamic(),
-                        ),
-                    };
-                }
+            let Ok(lease) = title.scope().admit() else {
+                return AuthOutcome::refused(
+                    authority,
+                    Ok(&auth_req),
+                    meta.keep_alive,
+                    Some(title_report(
+                        &title,
+                        "title scope closed before remote auth",
+                    )),
+                );
             };
             let authority = authority.clone();
             let registry = registry.clone();
-            let host = host.map(str::to_owned);
+            let host = meta.host.map(str::to_owned);
+            let (keep_alive, bytes, peer) = (meta.keep_alive, meta.bytes, meta.peer);
             match tokio::task::spawn_blocking(move || {
                 let _lease = lease;
-                handle_remote_auth_blocking(
-                    &authority,
-                    &registry,
-                    &title,
-                    &auth_req,
-                    host.as_deref(),
+                let meta = AuthHttpMeta {
+                    host: host.as_deref(),
                     keep_alive,
                     bytes,
                     peer,
-                )
+                };
+                handle_remote_auth_blocking(&authority, &registry, &title, &auth_req, meta)
             })
             .await
             {
                 Ok(outcome) => outcome,
-                Err(join_error) => AuthOutcome {
-                    reply: AuthReply::Handled(auth::Handled {
-                        outcome: auth::Outcome::Drop,
-                        summary: "AuthService: remote auth worker failed".into(),
-                    }),
-                    auth_error: Some(
-                        report!(join_error)
-                            .context("remote auth worker join error")
-                            .into_dynamic(),
-                    ),
-                },
+                Err(join_error) => AuthOutcome::dropped(
+                    "AuthService: remote auth worker failed",
+                    report!(join_error)
+                        .context("remote auth worker join error")
+                        .into_dynamic(),
+                ),
             }
         }
-        Err(error) => AuthOutcome {
-            reply: AuthReply::Handled(refuse_auth(authority, Err(error), keep_alive)),
-            auth_error: None,
-        },
+        Err(error) => AuthOutcome::refused(authority, Err(error), meta.keep_alive, None),
     }
 }
 
@@ -984,31 +1041,29 @@ fn claim_remote_auth<'a>(
     registry: &Registry,
     title: &'a Title,
     remote: &'a authservice::RemoteAuthRequest,
-    host: Option<&str>,
-    bytes: usize,
-    peer: SocketAddr,
+    meta: AuthHttpMeta<'_>,
 ) -> Result<ClaimedRemoteAuth<'a>, Report> {
-    let fail = |msg: &'static str| {
-        report!(msg)
-            .attach(format!("title={}", title.config.title_id))
-            .into_dynamic()
-    };
-    if bytes > title.config.max_request_bytes
+    let expected_game_id = remote
+        .dialect
+        .remote_auth_requires_game_id()
+        .then_some(title.config.game_id);
+    if meta.bytes > title.config.max_request_bytes
         || !title.active()
-        || !registry.host_agrees(title, host)
+        || !registry.host_agrees(title, meta.host)
         || remote.partner_code != Some(title.config.partner_code)
         || remote.namespace_id != Some(title.config.namespace_id)
+        || remote.game_id != expected_game_id
     {
-        return Err(fail("remote auth policy rejected"));
+        return Err(title_report(title, "remote auth policy rejected"));
     }
     let Some(token) = remote.auth_token.as_deref() else {
-        return Err(fail("remote auth missing token"));
+        return Err(title_report(title, "remote auth missing token"));
     };
     let Some(challenge) = remote.challenge.as_deref() else {
-        return Err(fail("remote auth missing challenge"));
+        return Err(title_report(title, "remote auth missing challenge"));
     };
     let Ok(record) = title.tokens.resolve(token, title.config.game_id) else {
-        return Err(fail("remote auth token rejected"));
+        return Err(title_report(title, "remote auth token rejected"));
     };
     if challenge.len() != record.partner_challenge.len()
         || !bool::from(subtle::ConstantTimeEq::ct_eq(
@@ -1016,17 +1071,22 @@ fn claim_remote_auth<'a>(
             record.partner_challenge.as_bytes(),
         ))
     {
-        return Err(fail("remote auth challenge mismatch"));
+        return Err(title_report(title, "remote auth challenge mismatch"));
     }
+    title
+        .auth_hooks
+        .validate_remote_auth_claim(remote, &title.config)
+        .map_err(|refusal| {
+            title_refusal_report(title, "remote auth claim hook rejected", refusal)
+        })?;
     let Some(credentials) = title.credentials.as_ref() else {
-        return Err(fail("remote auth disabled for title"));
+        return Err(title_report(title, "remote auth disabled for title"));
     };
-    let claimed_peer = credentials.claim_pending(token, peer.ip()).map_err(|refusal| {
-        report!("prepare remote auth credential failed")
-            .attach(format!("title={}", title.config.title_id))
-            .attach(format!("refusal={refusal:?}"))
-            .into_dynamic()
-    })?;
+    let claimed_peer = credentials
+        .claim_pending(token, meta.peer.ip(), remote.dialect)
+        .map_err(|refusal| {
+            title_refusal_report(title, "prepare remote auth credential failed", refusal)
+        })?;
     Ok(ClaimedRemoteAuth {
         credentials,
         token,
@@ -1035,53 +1095,48 @@ fn claim_remote_auth<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_remote_auth_blocking(
     authority: &auth::Runtime,
     registry: &Registry,
     title: &Title,
     auth_req: &authservice::AuthRequest,
-    host: Option<&str>,
-    keep_alive: bool,
-    bytes: usize,
-    peer: SocketAddr,
+    meta: AuthHttpMeta<'_>,
 ) -> AuthOutcome {
     let authservice::AuthRequest::RemoteAuth(remote) = auth_req else {
-        return AuthOutcome {
-            reply: AuthReply::Handled(refuse_auth(authority, Ok(auth_req), keep_alive)),
-            auth_error: Some(
-                report!("unexpected non-remote auth request")
-                    .attach(format!("title={}", title.config.title_id))
-                    .into_dynamic(),
-            ),
-        };
+        return AuthOutcome::refused(
+            authority,
+            Ok(auth_req),
+            meta.keep_alive,
+            Some(title_report(title, "unexpected non-remote auth request")),
+        );
     };
-    let claimed = match claim_remote_auth(registry, title, remote, host, bytes, peer) {
+    let claimed = match claim_remote_auth(registry, title, remote, meta) {
         Ok(claimed) => claimed,
         Err(report) => {
-            return AuthOutcome {
-                reply: AuthReply::Handled(refuse_auth(authority, Ok(auth_req), keep_alive)),
-                auth_error: Some(report),
-            };
+            return AuthOutcome::refused(authority, Ok(auth_req), meta.keep_alive, Some(report));
         }
     };
-    // Optional title-gated stock-client bootstrap: short-circuit after full
+    // Optional per-title pre-issuance hook: short-circuit after full
     // token/challenge/IP validation and before RSA peer-key generation,
-    // signing, or credential retention. The user/client retries from
-    // LoginPs3Cert after the bootstrap response, so the consumed pending
-    // token is purged immediately.
-    if let Some(bootstrap) = &title.bootstrap
-        && let Some(response) = bootstrap.take_bootstrap_response(claimed.account.profile_id)
-    {
+    // signing, or credential retention. Purge the pending RemoteAuth claim so
+    // it cannot be replayed while leaving the `TokenAuthority` `auth_token`
+    // intact in case a terminal fixture proceeds directly to GP login.
+    let dialect = remote.dialect;
+    let pre_ctx = auth_hooks::RemoteAuthContext {
+        title: &title.config,
+        dialect,
+        profile_id: claimed.account.profile_id,
+    };
+    if let Some(override_resp) = title.auth_hooks.before_remote_auth_issued(&pre_ctx) {
         claimed.credentials.revoke_token(claimed.token);
         tracing::info!(
             service = "auth",
             title = %title.config.title_id,
-            event = "stock_client_bootstrap_served",
-            bytes = response.len(),
+            event = override_resp.event,
+            bytes = override_resp.body.len(),
         );
         return AuthOutcome {
-            reply: AuthReply::RawXml(response.to_vec()),
+            reply: AuthReply::RawXml(override_resp.body.to_vec()),
             auth_error: None,
         };
     }
@@ -1090,31 +1145,29 @@ fn handle_remote_auth_blocking(
     let prepared = RefCell::new(None);
     let failure: RefCell<Option<Report>> = RefCell::new(None);
     let fail = |msg: &'static str, refusal: auth::Refusal| {
-        *failure.borrow_mut() = Some(
-            report!(msg)
-                .attach(format!("title={}", title.config.title_id))
-                .into_dynamic(),
-        );
+        *failure.borrow_mut() = Some(title_report(title, msg));
+        refusal
+    };
+    let record_refusal = |msg: &'static str, refusal: auth::Refusal| {
+        *failure.borrow_mut() = Some(title_refusal_report(title, msg, refusal));
         refusal
     };
     let handled = authority.handle_parsed_request(
         Ok(auth_req),
-        keep_alive,
+        meta.keep_alive,
         |_| Err(auth::Refusal::Policy),
         |_| {
             let Some(claimed) = claimed.borrow_mut().take() else {
-                return Err(fail("missing claimed remote auth", auth::Refusal::Persistence));
+                return Err(fail(
+                    "missing claimed remote auth",
+                    auth::Refusal::Persistence,
+                ));
             };
             let prepared_login = claimed
                 .credentials
                 .prepare_claimed(&title.config, claimed.token, claimed.account, claimed.peer)
-                .inspect_err(|&refusal| {
-                    *failure.borrow_mut() = Some(
-                        report!("prepare remote auth credential failed")
-                            .attach(format!("title={}", title.config.title_id))
-                            .attach(format!("refusal={refusal:?}"))
-                            .into_dynamic(),
-                    );
+                .map_err(|refusal| {
+                    record_refusal("prepare remote auth credential failed", refusal)
                 })?;
             *prepared.borrow_mut() = Some((
                 prepared_login.account,
@@ -1145,17 +1198,17 @@ fn handle_remote_auth_blocking(
             };
             credentials
                 .retain(binding, account, peer, token, &title.config)
-                .inspect_err(|&refusal| {
-                    *failure.borrow_mut() = Some(
-                        report!("retain remote auth credential failed")
-                            .attach(format!("title={}", title.config.title_id))
-                            .attach(format!("refusal={refusal:?}"))
-                            .into_dynamic(),
-                    );
+                .map_err(|refusal| {
+                    record_refusal("retain remote auth credential failed", refusal)
                 })?;
-            if let Some(bootstrap) = &title.bootstrap {
-                bootstrap.record_normal_issued(profile_id);
-            }
+            credentials.prune(&title.tokens);
+            title
+                .auth_hooks
+                .after_remote_auth_issued(&auth_hooks::RemoteAuthContext {
+                    title: &title.config,
+                    dialect,
+                    profile_id,
+                });
             Ok(())
         },
     );
@@ -1202,18 +1255,13 @@ async fn accept_or_retry<T>(
 }
 
 fn report_task(outcome: Result<rootcause::Result<()>, tokio::task::JoinError>) {
-    let report = match outcome {
-        Ok(Ok(())) => return,
-        Ok(Err(report)) => report,
-        Err(join_error) => report!(join_error)
-            .context("network task join error")
-            .into_dynamic(),
-    };
-    tracing::warn!(
-        service = "network",
-        event = "task_stopped",
-        error = %crate::report::flatten(&report),
-    );
+    if let Err(report) = crate::report::flatten_join(outcome, "network task join error") {
+        tracing::warn!(
+            service = "network",
+            event = "task_stopped",
+            error = %crate::report::flatten(&report),
+        );
+    }
 }
 
 async fn write_http_response(
@@ -1277,13 +1325,13 @@ async fn read_http_headers(
         }
         scanned = buffer.len().saturating_sub(3);
         let capacity = (MAX_HTTP_HEADER_BYTES - buffer.len()).min(chunk.len());
-        let read = match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..capacity])).await
-        {
-            Ok(Ok(0)) | Err(_) => return None,
-            Ok(Ok(n)) => n,
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(Err(_)) => return None,
-        };
+        let read =
+            match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..capacity])).await {
+                Ok(Ok(0)) | Err(_) => return None,
+                Ok(Ok(n)) => n,
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(Err(_)) => return None,
+            };
         buffer.extend_from_slice(&chunk[..read]);
     }
 }
@@ -1328,25 +1376,22 @@ pub(crate) async fn handle_http(
     .await
     .context("http request read timed out")?
     .ok_or_else(|| report!("incomplete or oversized http request"))?;
-    let parsed = match gamespy_proto::http::parse_raw_request_with_limit(
+    let Ok(parsed) = gamespy_proto::http::parse_raw_request_with_limit(
         &raw,
         MAX_HTTP_READ_BYTES,
         MAX_HTTP_BODY_BYTES,
-    ) {
-        Ok(request) => request,
-        Err(_) => {
-            return respond_http_error(
-                stream,
-                400,
-                "Bad Request",
-                "malformed request",
-                "write 400 malformed request response",
-                report!("malformed http request").into_dynamic(),
-            )
-            .await;
-        }
+    ) else {
+        return respond_http_error(
+            stream,
+            400,
+            "Bad Request",
+            "malformed request",
+            "write 400 malformed request response",
+            report!("malformed http request").into_dynamic(),
+        )
+        .await;
     };
-    if is_auth_service_path(parsed.target) {
+    if target_path_eq(parsed.target, AUTH_SERVICE_PATH) {
         if parsed.method != "POST" || parsed.target != AUTH_SERVICE_PATH {
             let (status, reason) = if parsed.target == AUTH_SERVICE_PATH {
                 (405, "Method Not Allowed")
@@ -1476,21 +1521,22 @@ fn forwarded_client(raw: &[u8]) -> Option<SocketAddr> {
         } else {
             None
         };
-        if let Some(address) = address {
-            let address = address
-                .strip_prefix('"')
-                .and_then(|inner| inner.strip_suffix('"'))
-                .unwrap_or(address);
-            if let Ok(socket) = address.parse::<SocketAddr>() {
-                return Some(socket);
-            }
-            let ip_text = address
-                .strip_prefix('[')
-                .and_then(|inner| inner.strip_suffix(']'))
-                .unwrap_or(address);
-            if let Ok(ip) = ip_text.parse::<IpAddr>() {
-                return Some(SocketAddr::new(ip, 0));
-            }
+        let Some(address) = address else {
+            continue;
+        };
+        let address = address
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(address);
+        if let Ok(socket) = address.parse::<SocketAddr>() {
+            return Some(socket);
+        }
+        let ip_text = address
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(address);
+        if let Ok(ip) = ip_text.parse::<IpAddr>() {
+            return Some(SocketAddr::new(ip, 0));
         }
     }
     None
@@ -1520,27 +1566,21 @@ fn auth_title(
 async fn login(
     registry: &Registry,
     title: &Title,
-    host: Option<&str>,
     cert_login: &authservice::CertLoginRequest,
-    bytes: usize,
-    peer: IpAddr,
+    meta: AuthHttpMeta<'_>,
 ) -> Result<authservice::CertLoginResponse, (auth::Refusal, Option<Report>)> {
-    if bytes > title.config.max_request_bytes
+    if meta.bytes > title.config.max_request_bytes
         || [
             (cert_login.partner_code, title.config.partner_code),
             (cert_login.namespace_id, title.config.namespace_id),
         ]
         .into_iter()
         .any(|(given, expected)| given.is_some_and(|value| value != expected))
-        || !registry.host_agrees(title, host)
+        || !registry.host_agrees(title, meta.host)
     {
         return Err((
             auth::Refusal::Policy,
-            Some(
-                report!("cert login policy rejected")
-                    .attach(format!("title={}", title.config.title_id))
-                    .into_dynamic(),
-            ),
+            Some(title_report(title, "cert login policy rejected")),
         ));
     }
     let ticket = cert_login
@@ -1550,11 +1590,7 @@ async fn login(
         .ok_or_else(|| {
             (
                 auth::Refusal::Authentication,
-                Some(
-                    report!("cert login missing account ticket")
-                        .attach(format!("title={}", title.config.title_id))
-                        .into_dynamic(),
-                ),
+                Some(title_report(title, "cert login missing account ticket")),
             )
         })?
         .to_owned();
@@ -1575,11 +1611,10 @@ async fn login(
     if !title.active() {
         return Err((
             auth::Refusal::Policy,
-            Some(
-                report!("title became inactive during cert login")
-                    .attach(format!("title={}", title.config.title_id))
-                    .into_dynamic(),
-            ),
+            Some(title_report(
+                title,
+                "title became inactive during cert login",
+            )),
         ));
     }
     let token = title
@@ -1592,26 +1627,24 @@ async fn login(
         .map_err(|_| {
             (
                 auth::Refusal::Persistence,
-                Some(
-                    report!("issue preauth token failed")
-                        .attach(format!("title={}", title.config.title_id))
-                        .into_dynamic(),
-                ),
+                Some(title_report(title, "issue preauth token failed")),
             )
         })?;
-    if let Some(credentials) = &title.credentials
-        && let Err(refusal) = credentials.remember(&token.auth_token, peer)
-    {
-        title.tokens.revoke(&token.auth_token);
-        return Err((
-            refusal,
-            Some(
-                report!("remember pending remote auth token failed")
-                    .attach(format!("title={}", title.config.title_id))
-                    .attach(format!("refusal={refusal:?}"))
-                    .into_dynamic(),
-            ),
-        ));
+    if let Some(credentials) = &title.credentials {
+        credentials.prune(&title.tokens);
+        if let Err(refusal) =
+            credentials.remember(&token.auth_token, meta.peer.ip(), cert_login.dialect)
+        {
+            title.tokens.revoke(&token.auth_token);
+            return Err((
+                refusal,
+                Some(title_refusal_report(
+                    title,
+                    "remember pending remote auth token failed",
+                    refusal,
+                )),
+            ));
+        }
     }
     Ok(authservice::CertLoginResponse {
         auth_token: token.auth_token,
@@ -1642,11 +1675,7 @@ fn parse_motd_query(target: &str) -> rootcause::Result<MotdSelector<'_>> {
             continue;
         };
         if name.eq_ignore_ascii_case("gamename") {
-            if !(1..=63).contains(&value.len())
-                || !value
-                    .bytes()
-                    .all(gamespy_proto::natneg::is_routing_name_byte)
-            {
+            if !crate::state::is_valid_game_name(value) {
                 bail!("invalid motd gamename");
             }
             if selector.game_name.replace(value).is_some() {
@@ -1678,29 +1707,21 @@ fn route_motd(
         .host
         .map(strip_host_port)
         .and_then(|host| registry.by_http_host(host));
-    if let Some(title) = claimed {
+    let title = if let Some(title) = claimed {
         if selector
             .game_name
             .is_some_and(|name| !title.config.game_name.eq_ignore_ascii_case(name))
         {
-            return Err(report!("motd gamename conflicts with host")
-                .attach(format!("title={}", title.config.title_id))
-                .into_dynamic());
+            return Err(title_report(&title, "motd gamename conflicts with host"));
         }
         if selector
             .product_id
             .is_some_and(|pid| title.config.product_id != pid)
         {
-            return Err(report!("motd productid conflicts with host")
-                .attach(format!("title={}", title.config.title_id))
-                .into_dynamic());
+            return Err(title_report(&title, "motd productid conflicts with host"));
         }
-        return Ok(HttpRoute {
-            title,
-            motd_default_ok: true,
-        });
-    }
-    let title = if let Some(name) = selector.game_name {
+        title
+    } else if let Some(name) = selector.game_name {
         let title = registry
             .by_game_name(name)
             .ok_or_else(|| report!("unknown motd title"))?;
@@ -1708,9 +1729,10 @@ fn route_motd(
             .product_id
             .is_some_and(|pid| title.config.product_id != pid)
         {
-            return Err(report!("motd productid conflicts with gamename")
-                .attach(format!("title={}", title.config.title_id))
-                .into_dynamic());
+            return Err(title_report(
+                &title,
+                "motd productid conflicts with gamename",
+            ));
         }
         title
     } else if let Some(pid) = selector.product_id {
@@ -1730,7 +1752,10 @@ fn route_http(
     registry: &Registry,
     request: &gamespy_proto::http::RawRequest<'_>,
 ) -> rootcause::Result<HttpRoute> {
-    if request.method == "GET" && request.body.is_empty() && is_motd_path(request.target) {
+    if request.method == "GET"
+        && request.body.is_empty()
+        && target_path_eq(request.target, MOTD_PATH)
+    {
         return route_motd(registry, request);
     }
     let xml_body = match request
@@ -1826,7 +1851,11 @@ mod tests {
             }
         }
 
-        async fn send(&self, limiter: &IpRateLimiter, raw: &[u8]) -> (rootcause::Result<()>, Vec<u8>) {
+        async fn send(
+            &self,
+            limiter: &IpRateLimiter,
+            raw: &[u8],
+        ) -> (rootcause::Result<()>, Vec<u8>) {
             let addr = self.addr;
             let payload = raw.to_vec();
             let client = tokio::spawn(async move {
@@ -1857,7 +1886,10 @@ mod tests {
         };
         for bind in ["127.0.0.1:8080", "[::1]:8080"] {
             std::fs::write(&path, cfg("", &format!("[http]\nbind = \"{bind}\""))).unwrap();
-            assert_eq!(Config::load(&path).unwrap().http.bind, bind.parse().unwrap());
+            assert_eq!(
+                Config::load(&path).unwrap().http.bind,
+                bind.parse().unwrap()
+            );
         }
         // Missing [http] section or removed behind_proxy fields must be rejected.
         for invalid in [
@@ -1883,27 +1915,207 @@ mod tests {
             "[remote_auth]\ngame_ids = [1]\nlength = 0\nversion = 1\nserver_data_hex = \"{}\"\n",
             "00".repeat(128)
         );
-        let bootstrap = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"fixture.xml\"\n";
+        let bootstrap =
+            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"fixture.xml\"\n";
         std::fs::write(&path, format!("{base}{remote}{bootstrap}")).unwrap();
         let loaded = Config::load(&path).unwrap();
         let config = loaded.stock_client_bootstrap.unwrap();
-        assert_eq!(config.title_ids, vec!["alpha".to_owned()]);
-        assert_eq!(config.response_file, dir.path().join("fixture.xml"));
+        assert_eq!(config.rules().len(), 1);
+        assert_eq!(config.rules()[0].title_ids, vec!["alpha".to_owned()]);
+        assert_eq!(
+            config.rules()[0].response_file,
+            dir.path().join("fixture.xml")
+        );
         std::fs::write(dir.path().join("fixture.xml"), b"<fixture/>\xE0\x80\x80").unwrap();
         let policy = bootstrap::Policy::load(&config).unwrap();
         assert!(policy.allows_title("alpha"));
         assert!(!policy.allows_title("beta"));
 
-        // Bootstrap without remote_auth, with duplicate title IDs, or with an
-        // empty response_file path is invalid.
+        // Multiple [[stock_client_bootstrap]] entries resolve per-group paths
+        // and load distinct fixtures under one Policy.
+        let multi_bootstrap = "\
+            [[stock_client_bootstrap]]\n\
+            title_ids = [\"alpha\", \"alpha-eu\"]\n\
+            response_file = \"a.xml\"\n\
+            [[stock_client_bootstrap]]\n\
+            title_ids = [\"beta\"]\n\
+            response_file = \"b.xml\"\n";
+        std::fs::write(&path, format!("{base}{remote}{multi_bootstrap}")).unwrap();
+        let loaded_multi = Config::load(&path).unwrap();
+        let multi_cfg = loaded_multi.stock_client_bootstrap.unwrap();
+        assert_eq!(multi_cfg.rules().len(), 2);
+        assert_eq!(multi_cfg.rules()[0].response_file, dir.path().join("a.xml"));
+        assert_eq!(multi_cfg.rules()[1].response_file, dir.path().join("b.xml"));
+        std::fs::write(dir.path().join("a.xml"), b"<a/>").unwrap();
+        std::fs::write(dir.path().join("b.xml"), b"<b/>\xE0\x80\x80").unwrap();
+        let multi_policy = bootstrap::Policy::load(&multi_cfg).unwrap();
+        assert_eq!(
+            multi_policy
+                .state_for_title("alpha-eu")
+                .unwrap()
+                .take_bootstrap_response(1)
+                .as_deref(),
+            Some(b"<a/>".as_slice())
+        );
+        assert_eq!(
+            multi_policy
+                .state_for_title("beta")
+                .unwrap()
+                .take_bootstrap_response(1)
+                .as_deref(),
+            Some(b"<b/>\xE0\x80\x80".as_slice())
+        );
+        let factories = auth_hooks::load_factories(Some(&multi_cfg), None, None, None).unwrap();
+        assert_eq!(factories.len(), 1);
+
+        // Bootstrap without remote_auth, with duplicate/overlapping title IDs,
+        // empty array, unknown fields, or an empty response_file path is invalid.
         std::fs::write(&path, format!("{base}{bootstrap}")).unwrap();
         assert!(Config::load(&path).is_err());
-        let duplicate = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\", \"alpha\"]\nresponse_file = \"fixture.xml\"\n";
-        std::fs::write(&path, format!("{base}{remote}{duplicate}")).unwrap();
+        for bad_bootstrap in [
+            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\", \"alpha\"]\nresponse_file = \"fixture.xml\"\n",
+            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"\"\n",
+            "stock_client_bootstrap = []\n",
+            "[[stock_client_bootstrap]]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\n\
+             [[stock_client_bootstrap]]\ntitle_ids = [\"alpha\", \"beta\"]\nresponse_file = \"b.xml\"\n",
+            "[[stock_client_bootstrap]]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\nextra = true\n",
+        ] {
+            std::fs::write(&path, format!("{base}{remote}{bad_bootstrap}")).unwrap();
+            assert!(Config::load(&path).is_err(), "{bad_bootstrap}");
+        }
+
+        // [stock_client_with_game_id] is independent of [remote_auth] and validates title_ids.
+        let with_game_id = "[stock_client_with_game_id]\ntitle_ids = [\"gome-ps3-npub30840\"]\n";
+        std::fs::write(&path, format!("{base}{with_game_id}")).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let wg = loaded.stock_client_with_game_id.unwrap();
+        assert_eq!(wg.title_ids, vec!["gome-ps3-npub30840".to_owned()]);
+        let wg_policy = with_game_id::Policy::load(&wg).unwrap();
+        assert!(wg_policy.allows_title("gome-ps3-npub30840"));
+        assert!(!wg_policy.allows_title("alpha"));
+
+        for bad in [
+            "[stock_client_with_game_id]\ntitle_ids = []\n",
+            "[stock_client_with_game_id]\ntitle_ids = [\"a\", \"a\"]\n",
+            "[stock_client_with_game_id]\ntitle_ids = [\"bad title\"]\n",
+            "[stock_client_with_game_id]\ntitle_ids = [\"ok\"]\nextra = true\n",
+        ] {
+            std::fs::write(&path, format!("{base}{bad}")).unwrap();
+            assert!(Config::load(&path).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn config_load_parses_stock_client_fixture_sequence_and_validates_composition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let base = "authority_pem = \"authority.pem\"\nbind = \"127.0.0.1\"\n\
+                    [http]\nbind = \"127.0.0.1:8080\"\n\
+                    [frontend_service]\nbind = \"127.0.0.1:31000\"\n\
+                    [frontend_service.tls]\ncertificate_chain_pem = \"cert.pem\"\n\
+                    private_key_pem = \"key.pem\"\n";
+        let remote = format!(
+            "[remote_auth]\ngame_ids = [5692]\nlength = 0\nversion = 1\nserver_data_hex = \"{}\"\n",
+            "00".repeat(128)
+        );
+
+        // Single [stock_client_fixture_sequence] table: ordered files resolved relative to config.
+        let sequence = "[stock_client_fixture_sequence]\ntitle_ids = [\"gome-ps3-npub30840\"]\n\
+                        response_files = [\"run01.xml\", \"run02.xml\"]\n";
+        std::fs::write(&path, format!("{base}{remote}{sequence}")).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let config = loaded.stock_client_fixture_sequence.unwrap();
+        assert_eq!(config.rules().len(), 1);
+        assert_eq!(
+            config.rules()[0].title_ids,
+            vec!["gome-ps3-npub30840".to_owned()]
+        );
+        assert_eq!(
+            config.rules()[0].response_files,
+            vec![dir.path().join("run01.xml"), dir.path().join("run02.xml")]
+        );
+        std::fs::write(dir.path().join("run01.xml"), b"<run-1/>\xE0\x80\x80").unwrap();
+        std::fs::write(dir.path().join("run02.xml"), b"<run-2/>").unwrap();
+        let policy = fixture_sequence::Policy::load(&config).unwrap();
+        assert!(policy.allows_title("gome-ps3-npub30840"));
+        assert!(!policy.allows_title("alpha"));
+        let state = policy.state_for_title("gome-ps3-npub30840").unwrap();
+        assert_eq!(
+            state.take_fixture_response(1).as_deref(),
+            Some(b"<run-1/>\xE0\x80\x80".as_slice())
+        );
+        assert_eq!(
+            state.take_fixture_response(1).as_deref(),
+            Some(b"<run-2/>".as_slice())
+        );
+        assert_eq!(state.take_fixture_response(1), None);
+
+        // Multiple [[stock_client_fixture_sequence]] entries load distinct ordered
+        // sequences and compose with [[stock_client_bootstrap]] and with_game_id.
+        let composed = "\
+            [[stock_client_fixture_sequence]]\n\
+            title_ids = [\"gome-ps3-npub30840\"]\n\
+            response_files = [\"g1.xml\", \"g2.xml\"]\n\
+            [[stock_client_fixture_sequence]]\n\
+            title_ids = [\"beta\"]\n\
+            response_files = [\"b1.xml\"]\n\
+            [[stock_client_bootstrap]]\n\
+            title_ids = [\"alpha\"]\n\
+            response_file = \"a.xml\"\n\
+            [stock_client_with_game_id]\n\
+            title_ids = [\"gome-ps3-npub30840\"]\n";
+        std::fs::write(&path, format!("{base}{remote}{composed}")).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let sequence_cfg = loaded.stock_client_fixture_sequence.unwrap();
+        assert_eq!(sequence_cfg.rules().len(), 2);
+        assert_eq!(sequence_cfg.rules()[0].response_files.len(), 2);
+        assert_eq!(
+            sequence_cfg.rules()[0].response_files[0],
+            dir.path().join("g1.xml")
+        );
+        assert_eq!(
+            sequence_cfg.rules()[1].response_files[0],
+            dir.path().join("b1.xml")
+        );
+        std::fs::write(dir.path().join("g1.xml"), b"<g1/>").unwrap();
+        std::fs::write(dir.path().join("g2.xml"), b"<g2/>").unwrap();
+        std::fs::write(dir.path().join("b1.xml"), b"<b1/>").unwrap();
+        std::fs::write(dir.path().join("a.xml"), b"<a/>").unwrap();
+        let factories = auth_hooks::load_factories(
+            loaded.stock_client_bootstrap.as_ref(),
+            Some(&sequence_cfg),
+            loaded.stock_client_with_game_id.as_ref(),
+            loaded.stock_client_gp_login.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(factories.len(), 3);
+
+        // Sequence requires remote_auth.
+        std::fs::write(&path, format!("{base}{sequence}")).unwrap();
         assert!(Config::load(&path).is_err());
-        let empty_file = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"\"\n";
-        std::fs::write(&path, format!("{base}{remote}{empty_file}")).unwrap();
+
+        // title_ids may not overlap [stock_client_bootstrap] (same lifecycle slot).
+        let overlap = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\n\
+                       [[stock_client_fixture_sequence]]\n\
+                       title_ids = [\"beta\"]\nresponse_files = [\"b1.xml\"]\n\
+                       [[stock_client_fixture_sequence]]\n\
+                       title_ids = [\"alpha\", \"gamma\"]\nresponse_files = [\"g1.xml\"]\n";
+        std::fs::write(&path, format!("{base}{remote}{overlap}")).unwrap();
         assert!(Config::load(&path).is_err());
+
+        for bad in [
+            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = []\n",
+            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\", \"alpha\"]\nresponse_files = [\"a.xml\"]\n",
+            "[stock_client_fixture_sequence]\ntitle_ids = [\"bad title\"]\nresponse_files = [\"a.xml\"]\n",
+            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"\"]\n",
+            "stock_client_fixture_sequence = []\n",
+            "[[stock_client_fixture_sequence]]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"a.xml\"]\n\
+             [[stock_client_fixture_sequence]]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"b.xml\"]\n",
+            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"a.xml\"]\nextra = true\n",
+        ] {
+            std::fs::write(&path, format!("{base}{remote}{bad}")).unwrap();
+            assert!(Config::load(&path).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1976,6 +2188,9 @@ mod tests {
             natneg: NatNegConfig::default(),
             remote_auth: None,
             stock_client_bootstrap: None,
+            stock_client_fixture_sequence: None,
+            stock_client_with_game_id: None,
+            stock_client_gp_login: None,
             ready_file: None,
         };
         let report = run(config).expect_err("invalid TLS config must fail daemon::run");
@@ -2049,7 +2264,10 @@ mod tests {
         .await
         .expect_err("revoked session must report error");
         let flat = crate::report::flatten(&err).to_string();
-        assert!(flat.contains("session scope revoked") && flat.contains("service=gp"), "{flat}");
+        assert!(
+            flat.contains("session scope revoked") && flat.contains("service=gp"),
+            "{flat}"
+        );
 
         stop.stop();
         run_scoped_session("gp", &stop, std::future::pending())
@@ -2061,7 +2279,10 @@ mod tests {
     async fn accept_or_retry_continues_on_transient_and_fatal_accept_errors() {
         assert!(
             accept_or_retry::<()>("http", async {
-                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                ))
             })
             .await
             .is_none()
@@ -2109,7 +2330,10 @@ mod tests {
             .expect_err("rate-limited HTTP request must return a report");
         conn.close().await.unwrap();
         let text = String::from_utf8(stalled_client.await.unwrap()).unwrap();
-        assert!(text.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{text:?}");
+        assert!(
+            text.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "{text:?}"
+        );
         assert!(text.contains("Retry-After: 1\r\n") && text.contains("Connection: close\r\n"));
         assert!(
             crate::report::flatten(&report)
@@ -2125,5 +2349,58 @@ mod tests {
             )
             .await;
         assert!(other_reply.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    #[test]
+    fn config_load_parses_stock_client_gp_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let base = "authority_pem = \"authority.pem\"\nbind = \"127.0.0.1\"\n\
+                    [http]\nbind = \"127.0.0.1:8080\"\n\
+                    [frontend_service]\nbind = \"127.0.0.1:31000\"\n\
+                    [frontend_service.tls]\ncertificate_chain_pem = \"cert.pem\"\n\
+                    private_key_pem = \"key.pem\"\n";
+
+        std::fs::write(&path, base).unwrap();
+        let default_cfg = Config::load(&path).unwrap();
+        assert!(default_cfg.stock_client_gp_login.is_none());
+
+        let with_gp = format!(
+            "{base}\
+             [stock_client_gp_login]\n\
+             title_ids = [\"bltd-ps3-npub30224\"]\n\
+             partner_id = 33\n\
+             namespace_id = 40\n"
+        );
+        std::fs::write(&path, &with_gp).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let gp_cfg = loaded.stock_client_gp_login.as_ref().unwrap();
+        assert_eq!(gp_cfg.rules().len(), 1);
+        assert_eq!(gp_cfg.rules()[0].partner_id, Some(33));
+        assert_eq!(gp_cfg.rules()[0].namespace_id, Some(40));
+        let factories = auth_hooks::load_factories(None, None, None, Some(gp_cfg)).unwrap();
+        assert_eq!(factories.len(), 1);
+
+        let multi_gp = format!(
+            "{base}\
+             [[stock_client_gp_login]]\n\
+             title_ids = [\"bltd-ps3-npub30224\"]\n\
+             partner_id = 33\n\
+             namespace_id = 40\n\
+             [[stock_client_gp_login]]\n\
+             title_ids = [\"other-title\"]\n\
+             partner_id = 7\n"
+        );
+        std::fs::write(&path, &multi_gp).unwrap();
+        let multi = Config::load(&path).unwrap();
+        let multi_cfg = multi.stock_client_gp_login.as_ref().unwrap();
+        assert_eq!(multi_cfg.rules().len(), 2);
+        assert_eq!(multi_cfg.rules()[1].partner_id, Some(7));
+        assert_eq!(multi_cfg.rules()[1].namespace_id, None);
+
+        let invalid =
+            format!("{base}[stock_client_gp_login]\ntitle_ids = [\"bltd-ps3-npub30224\"]\n");
+        std::fs::write(&path, &invalid).unwrap();
+        assert!(Config::load(&path).is_err());
     }
 }

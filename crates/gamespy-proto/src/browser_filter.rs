@@ -95,6 +95,19 @@ enum CompareOp {
     Ge,
 }
 
+impl CompareOp {
+    fn matches(self, order: Ordering) -> bool {
+        match self {
+            Self::Eq => order == Ordering::Equal,
+            Self::Ne => order != Ordering::Equal,
+            Self::Lt => order == Ordering::Less,
+            Self::Gt => order == Ordering::Greater,
+            Self::Le => order != Ordering::Greater,
+            Self::Ge => order != Ordering::Less,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Expr {
     All,
@@ -235,9 +248,7 @@ impl Filter {
     /// numeric or boolean baseline values.
     pub fn matches_lookup(&self, fields: &impl FieldLookup) -> bool {
         self.matches_lookup_with(fields, &|key| {
-            fields
-                .with_field(key, field_preference)
-                .unwrap_or_default()
+            fields.with_field(key, field_preference).unwrap_or_default()
         })
     }
 
@@ -248,57 +259,7 @@ impl Filter {
         fields: &impl FieldLookup,
         session: &dyn Fn(&str) -> Preference,
     ) -> bool {
-        fn eval<F: FieldLookup>(
-            expr: &Expr,
-            fields: &F,
-            session: &dyn Fn(&str) -> Preference,
-        ) -> bool {
-            match expr {
-                Expr::All => true,
-                Expr::And(a, b) => eval(a, fields, session) && eval(b, fields, session),
-                Expr::Or(a, b) => eval(a, fields, session) || eval(b, fields, session),
-                Expr::Boolean(key, preference) => preference.matches(session(key)),
-                Expr::StringEqual {
-                    field,
-                    equal,
-                    expected,
-                } => fields
-                    .with_field(field, |value| value.eq_wire_str(expected) == *equal)
-                    .unwrap_or(false),
-                Expr::Like(key, pattern) => fields
-                    .with_field(key, |value| {
-                        value.with_wire_str(|text| like_matches(pattern, text))
-                    })
-                    .unwrap_or(false),
-                Expr::Compare(key, op, expected) => {
-                    let Some(actual) = fields.with_field(key, field_number).flatten() else {
-                        return false;
-                    };
-                    let expected = match expected {
-                        Operand::Literal(number) => number.clone(),
-                        Operand::Field(field) => {
-                            let Some(number) = fields.with_field(field, field_number).flatten()
-                            else {
-                                return false;
-                            };
-                            number
-                        }
-                    };
-                    let Some(order) = actual.compare(&expected) else {
-                        return false;
-                    };
-                    match op {
-                        CompareOp::Eq => order == Ordering::Equal,
-                        CompareOp::Ne => order != Ordering::Equal,
-                        CompareOp::Lt => order == Ordering::Less,
-                        CompareOp::Gt => order == Ordering::Greater,
-                        CompareOp::Le => order != Ordering::Greater,
-                        CompareOp::Ge => order != Ordering::Less,
-                    }
-                }
-            }
-        }
-        eval(&self.0, fields, session)
+        eval_expr(&self.0, &FieldLookupAdapter(fields), session)
     }
 
     pub fn matches(&self, keys: &[(String, String)]) -> bool {
@@ -314,57 +275,83 @@ impl Filter {
         keys: &[(String, String)],
         session: &dyn Fn(&str) -> Preference,
     ) -> bool {
-        fn eval(
-            expr: &Expr,
-            keys: &[(String, String)],
-            session: &dyn Fn(&str) -> Preference,
-        ) -> bool {
-            match expr {
-                Expr::All => true,
-                Expr::And(a, b) => eval(a, keys, session) && eval(b, keys, session),
-                Expr::Or(a, b) => eval(a, keys, session) || eval(b, keys, session),
-                Expr::Boolean(key, preference) => preference.matches(session(key)),
-                Expr::StringEqual {
-                    field,
-                    equal,
-                    expected,
-                } => field_value(keys, field)
-                    .is_some_and(|value| (value == expected.as_str()) == *equal),
-                Expr::Like(key, pattern) => {
-                    field_value(keys, key).is_some_and(|value| like_matches(pattern, value))
+        eval_expr(&self.0, keys, session)
+    }
+}
+
+trait EvalLookup {
+    fn number(&self, key: &str) -> Option<Number>;
+    fn eq_wire_str(&self, key: &str, expected: &str) -> Option<bool>;
+    fn like(&self, key: &str, pattern: &[char]) -> Option<bool>;
+}
+
+struct FieldLookupAdapter<'a, F>(&'a F);
+
+impl<F: FieldLookup> EvalLookup for FieldLookupAdapter<'_, F> {
+    fn number(&self, key: &str) -> Option<Number> {
+        self.0.with_field(key, field_number).flatten()
+    }
+
+    fn eq_wire_str(&self, key: &str, expected: &str) -> Option<bool> {
+        self.0.with_field(key, |value| value.eq_wire_str(expected))
+    }
+
+    fn like(&self, key: &str, pattern: &[char]) -> Option<bool> {
+        self.0.with_field(key, |value| {
+            value.with_wire_str(|t| like_matches(pattern, t))
+        })
+    }
+}
+
+impl EvalLookup for [(String, String)] {
+    fn number(&self, key: &str) -> Option<Number> {
+        field_value(self, key).and_then(Number::parse)
+    }
+
+    fn eq_wire_str(&self, key: &str, expected: &str) -> Option<bool> {
+        field_value(self, key).map(|value| value == expected)
+    }
+
+    fn like(&self, key: &str, pattern: &[char]) -> Option<bool> {
+        field_value(self, key).map(|value| like_matches(pattern, value))
+    }
+}
+
+fn eval_expr<L: EvalLookup + ?Sized>(
+    expr: &Expr,
+    fields: &L,
+    session: &dyn Fn(&str) -> Preference,
+) -> bool {
+    match expr {
+        Expr::All => true,
+        Expr::And(a, b) => eval_expr(a, fields, session) && eval_expr(b, fields, session),
+        Expr::Or(a, b) => eval_expr(a, fields, session) || eval_expr(b, fields, session),
+        Expr::Boolean(key, preference) => preference.matches(session(key)),
+        Expr::StringEqual {
+            field,
+            equal,
+            expected,
+        } => fields
+            .eq_wire_str(field, expected)
+            .is_some_and(|matched| matched == *equal),
+        Expr::Like(key, pattern) => fields.like(key, pattern).unwrap_or(false),
+        Expr::Compare(key, op, expected) => {
+            let Some(actual) = fields.number(key) else {
+                return false;
+            };
+            let expected = match expected {
+                Operand::Literal(number) => number.clone(),
+                Operand::Field(field) => {
+                    let Some(number) = fields.number(field) else {
+                        return false;
+                    };
+                    number
                 }
-                Expr::Compare(key, op, expected) => {
-                    let Some(value) = field_value(keys, key) else {
-                        return false;
-                    };
-                    let Some(actual) = Number::parse(value) else {
-                        return false;
-                    };
-                    let expected = match expected {
-                        Operand::Literal(number) => number.clone(),
-                        Operand::Field(field) => {
-                            let Some(number) = field_value(keys, field).and_then(Number::parse)
-                            else {
-                                return false;
-                            };
-                            number
-                        }
-                    };
-                    let Some(order) = actual.compare(&expected) else {
-                        return false;
-                    };
-                    match op {
-                        CompareOp::Eq => order == Ordering::Equal,
-                        CompareOp::Ne => order != Ordering::Equal,
-                        CompareOp::Lt => order == Ordering::Less,
-                        CompareOp::Gt => order == Ordering::Greater,
-                        CompareOp::Le => order != Ordering::Greater,
-                        CompareOp::Ge => order != Ordering::Less,
-                    }
-                }
-            }
+            };
+            actual
+                .compare(&expected)
+                .is_some_and(|order| op.matches(order))
         }
-        eval(&self.0, keys, session)
     }
 }
 
@@ -431,11 +418,11 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
                 .next()
                 .ok_or("unterminated quoted string")?;
             self.rest = &self.rest[next.len_utf8()..];
-            if next == '\'' && !self.rest.starts_with('\'') {
-                return Ok(text);
-            }
             if next == '\'' {
-                self.rest = &self.rest[1..];
+                let Some(rest) = self.rest.strip_prefix('\'') else {
+                    return Ok(text);
+                };
+                self.rest = rest;
             }
             if next.is_control() || next == '\\' {
                 return Err("unsupported quoted string character");
@@ -448,14 +435,32 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
     }
 
     fn eat(&mut self, token: &str) -> bool {
-        self.rest = self.rest.trim_start();
-        if self.rest.starts_with(token) {
-            self.rest = &self.rest[token.len()..];
+        let trimmed = self.rest.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(token) {
+            self.rest = rest;
             true
         } else {
+            self.rest = trimmed;
             false
         }
     }
+
+    fn ident(&mut self) -> Option<&str> {
+        self.rest = self.rest.trim_start();
+        let first = self.rest.as_bytes().first()?;
+        if !(first.is_ascii_alphabetic() || *first == b'_') {
+            return None;
+        }
+        let len = self
+            .rest
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            .count();
+        let name = &self.rest[..len];
+        self.rest = &self.rest[len..];
+        Some(name)
+    }
+
     fn expression(&mut self, depth: usize) -> Result<Expr, &'static str> {
         let mut expr = self.conjunction(depth)?;
         while self.keyword("OR") {
@@ -481,19 +486,10 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
             }
             return Ok(expr);
         }
-        self.rest = self.rest.trim_start();
-        let len = self
-            .rest
-            .bytes()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-            .count();
-        if len == 0 || self.rest.as_bytes()[0].is_ascii_digit() {
-            return Err("missing field name");
-        }
-        let key = self.rest[..len].to_owned();
-        self.rest = &self.rest[len..];
+        let key = self.ident().ok_or("missing field name")?.to_owned();
+        let is_pref = (self.preferences)(&key);
         if self.keyword("LIKE") {
-            if (self.preferences)(&key) {
+            if is_pref {
                 return Err("boolean preference must be 0 or 1");
             }
             return Ok(Expr::Like(key, self.quoted_string()?.chars().collect()));
@@ -515,7 +511,7 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
             if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
                 return Err("ordered comparison requires a numeric operand");
             }
-            if (self.preferences)(&key) {
+            if is_pref {
                 return Err("boolean preference must be 0 or 1");
             }
             let expected = self.quoted_string()?;
@@ -527,28 +523,17 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
         }
         // Both sides of a field comparison are numeric host values. Missing,
         // duplicate and malformed values fail closed, including inequality.
-        if self
-            .rest
-            .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        {
-            if (self.preferences)(&key) {
+        if let Some(field) = self.ident() {
+            if is_pref {
                 return Err("boolean preference must be 0 or 1");
             }
-            let len = self
-                .rest
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                .count();
-            let field = &self.rest[..len];
             if ["nan", "inf", "infinity", "and", "or"]
                 .iter()
                 .any(|reserved| field.eq_ignore_ascii_case(reserved))
             {
                 return Err("invalid numeric value");
             }
-            let operand = Operand::Field(field.to_owned());
-            self.rest = &self.rest[len..];
-            return Ok(Expr::Compare(key, op, operand));
+            return Ok(Expr::Compare(key, op, Operand::Field(field.to_owned())));
         }
         let len = self
             .rest
@@ -560,16 +545,12 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
         // Only verified binary settings use Preference. In particular s3
         // (friendly fire), s9 (difficulty), s13 (bot mode) and s30 (host type)
         // have more than two concrete values and remain numeric predicates.
-        if (self.preferences)(&key) {
+        if is_pref {
             if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
                 return Err("boolean preference must be 0 or 1");
             }
             let expected = value.as_bool().ok_or("boolean preference must be 0 or 1")?;
-            let preference = Preference::from(if matches!(op, CompareOp::Eq) {
-                expected
-            } else {
-                !expected
-            });
+            let preference = Preference::from(matches!(op, CompareOp::Eq) == expected);
             return Ok(Expr::Boolean(key, preference));
         }
         Ok(Expr::Compare(key, op, Operand::Literal(value)))
