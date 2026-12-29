@@ -1,65 +1,34 @@
 # gamespy-rs
 
-## Scope and purpose
+Embeddable Rust libraries and a standalone daemon for GameSpy-compatible services. Compatibility covers the supported protocol layouts only and is not a claim of support for every game or GameSpy SDK version.
 
-`gamespy-rs` provides embeddable Rust libraries for implementing GameSpy-compatible services. It supports applications that need to interpret GameSpy protocol traffic and serve compatible clients. Compatibility is limited to the supported protocol layouts; it is not a claim of support for every game or GameSpy SDK version.
+## Workspace crates
 
-## Legal disclaimer
+| Crate | Role |
+| --- | --- |
+| [`gamespy-proto`](crates/gamespy-proto/README.md) | Pure-Rust wire codecs (Availability, QR2, Browser, GP, NATNeg v3/v4, SAKE file, HTTP/1.1; optional `soap`: AuthService, SAKE storage/filter, Competition). |
+| [`gamespy-runtime`](crates/gamespy-runtime/README.md) | Caller-driven async Tokio service runtimes; never spawns tasks or owns executors. |
+| [`gamespy-frontend-proto`](crates/gamespy-frontend-proto/README.md) | Checked-in Protobuf v1 contract for the `gamespy-server` QUIC RPC boundary. |
+| [`gamespy-server`](crates/gamespy-server/README.md) | Multi-title daemon hosting shared public sockets with QUIC-registered title frontends. |
 
-This is an independent project, not an official GameSpy product. It is not affiliated with or endorsed by GameSpy or the owners of games that use GameSpy services. Third-party names and trademarks belong to their respective owners and are used only to identify compatibility.
+## Core boundaries
 
-The source is distributed under the [MIT License](LICENSE), with the original copyright notice preserved. The software is provided "as is", without warranty, subject to the license's disclaimer of liability. This license does not grant rights to third-party games, assets, services, or trademarks.
+- **DNS**: Callers own DNS and client resolver mappings; see the [endpoint table](crates/gamespy-runtime/src/lib.rs).
+- **Execution**: Drive UDP listeners (`availability::Server`, `natneg::Server`) and accepted TCP sessions (`gp::SessionSocket`, `browser::SessionSocket`) explicitly via `run().await`. Dropping a listener leaves accepted sessions alive; callers own concurrency, throttling, cancellation, and deadlines.
+- **AuthService & TLS**: `auth::Runtime` requires an explicitly loaded RSA-1024 authority (no auto-generation). Public HTTPS / legacy SSL 3.0 termination is delegated to a reverse proxy.
+- **NAT negotiation**: One listener serves v3 and v4 via `gamespy_runtime::natneg::Policy` (v3 and v4 clients do not negotiate cross-version).
 
-## Public interfaces and DNS
+## Documentation
 
-The public service interfaces are closely tied to the DNS records and service hostnames used by clients. Correct integration requires those names to resolve to the intended service endpoints. DNS configuration remains the caller's responsibility; the libraries do not manage DNS records or client resolver settings.
+- [Runtime lifecycle](docs/runtime-lifecycle.md)
+- [AuthService authority & signed credentials](docs/auth-authority.md)
+- [SAKE reads & Competition dispatch](docs/sake-competition.md)
+- [NAT negotiation v3 & v4](docs/natneg-versions.md)
+- [Frontend QUIC/Protobuf contract](docs/frontend-protocol.md) & [ownership boundaries](docs/hf-s8-daemon.md)
+- [Reverse proxy deployment](docs/reverse-proxy.md) & [nginx.conf.example](deploy/nginx.conf.example)
 
-Before using the public APIs, callers should read the [DNS overrides and service endpoints specification](crates/gamespy-runtime/src/lib.rs) and the relevant API documentation. These describe hostname mappings, transports, ports, endpoint relationships, and caller responsibilities. DNS resolution alone does not configure service ports, HTTP host handling, or TLS requirements.
+## License & disclaimer
 
-SAKE strict read codecs and the optional Competition dispatcher are described in
-[SAKE reads and Competition dispatch](docs/sake-competition.md), including API
-migration, application responsibilities, compatibility limits and the focused
-test-module map.
+Independent project, not affiliated with or endorsed by GameSpy or any game publisher. Third-party names and trademarks belong to their respective owners and are used solely to identify compatibility.
 
-AuthService requires an explicitly loaded RSA authority when constructing its
-runtime. [Authority loading and signed credentials](docs/auth-authority.md)
-documents the public API, key formats, credential binding and breaking API
-migration. There is no TOML loader or automatically generated authority key.
-
-## Runtime execution
-
-Dedicated UDP services use `availability::Server` and `natneg::Server` with an
-explicit `run().await`. TCP services use `gp::SessionSocket` and
-`browser::SessionSocket`: call `accept().await`, then drive the owned session's
-`run(&mut self)` future. Dropping a listener leaves accepted sessions alive;
-each owner releases its own resources. TCP `close()` optionally requests
-write-side shutdown. Browser relay retries require caller-driven `run()` and
-live until their last owner drops. Applications own throttling, concurrency,
-cancellation and deadlines; the library never spawns or aborts tasks or manages
-executors and threads. See the [runtime lifecycle guide](docs/runtime-lifecycle.md).
-
-## Standalone daemon
-
-The [`gamespy-server`](crates/gamespy-server/README.md) workspace
-member hosts shared listeners with connection-owned title registration over
-private QUIC/Protobuf. The [frontend contract](docs/frontend-protocol.md) is
-validated with synthetic peers; HF/S8/Prejudice migration and four-process
-testing are a later phase. [Ownership boundaries](docs/hf-s8-daemon.md) remain
-in force. Embedded library entry points remain available; public HTTPS / legacy
-SSL 3.0 termination is delegated to a reverse proxy fronting the daemon's
-unified `[http]` listener (see [reverse proxy deployment](docs/reverse-proxy.md)
-and [deploy/nginx.conf.example](deploy/nginx.conf.example)).
-
-## NAT negotiation protocol versions
-
-The NAT negotiation service serves protocol versions 3 and 4 on one listener,
-from one codec and one negotiation engine. Which versions a deployment accepts,
-and the server behaviours that are not derived from the version, are configured
-through `gamespy_runtime::natneg::Policy`.
-
-[NAT negotiation: protocol versions 3 and 4](docs/natneg-versions.md) records
-the compatibility matrix, the SDK evidence behind each entry, which differences
-are wire-level and which are server policy, and a migration note for an
-existing version 3 consumer. Serving both versions on one listener is not a
-claim that a version 3 client and a version 4 client can negotiate with each
-other.
+Licensed under the [MIT License](LICENSE), provided "as is" without warranty.

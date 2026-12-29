@@ -76,16 +76,18 @@ pub const MAX_REQUEST_BYTES: usize = 4096;
 /// 2 NUL game names + 8-byte challenge + 2 NUL filter/fields + 4-byte options.
 const MIN_REQUEST_BYTES: usize = 2 + 1 + 1 + 1 + 4 + 2 + CHALLENGE_LEN + 2 + 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
+    #[error("browser list request too short")]
     TooShort,
+    #[error("browser list request too long")]
     TooLong,
     /// The length prefix disagrees with the bytes received.
-    LengthMismatch {
-        declared: usize,
-        actual: usize,
-    },
+    #[error("browser list request length mismatch: declared {declared}, actual {actual}")]
+    LengthMismatch { declared: usize, actual: usize },
+    #[error("unterminated NUL string in browser list request")]
     UnterminatedString,
+    #[error("non-UTF-8 string in browser list request")]
     NotUtf8,
 }
 
@@ -248,24 +250,12 @@ pub const REQUEST_TYPE_SEND_MESSAGE: u8 = 2;
 pub const MAX_FOLLOW_UP_BYTES: usize = 0x1000;
 
 /// Framing error for a malformed or oversized follow-up request on a browser stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FollowUpError {
     /// Declared 16-bit big-endian frame length is outside `3..=MAX_FOLLOW_UP_BYTES`.
+    #[error("follow-up frame length {0} is outside 3..={MAX_FOLLOW_UP_BYTES}")]
     InvalidLength(usize),
 }
-
-impl core::fmt::Display for FollowUpError {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidLength(length) => write!(
-                formatter,
-                "follow-up frame length {length} is outside 3..={MAX_FOLLOW_UP_BYTES}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FollowUpError {}
 
 /// Parse one follow-up request, returning it and how many bytes it consumed.
 ///

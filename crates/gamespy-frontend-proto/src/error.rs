@@ -9,7 +9,8 @@ use std::fmt;
 /// [`CLOSE_ERROR_CODE`] and [`Failure::category`] as UTF-8 reason bytes. Local
 /// [`Failure::Capacity`] and pre-send [`Failure::MessageTooLarge`] rejections do not
 /// close the connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("{}", self.category())]
 pub enum Failure {
     Timeout,
     Protocol,
@@ -61,20 +62,13 @@ impl Failure {
     }
 }
 
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.category())
-    }
-}
-
-impl std::error::Error for Failure {}
-
 /// A validated, non-fatal business refusal returned inside a Protobuf RPC response.
 ///
 /// Unlike [`RefusalCode`], this enum excludes the proto3 sentinel `RefusalCode::Unspecified`,
 /// guaranteeing that parsed refusals are always valid wire outcomes that keep the registration
 /// alive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("{}", self.as_str())]
 pub enum RefusalReason {
     Rejected,
     NotFound,
@@ -160,14 +154,6 @@ impl PartialEq<RefusalReason> for RefusalCode {
     }
 }
 
-impl fmt::Display for RefusalReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::error::Error for RefusalReason {}
-
 impl fmt::Display for RefusalCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match RefusalReason::try_from(*self) {
@@ -181,66 +167,42 @@ impl fmt::Display for RefusalCode {
 ///
 /// Every variant maps to [`Failure::Protocol`] at the QUIC RPC layer and never includes
 /// untrusted payload strings, tickets, tokens, nicks, or access keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WireError {
+    #[error("invalid RPC method id {0}")]
     InvalidMethod(i32),
-    Decode(prost::DecodeError),
+    #[error("malformed protobuf payload: {0}")]
+    Decode(#[from] prost::DecodeError),
+    #[error("missing response outcome")]
     MissingOutcome,
+    #[error("missing response result")]
     MissingResult,
+    #[error("invalid refusal code {0}")]
     InvalidRefusalCode(i32),
+    #[error("invalid account payload")]
     InvalidAccount,
+    #[error("invalid credential principal payload")]
     InvalidCredentialPrincipal,
+    #[error("invalid IP address payload")]
     InvalidIpAddress,
+    #[error("invalid socket address payload")]
     InvalidSocketAddress,
+    #[error("invalid host instance length {actual} (expected 4)")]
     InvalidHostInstanceLength { actual: usize },
+    #[error("invalid credential_id length {actual} (expected 32)")]
     InvalidCredentialIdLength { actual: usize },
-}
-
-impl From<prost::DecodeError> for WireError {
-    fn from(error: prost::DecodeError) -> Self {
-        Self::Decode(error)
-    }
-}
-
-impl fmt::Display for WireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidMethod(raw) => write!(f, "invalid RPC method id {raw}"),
-            Self::Decode(error) => write!(f, "malformed protobuf payload: {error}"),
-            Self::MissingOutcome => f.write_str("missing response outcome"),
-            Self::MissingResult => f.write_str("missing response result"),
-            Self::InvalidRefusalCode(code) => write!(f, "invalid refusal code {code}"),
-            Self::InvalidAccount => f.write_str("invalid account payload"),
-            Self::InvalidCredentialPrincipal => f.write_str("invalid credential principal payload"),
-            Self::InvalidIpAddress => f.write_str("invalid IP address payload"),
-            Self::InvalidSocketAddress => f.write_str("invalid socket address payload"),
-            Self::InvalidHostInstanceLength { actual } => {
-                write!(f, "invalid host instance length {actual} (expected 4)")
-            }
-            Self::InvalidCredentialIdLength { actual } => {
-                write!(f, "invalid credential_id length {actual} (expected 32)")
-            }
-        }
-    }
-}
-
-impl std::error::Error for WireError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Decode(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 /// Unified outcome error for frontend RPC calls, separating non-fatal business refusals
 /// from wire/transport failures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum CallError {
     /// Valid business refusal returned in-band by the peer; the registration remains active.
-    Refused(RefusalReason),
+    #[error("refused: {0}")]
+    Refused(#[from] RefusalReason),
     /// Wire, transport, timeout, size-limit, or capacity failure.
-    Failure(Failure),
+    #[error("{0}")]
+    Failure(#[from] Failure),
 }
 
 impl CallError {
@@ -265,36 +227,6 @@ impl CallError {
         match self {
             Self::Refused(reason) => reason.as_str(),
             Self::Failure(failure) => failure.category(),
-        }
-    }
-}
-
-impl From<RefusalReason> for CallError {
-    fn from(reason: RefusalReason) -> Self {
-        Self::Refused(reason)
-    }
-}
-
-impl From<Failure> for CallError {
-    fn from(failure: Failure) -> Self {
-        Self::Failure(failure)
-    }
-}
-
-impl fmt::Display for CallError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Refused(reason) => write!(f, "refused: {reason}"),
-            Self::Failure(failure) => fmt::Display::fmt(failure, f),
-        }
-    }
-}
-
-impl std::error::Error for CallError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Refused(reason) => Some(reason),
-            Self::Failure(failure) => Some(failure),
         }
     }
 }

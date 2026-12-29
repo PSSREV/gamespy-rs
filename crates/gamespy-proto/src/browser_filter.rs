@@ -214,7 +214,8 @@ impl Filter {
     /// Empty means no constraints. Omitted fields are never defaulted to zero.
     ///
     /// Ordered comparisons (`<`, `>`, `<=`, `>=`) and field-to-field comparisons
-    /// are numeric; `=`, `!=`, and `<>` also accept bounded single-quoted string
+    /// are numeric (ordered comparisons also accept single-quoted numeric
+    /// literals); `=`, `!=`, and `<>` also accept bounded single-quoted string
     /// literals (except on declared boolean fields); `LIKE` is a bounded string
     /// predicate. Without the title's boolean dictionary nothing is classified as
     /// a [`Preference`], so pass that dictionary to [`Filter::parse_with_preferences`]
@@ -508,18 +509,20 @@ impl<F: Fn(&str) -> bool> Parser<'_, F> {
         .ok_or("missing comparison")?;
         self.rest = self.rest.trim_start();
         if self.rest.starts_with('\'') {
-            if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
-                return Err("ordered comparison requires a numeric operand");
-            }
+            let expected = self.quoted_string()?;
             if is_pref {
                 return Err("boolean preference must be 0 or 1");
             }
-            let expected = self.quoted_string()?;
-            return Ok(Expr::StringEqual {
-                field: key,
-                equal: matches!(op, CompareOp::Eq),
-                expected,
-            });
+            if matches!(op, CompareOp::Eq | CompareOp::Ne) {
+                return Ok(Expr::StringEqual {
+                    field: key,
+                    equal: matches!(op, CompareOp::Eq),
+                    expected,
+                });
+            }
+            let value =
+                Number::parse(&expected).ok_or("ordered comparison requires a numeric operand")?;
+            return Ok(Expr::Compare(key, op, Operand::Literal(value)));
         }
         // Both sides of a field comparison are numeric host values. Missing,
         // duplicate and malformed values fail closed, including inequality.

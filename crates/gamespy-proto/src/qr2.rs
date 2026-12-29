@@ -1,6 +1,6 @@
 //! Qr2.
 
-use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::Ipv4Addr;
 
 /// The two bytes every master-to-host packet starts with.
@@ -99,24 +99,17 @@ pub const STATE_RETRY: &str = "3";
 /// (`0x00ae75fc`).
 pub const STATE_EXITING: &str = "2";
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum Qr2Error {
     /// Fewer bytes than the type and instance key need.
+    #[error("packet shorter than a QR2 header")]
     TooShort,
     /// A host-to-master packet whose type this build does not handle.
+    #[error("unhandled QR2 packet type {0:#04x}")]
     UnknownType(u8),
     /// A key block whose last pair has a key but no value.
+    #[error("key block ends with a key and no value")]
     DanglingKey,
-}
-
-impl std::fmt::Display for Qr2Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort => formatter.write_str("packet shorter than a QR2 header"),
-            Self::UnknownType(value) => write!(formatter, "unhandled QR2 packet type {value:#04x}"),
-            Self::DanglingKey => formatter.write_str("key block ends with a key and no value"),
-        }
-    }
 }
 
 /// A packet sent by a hosting console.
@@ -249,37 +242,6 @@ impl<'a> KeyBlock<'a> {
     }
 }
 
-struct StackBuf {
-    bytes: [u8; 24],
-    len: usize,
-}
-
-impl StackBuf {
-    fn new() -> Self {
-        Self {
-            bytes: [0; 24],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
-
-impl std::fmt::Write for StackBuf {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        let src = text.as_bytes();
-        let end = self.len.checked_add(src.len()).ok_or(std::fmt::Error)?;
-        if end > self.bytes.len() {
-            return Err(std::fmt::Error);
-        }
-        self.bytes[self.len..end].copy_from_slice(src);
-        self.len = end;
-        Ok(())
-    }
-}
-
 fn is_canonical_i64(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes == b"0" {
@@ -367,15 +329,19 @@ impl FieldValue {
 
     /// Borrow the exact wire representation without allocating on the heap.
     pub fn with_wire_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        fn fmt_stack<T: std::fmt::Display, R>(value: T, f: impl FnOnce(&str) -> R) -> R {
-            let mut buf = StackBuf::new();
-            let _ = write!(&mut buf, "{value}");
-            f(buf.as_str())
-        }
         match self {
             Self::Empty => f(""),
-            Self::Int(value) => fmt_stack(value, f),
-            Self::Ipv4(ip) => fmt_stack(ip, f),
+            Self::Int(value) => {
+                let mut buf = itoa::Buffer::new();
+                f(buf.format(*value))
+            }
+            Self::Ipv4(ip) => {
+                let mut bytes = [0u8; 15];
+                let mut cursor = std::io::Cursor::new(&mut bytes[..]);
+                let _ = write!(&mut cursor, "{ip}");
+                let len = cursor.position() as usize;
+                f(std::str::from_utf8(&bytes[..len]).unwrap_or(""))
+            }
             Self::Text(text) => f(text),
         }
     }
@@ -672,50 +638,29 @@ pub const MAX_CHALLENGE_NONCE_LEN: usize = MAX_CHALLENGE_LEN - CHALLENGE_TAIL_LE
 /// `compute_challenge_response` returns without producing a response, or
 /// computes one over bytes a master cannot predict. Building the packet
 /// anyway would put a challenge on the wire that no host can answer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum ChallengeError {
     /// Longer than [`MAX_CHALLENGE_NONCE_LEN`], so the whole challenge would
     /// exceed what a host accepts.
+    #[error("challenge nonce is {len} bytes; at most {max} fit before the address tail")]
     NonceTooLong { len: usize, max: usize },
     /// Longer than [`MAX_CHALLENGE_LEN`]: `challengelen > MAX_CHALLENGE + 1`.
+    #[error("challenge is {len} bytes; a host refuses anything over {max}")]
     ChallengeTooLong { len: usize, max: usize },
     /// A NUL inside the challenge. `compute_challenge_response` copies it
     /// with `strcpy` and then encrypts `challengelen - 1` bytes of the
     /// destination, so bytes after an interior NUL are whatever was on the
     /// host's stack — a response no master can predict.
+    #[error("challenge contains a NUL, which truncates the host's copy")]
     ChallengeInteriorNul,
     /// An empty secret. `gs_encrypt` takes `strlen(secret_key)` as its key
     /// length and computes `(x + 1) % key_len`, which divides by zero.
+    #[error("the title secret is empty; the host's key schedule would divide by zero")]
     EmptySecret,
     /// A NUL inside the secret, which `strlen` would silently truncate.
+    #[error("the title secret contains a NUL, which the host's strlen would truncate")]
     SecretInteriorNul,
 }
-
-impl std::fmt::Display for ChallengeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NonceTooLong { len, max } => write!(
-                formatter,
-                "challenge nonce is {len} bytes; at most {max} fit before the address tail"
-            ),
-            Self::ChallengeTooLong { len, max } => write!(
-                formatter,
-                "challenge is {len} bytes; a host refuses anything over {max}"
-            ),
-            Self::ChallengeInteriorNul => {
-                formatter.write_str("challenge contains a NUL, which truncates the host's copy")
-            }
-            Self::EmptySecret => formatter.write_str(
-                "the title secret is empty; the host's key schedule would divide by zero",
-            ),
-            Self::SecretInteriorNul => formatter.write_str(
-                "the title secret contains a NUL, which the host's strlen would truncate",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ChallengeError {}
 
 /// The address tail every challenge ends with.
 ///

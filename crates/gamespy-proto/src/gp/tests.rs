@@ -594,3 +594,22 @@ fn parses_post_login_updatepro_status_and_updateui_commands() {
         Err(GpError::MissingField("sesskey"))
     );
 }
+
+#[test]
+fn gp_char_serializer_rejects_frame_delimiters() {
+    #[derive(Serialize)]
+    struct CharField {
+        nick: char,
+    }
+    assert_eq!(
+        to_gp_string("pi", "", &CharField { nick: 'A' }),
+        Ok("\\pi\\\\nick\\A\\final\\".to_owned())
+    );
+    for bad in ['\\', '\r', '\n', '\0'] {
+        assert_eq!(
+            to_gp_string("pi", "", &CharField { nick: bad }),
+            Err(GpError::InvalidField("nick")),
+            "{bad:?}"
+        );
+    }
+}

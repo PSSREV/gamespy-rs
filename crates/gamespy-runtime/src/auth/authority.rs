@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 pub const MAX_KEY_PEM_BYTES: usize = 16 * 1024;
 
 /// Redacted failures; no parser source errors or PEM bytes are retained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("AuthService: {self:?}")]
 pub enum Error {
     KeyTooLarge,
     KeyRead,
@@ -26,22 +27,11 @@ pub enum Error {
     WrongModulusSize,
     WrongExponent,
     Crypto,
-    Certificate(CertificateError),
+    Certificate(#[from] CertificateError),
     InvalidSignature,
     CredentialMismatch,
     Expired,
     AuthorityUsedAsPeer,
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "AuthService: {self:?}")
-    }
-}
-impl std::error::Error for Error {}
-impl From<CertificateError> for Error {
-    fn from(value: CertificateError) -> Self {
-        Self::Certificate(value)
-    }
 }
 
 /// Required before constructing an AuthService runtime. There is no Default.

@@ -1,8 +1,9 @@
 use super::LoginCertificate;
 use crate::wire::parse_ascii_digits;
 use crate::xml::{
-    ChildError, collect_children, decode_hex_fixed, decode_hex_vec, is_container, scalar_text,
+    XmlDeError, decode_hex_fixed, decode_hex_vec, deserialize_node, parse_scalar, static_field_name,
 };
+use serde::{Deserialize, Deserializer};
 
 fn is_printable_ascii(value: &str) -> bool {
     value.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -14,7 +15,8 @@ pub const MAX_CERTIFICATE_XML_BYTES: usize = 8192;
 pub const MAX_TIMESTAMP_LEN: usize = 64;
 
 /// Field names only: errors never contain credentials or XML.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid login certificate: {self:?}")]
 pub enum CertificateError {
     TooLarge,
     MalformedXml,
@@ -25,12 +27,119 @@ pub enum CertificateError {
     InvalidField(&'static str),
 }
 
-impl std::fmt::Display for CertificateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid login certificate: {self:?}")
+const KNOWN_CERT_FIELDS: &[&str] = &[
+    "length",
+    "version",
+    "partnercode",
+    "namespaceid",
+    "userid",
+    "profileid",
+    "expiretime",
+    "profilenick",
+    "uniquenick",
+    "cdkeyhash",
+    "peerkeymodulus",
+    "peerkeyexponent",
+    "serverdata",
+    "signature",
+    "timestamp",
+];
+
+impl From<XmlDeError> for CertificateError {
+    fn from(err: XmlDeError) -> Self {
+        match err {
+            XmlDeError::InvalidContainer => Self::MalformedXml,
+            XmlDeError::InvalidNamespace => Self::InvalidNamespace,
+            XmlDeError::UnexpectedField => Self::UnexpectedField,
+            XmlDeError::DuplicateField(_) => Self::DuplicateField,
+            XmlDeError::MissingField(name) => Self::MissingField(name),
+            XmlDeError::InvalidField(name)
+            | XmlDeError::InvalidInteger(name)
+            | XmlDeError::FieldTooLong(name) => {
+                Self::InvalidField(static_field_name(&name, KNOWN_CERT_FIELDS, "certificate"))
+            }
+            XmlDeError::StringTooLong
+            | XmlDeError::TooManyItems
+            | XmlDeError::DuplicateItem
+            | XmlDeError::InvalidProof
+            | XmlDeError::Custom => Self::InvalidField("certificate"),
+        }
     }
 }
-impl std::error::Error for CertificateError {}
+
+fn de_cert_u32<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    name: &'static str,
+) -> Result<u32, D::Error> {
+    parse_scalar(deserializer, |raw| {
+        parse_ascii_digits(raw.trim()).ok_or_else(|| format!("@invalid_field:{name}"))
+    })
+}
+
+fn de_length<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "length")
+}
+fn de_version<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "version")
+}
+fn de_partner_code<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "partnercode")
+}
+fn de_namespace_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "namespaceid")
+}
+fn de_user_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "userid")
+}
+fn de_profile_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "profileid")
+}
+fn de_expire_time<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_cert_u32(d, "expiretime")
+}
+
+fn de_opt_timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    parse_scalar(d, |value| {
+        if value.len() > MAX_TIMESTAMP_LEN || !is_printable_ascii(value) {
+            return Err("@invalid_field:timestamp");
+        }
+        Ok(Some(value.to_owned()))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireCertificate {
+    #[serde(deserialize_with = "de_length")]
+    length: u32,
+    #[serde(deserialize_with = "de_version")]
+    version: u32,
+    #[serde(rename = "partnercode", deserialize_with = "de_partner_code")]
+    partner_code: u32,
+    #[serde(rename = "namespaceid", deserialize_with = "de_namespace_id")]
+    namespace_id: u32,
+    #[serde(rename = "userid", deserialize_with = "de_user_id")]
+    user_id: u32,
+    #[serde(rename = "profileid", deserialize_with = "de_profile_id")]
+    profile_id: u32,
+    #[serde(rename = "expiretime", deserialize_with = "de_expire_time")]
+    expire_time: u32,
+    #[serde(rename = "profilenick")]
+    profile_nick: String,
+    #[serde(rename = "uniquenick")]
+    unique_nick: String,
+    #[serde(rename = "cdkeyhash")]
+    cdkey_hash: String,
+    #[serde(rename = "peerkeymodulus")]
+    peer_key_modulus: String,
+    #[serde(rename = "peerkeyexponent")]
+    peer_key_exponent: String,
+    #[serde(rename = "serverdata")]
+    server_data: String,
+    signature: String,
+    #[serde(default, deserialize_with = "de_opt_timestamp")]
+    timestamp: Option<String>,
+}
 
 impl LoginCertificate {
     /// SDK digest input, not XML canonicalization. The seven integers are LE;
@@ -115,71 +224,23 @@ pub fn parse_certificate(xml: &str) -> Result<LoginCertificate, CertificateError
     {
         return Err(CertificateError::InvalidNamespace);
     }
-    if !is_container(cert) {
-        return Err(CertificateError::MalformedXml);
-    }
-    const FIELDS: [&str; 15] = [
-        "length",
-        "version",
-        "partnercode",
-        "namespaceid",
-        "userid",
-        "profileid",
-        "expiretime",
-        "profilenick",
-        "uniquenick",
-        "cdkeyhash",
-        "peerkeymodulus",
-        "peerkeyexponent",
-        "serverdata",
-        "signature",
-        "timestamp",
-    ];
-    let slots = collect_children::<15>(cert, cert.tag_name().namespace(), &FIELDS).map_err(
-        |e| match e {
-            ChildError::InvalidNamespace => CertificateError::InvalidNamespace,
-            ChildError::UnexpectedField => CertificateError::UnexpectedField,
-            ChildError::DuplicateField => CertificateError::DuplicateField,
-        },
-    )?;
-    let field = |index: usize| -> Result<String, CertificateError> {
-        let name = FIELDS[index];
-        let node = slots[index].ok_or(CertificateError::MissingField(name))?;
-        scalar_text(node)
-            .map(str::to_owned)
-            .ok_or(CertificateError::InvalidField(name))
-    };
-    let int = |index: usize| -> Result<u32, CertificateError> {
-        let name = FIELDS[index];
-        let node = slots[index].ok_or(CertificateError::MissingField(name))?;
-        let s = scalar_text(node).ok_or(CertificateError::InvalidField(name))?;
-        parse_ascii_digits(s.trim()).ok_or(CertificateError::InvalidField(name))
-    };
-    let timestamp = slots[14]
-        .map(|node| {
-            let value = scalar_text(node).ok_or(CertificateError::InvalidField("timestamp"))?;
-            if value.len() > MAX_TIMESTAMP_LEN || !is_printable_ascii(value) {
-                return Err(CertificateError::InvalidField("timestamp"));
-            }
-            Ok(value.to_owned())
-        })
-        .transpose()?;
+    let wire: WireCertificate = deserialize_node(xml, cert, cert.tag_name().namespace())?;
     let cert = LoginCertificate {
-        length: int(0)?,
-        version: int(1)?,
-        partner_code: int(2)?,
-        namespace_id: int(3)?,
-        user_id: int(4)?,
-        profile_id: int(5)?,
-        expire_time: int(6)?,
-        profile_nick: field(7)?,
-        unique_nick: field(8)?,
-        cdkey_hash: field(9)?,
-        peer_key_modulus: field(10)?,
-        peer_key_exponent: field(11)?,
-        server_data: field(12)?,
-        signature: field(13)?,
-        timestamp,
+        length: wire.length,
+        version: wire.version,
+        partner_code: wire.partner_code,
+        namespace_id: wire.namespace_id,
+        user_id: wire.user_id,
+        profile_id: wire.profile_id,
+        expire_time: wire.expire_time,
+        profile_nick: wire.profile_nick,
+        unique_nick: wire.unique_nick,
+        cdkey_hash: wire.cdkey_hash,
+        peer_key_modulus: wire.peer_key_modulus,
+        peer_key_exponent: wire.peer_key_exponent,
+        server_data: wire.server_data,
+        signature: wire.signature,
+        timestamp: wire.timestamp,
     };
     cert.transcript()?;
     cert.signature_bytes()?;

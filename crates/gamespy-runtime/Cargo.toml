@@ -12,13 +12,15 @@ readme = "README.md"
 
 [features]
 default = []
-soap = ["gamespy-proto/soap", "dep:md5", "dep:rsa", "dep:subtle", "dep:zeroize"]
+soap = ["gamespy-proto/soap", "dep:md5", "dep:rsa", "dep:subtle", "dep:thiserror", "dep:zeroize"]
 
 [dependencies]
+base16ct.workspace = true
 gamespy-proto = { workspace = true }
 md5 = { workspace = true, optional = true }
 rsa = { version = "0.10", features = ["pkcs1v15"], optional = true }
 subtle = { version = "2.6", optional = true }
+thiserror = { workspace = true, optional = true }
 zeroize = { version = "1.8", optional = true }
 tokio = { version = "1.54", features = ["net", "time", "sync", "macros"] }
 

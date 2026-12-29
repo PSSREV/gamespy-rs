@@ -1,28 +1,82 @@
 //! Strict read codecs. Query text is owned after XML entity decoding.
+
 use super::{NAMESPACE, RESULT_SUCCESS, result_envelope};
 use crate::wire::parse_ascii_digits;
-use crate::xml::{ChildError, collect_children, is_container, scalar_text, soap_or_bare_op};
-use roxmltree::Node;
+use crate::xml::{
+    XmlDeError, deserialize_node, parse_scalar, serialize_with_root, soap_or_bare_op,
+    static_field_name,
+};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 
 pub const MAX_QUERY_BYTES: usize = 64 * 1024;
 pub const MAX_QUERY_STRING_BYTES: usize = 4096;
 pub const MAX_QUERY_LIST_ITEMS: usize = 256;
 
 /// Errors contain field names, never credentials or query contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum QueryError {
+    #[error("SAKE query exceeds maximum size")]
     TooLarge,
+    #[error("malformed SAKE query XML")]
     MalformedXml,
+    #[error("invalid SAKE SOAP envelope")]
     InvalidEnvelope,
+    #[error("invalid SAKE XML namespace")]
     InvalidNamespace,
+    #[error("unsupported SAKE operation")]
     UnsupportedOperation,
+    #[error("unexpected field in SAKE query")]
     UnexpectedField,
+    #[error("duplicate field in SAKE query")]
     DuplicateField,
+    #[error("missing required SAKE field `{0}`")]
     MissingField(&'static str),
+    #[error("invalid SAKE field `{0}`")]
     InvalidField(&'static str),
+    #[error("SAKE string field exceeds maximum length")]
     StringTooLong,
+    #[error("SAKE list exceeds maximum item count")]
     TooManyItems,
+    #[error("duplicate item in SAKE list")]
     DuplicateItem,
+}
+
+const KNOWN_FIELDS: &[&str] = &[
+    "gameid",
+    "secretKey",
+    "loginTicket",
+    "tableid",
+    "filter",
+    "cacheFlag",
+    "sort",
+    "targetfilter",
+    "surrounding",
+    "ownerids",
+    "fields",
+    "offset",
+    "max",
+    "recordid",
+    "rating",
+];
+
+impl From<XmlDeError> for QueryError {
+    fn from(err: XmlDeError) -> Self {
+        match err {
+            XmlDeError::InvalidContainer => Self::InvalidEnvelope,
+            XmlDeError::InvalidNamespace => Self::InvalidNamespace,
+            XmlDeError::UnexpectedField => Self::UnexpectedField,
+            XmlDeError::DuplicateField(_) => Self::DuplicateField,
+            XmlDeError::MissingField(name) => Self::MissingField(name),
+            XmlDeError::InvalidField(name) | XmlDeError::InvalidInteger(name) => {
+                Self::InvalidField(static_field_name(&name, KNOWN_FIELDS, "field"))
+            }
+            XmlDeError::StringTooLong | XmlDeError::FieldTooLong(_) => Self::StringTooLong,
+            XmlDeError::TooManyItems => Self::TooManyItems,
+            XmlDeError::DuplicateItem => Self::DuplicateItem,
+            XmlDeError::InvalidProof | XmlDeError::Custom => Self::InvalidField("field"),
+        }
+    }
 }
 
 /// Required fields shared by read operations. Empty strings are preserved;
@@ -40,7 +94,8 @@ pub struct QueryCommon {
 
 /// Lossless read intent, separate from the legacy borrowed SearchRequest.
 /// Strings are decoded and owned; absent and present-empty controls differ.
-/// No filter grammar, sorting or table catalog is implemented by the codec.
+/// Table catalog and authorization are supplied by the application; generic
+/// filter/sort parsing is in the sibling `filter` module.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SearchQuery {
     pub common: QueryCommon,
@@ -72,6 +127,38 @@ pub struct MyRecordsQuery {
     pub cache_flag: Option<bool>,
 }
 
+/// Lossless `GetRandomRecords` read intent.
+/// Deliberately no `Debug` implementation: contains credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RandomRecordsQuery {
+    pub common: QueryCommon,
+    pub fields: Option<Vec<String>>,
+    pub max: Option<u32>,
+}
+
+/// Lossless `DeleteRecord` mutation request.
+/// Deliberately no `Debug` implementation: contains credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeleteRecordRequest {
+    pub game_id: u32,
+    pub secret_key: String,
+    pub login_ticket: String,
+    pub table_id: String,
+    pub record_id: u32,
+}
+
+/// Lossless `RateRecord` mutation request.
+/// Deliberately no `Debug` implementation: contains credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RateRecordRequest {
+    pub game_id: u32,
+    pub secret_key: String,
+    pub login_ticket: String,
+    pub table_id: String,
+    pub record_id: u32,
+    pub rating: u8,
+}
+
 /// Typed dispatch for read methods on the existing storage endpoint.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ReadRequest {
@@ -79,7 +166,239 @@ pub enum ReadRequest {
     Count(CountRequest),
 }
 
-pub fn parse_my_records(body: &str) -> Result<MyRecordsQuery, QueryError> {
+fn bounded_str<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    parse_scalar(deserializer, |value| {
+        if value.len() > MAX_QUERY_STRING_BYTES {
+            return Err("@string_too_long");
+        }
+        Ok(value.to_owned())
+    })
+}
+
+fn opt_bounded_str<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    bounded_str(deserializer).map(Some)
+}
+
+fn parse_sdk_u32(raw: &str) -> Option<u32> {
+    parse_ascii_digits::<i32>(raw.trim()).and_then(|n| u32::try_from(n).ok())
+}
+
+fn sdk_u32_field<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    name: &'static str,
+) -> Result<u32, D::Error> {
+    let value = bounded_str(deserializer)?;
+    parse_sdk_u32(&value).ok_or_else(|| XmlDeError::invalid_field(name))
+}
+
+fn de_game_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    sdk_u32_field(d, "gameid")
+}
+fn de_record_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    sdk_u32_field(d, "recordid")
+}
+fn de_opt_surrounding<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    sdk_u32_field(d, "surrounding").map(Some)
+}
+fn de_opt_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    sdk_u32_field(d, "offset").map(Some)
+}
+fn de_opt_max<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    sdk_u32_field(d, "max").map(Some)
+}
+
+fn de_rating<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let value = bounded_str(d)?;
+    parse_ascii_digits::<u8>(value.trim()).ok_or_else(|| XmlDeError::invalid_field("rating"))
+}
+
+fn de_opt_cache_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = bounded_str(d)?;
+    match value.trim() {
+        "0" => Ok(Some(false)),
+        "1" => Ok(Some(true)),
+        _ => Err(XmlDeError::invalid_field("cacheFlag")),
+    }
+}
+
+fn deserialize_unique_list<'de, D, T, F>(deserializer: D, parse_item: F) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Eq + std::hash::Hash + Clone,
+    F: Fn(&str) -> Result<T, &'static str>,
+{
+    struct ListVisitor<T, F>(std::marker::PhantomData<T>, F);
+    impl<'de, T, F> Visitor<'de> for ListVisitor<T, F>
+    where
+        T: Eq + std::hash::Hash + Clone,
+        F: Fn(&str) -> Result<T, &'static str>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded list of unique XML elements")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            while let Some(raw) = seq.next_element::<String>()? {
+                if values.len() == MAX_QUERY_LIST_ITEMS {
+                    return Err(XmlDeError::custom_code("@too_many_items"));
+                }
+                if raw.len() > MAX_QUERY_STRING_BYTES {
+                    return Err(XmlDeError::custom_code("@string_too_long"));
+                }
+                let item = (self.1)(&raw).map_err(XmlDeError::invalid_field)?;
+                if !seen.insert(item.clone()) {
+                    return Err(XmlDeError::custom_code("@duplicate_item"));
+                }
+                values.push(item);
+            }
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_seq(ListVisitor(std::marker::PhantomData, parse_item))
+}
+
+fn de_string_items<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    deserialize_unique_list(d, |raw| Ok(raw.to_owned()))
+}
+
+fn de_owner_id_items<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+    deserialize_unique_list(d, |raw| parse_sdk_u32(raw).ok_or("ownerids"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "string")]
+struct StringItems(#[serde(deserialize_with = "de_string_items")] Vec<String>);
+
+#[derive(Deserialize)]
+#[serde(rename = "int")]
+struct OwnerIdItems(#[serde(deserialize_with = "de_owner_id_items")] Vec<u32>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireMyRecords {
+    #[serde(rename = "gameid", deserialize_with = "de_game_id")]
+    game_id: u32,
+    #[serde(rename = "secretKey", deserialize_with = "bounded_str")]
+    secret_key: String,
+    #[serde(rename = "loginTicket", deserialize_with = "bounded_str")]
+    login_ticket: String,
+    #[serde(rename = "tableid", deserialize_with = "bounded_str")]
+    table_id: String,
+    #[serde(default)]
+    fields: Option<StringItems>,
+    #[serde(default, rename = "cacheFlag", deserialize_with = "de_opt_cache_flag")]
+    cache_flag: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRandomRecords {
+    #[serde(rename = "gameid", deserialize_with = "de_game_id")]
+    game_id: u32,
+    #[serde(rename = "secretKey", deserialize_with = "bounded_str")]
+    secret_key: String,
+    #[serde(rename = "loginTicket", deserialize_with = "bounded_str")]
+    login_ticket: String,
+    #[serde(rename = "tableid", deserialize_with = "bounded_str")]
+    table_id: String,
+    #[serde(default, deserialize_with = "opt_bounded_str")]
+    filter: Option<String>,
+    #[serde(default, rename = "cacheFlag", deserialize_with = "de_opt_cache_flag")]
+    cache_flag: Option<bool>,
+    #[serde(default)]
+    fields: Option<StringItems>,
+    #[serde(default, deserialize_with = "de_opt_max")]
+    max: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireDeleteRecord {
+    #[serde(rename = "gameid", deserialize_with = "de_game_id")]
+    game_id: u32,
+    #[serde(rename = "secretKey", deserialize_with = "bounded_str")]
+    secret_key: String,
+    #[serde(rename = "loginTicket", deserialize_with = "bounded_str")]
+    login_ticket: String,
+    #[serde(rename = "tableid", deserialize_with = "bounded_str")]
+    table_id: String,
+    #[serde(rename = "recordid", deserialize_with = "de_record_id")]
+    record_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRateRecord {
+    #[serde(rename = "gameid", deserialize_with = "de_game_id")]
+    game_id: u32,
+    #[serde(rename = "secretKey", deserialize_with = "bounded_str")]
+    secret_key: String,
+    #[serde(rename = "loginTicket", deserialize_with = "bounded_str")]
+    login_ticket: String,
+    #[serde(rename = "tableid", deserialize_with = "bounded_str")]
+    table_id: String,
+    #[serde(rename = "recordid", deserialize_with = "de_record_id")]
+    record_id: u32,
+    #[serde(deserialize_with = "de_rating")]
+    rating: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireCount {
+    #[serde(rename = "gameid", deserialize_with = "de_game_id")]
+    game_id: u32,
+    #[serde(rename = "secretKey", deserialize_with = "bounded_str")]
+    secret_key: String,
+    #[serde(rename = "loginTicket", deserialize_with = "bounded_str")]
+    login_ticket: String,
+    #[serde(rename = "tableid", deserialize_with = "bounded_str")]
+    table_id: String,
+    #[serde(default, deserialize_with = "opt_bounded_str")]
+    filter: Option<String>,
+    #[serde(default, rename = "cacheFlag", deserialize_with = "de_opt_cache_flag")]
+    cache_flag: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSearch {
+    #[serde(rename = "gameid", deserialize_with = "de_game_id")]
+    game_id: u32,
+    #[serde(rename = "secretKey", deserialize_with = "bounded_str")]
+    secret_key: String,
+    #[serde(rename = "loginTicket", deserialize_with = "bounded_str")]
+    login_ticket: String,
+    #[serde(rename = "tableid", deserialize_with = "bounded_str")]
+    table_id: String,
+    #[serde(default, deserialize_with = "opt_bounded_str")]
+    filter: Option<String>,
+    #[serde(default, rename = "cacheFlag", deserialize_with = "de_opt_cache_flag")]
+    cache_flag: Option<bool>,
+    #[serde(default, deserialize_with = "opt_bounded_str")]
+    sort: Option<String>,
+    #[serde(default, rename = "targetfilter", deserialize_with = "opt_bounded_str")]
+    target_filter: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_surrounding")]
+    surrounding: Option<u32>,
+    #[serde(default, rename = "ownerids")]
+    owner_ids: Option<OwnerIdItems>,
+    #[serde(default)]
+    fields: Option<StringItems>,
+    #[serde(default, deserialize_with = "de_opt_offset")]
+    offset: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_max")]
+    max: Option<u32>,
+}
+
+fn parse_sake_op<'a, T>(
+    body: &'a str,
+    parse: impl FnOnce(&str, roxmltree::Node<'_, 'a>) -> Result<T, QueryError>,
+) -> Result<T, QueryError> {
     if body.len() > MAX_QUERY_BYTES {
         return Err(QueryError::TooLarge);
     }
@@ -88,41 +407,27 @@ pub fn parse_my_records(body: &str) -> Result<MyRecordsQuery, QueryError> {
     if op.tag_name().namespace() != Some(NAMESPACE) {
         return Err(QueryError::InvalidNamespace);
     }
-    if op.tag_name().name() != "GetMyRecords" {
-        return Err(QueryError::UnsupportedOperation);
-    }
-    if !is_container(op) {
-        return Err(QueryError::InvalidEnvelope);
-    }
-    const FIELDS: [&str; 6] = [
-        "gameid",
-        "secretKey",
-        "loginTicket",
-        "tableid",
-        "fields",
-        "cacheFlag",
-    ];
-    let slots = collect_children::<6>(op, Some(NAMESPACE), &FIELDS).map_err(|err| match err {
-        ChildError::InvalidNamespace => QueryError::InvalidNamespace,
-        ChildError::UnexpectedField => QueryError::UnexpectedField,
-        ChildError::DuplicateField => QueryError::DuplicateField,
-    })?;
-    let opt = |index: usize| slots[index].map(|n| text(n, FIELDS[index])).transpose();
-    let req = |index: usize| opt(index)?.ok_or(QueryError::MissingField(FIELDS[index]));
-    let cache_flag = opt(5)?
-        .map(|s| match s.trim() {
-            "0" => Ok(false),
-            "1" => Ok(true),
-            _ => Err(QueryError::InvalidField("cacheFlag")),
-        })
-        .transpose()?;
+    parse(op.tag_name().name(), op)
+}
+
+fn parse_named_op<T: de::DeserializeOwned>(body: &str, expected: &str) -> Result<T, QueryError> {
+    parse_sake_op(body, |name, op| {
+        if name != expected {
+            return Err(QueryError::UnsupportedOperation);
+        }
+        deserialize_node(body, op, Some(NAMESPACE)).map_err(QueryError::from)
+    })
+}
+
+pub fn parse_my_records(body: &str) -> Result<MyRecordsQuery, QueryError> {
+    let wire: WireMyRecords = parse_named_op(body, "GetMyRecords")?;
     Ok(MyRecordsQuery {
-        game_id: number(&req(0)?, "gameid")?,
-        secret_key: req(1)?,
-        login_ticket: req(2)?,
-        table_id: req(3)?,
-        fields: list(slots[4], "fields", "string")?,
-        cache_flag,
+        game_id: wire.game_id,
+        secret_key: wire.secret_key,
+        login_ticket: wire.login_ticket,
+        table_id: wire.table_id,
+        fields: wire.fields.map(|items| items.0),
+        cache_flag: wire.cache_flag,
     })
 }
 
@@ -140,134 +445,85 @@ pub fn parse_count(body: &str) -> Result<CountRequest, QueryError> {
     }
 }
 
+pub fn parse_random_records(body: &str) -> Result<RandomRecordsQuery, QueryError> {
+    let wire: WireRandomRecords = parse_named_op(body, "GetRandomRecords")?;
+    Ok(RandomRecordsQuery {
+        common: QueryCommon {
+            game_id: wire.game_id,
+            secret_key: wire.secret_key,
+            login_ticket: wire.login_ticket,
+            table_id: wire.table_id,
+            filter: wire.filter,
+            cache_flag: wire.cache_flag,
+        },
+        fields: wire.fields.map(|items| items.0),
+        max: wire.max,
+    })
+}
+
+pub fn parse_delete_record(body: &str) -> Result<DeleteRecordRequest, QueryError> {
+    let wire: WireDeleteRecord = parse_named_op(body, "DeleteRecord")?;
+    Ok(DeleteRecordRequest {
+        game_id: wire.game_id,
+        secret_key: wire.secret_key,
+        login_ticket: wire.login_ticket,
+        table_id: wire.table_id,
+        record_id: wire.record_id,
+    })
+}
+
+pub fn parse_rate_record(body: &str) -> Result<RateRecordRequest, QueryError> {
+    let wire: WireRateRecord = parse_named_op(body, "RateRecord")?;
+    Ok(RateRecordRequest {
+        game_id: wire.game_id,
+        secret_key: wire.secret_key,
+        login_ticket: wire.login_ticket,
+        table_id: wire.table_id,
+        record_id: wire.record_id,
+        rating: wire.rating,
+    })
+}
+
 /// Accept a SOAP 1.1 envelope or a namespaced operation element. DTDs,
 /// ambiguous operations, foreign fields, mixed content and nil are rejected.
 /// Nonnegative SDK integers are limited to i32::MAX; cacheFlag is 0 or 1.
 pub fn parse_read(body: &str) -> Result<ReadRequest, QueryError> {
-    if body.len() > MAX_QUERY_BYTES {
-        return Err(QueryError::TooLarge);
-    }
-    let document = roxmltree::Document::parse(body).map_err(|_| QueryError::MalformedXml)?;
-    let op = soap_or_bare_op(document.root_element()).ok_or(QueryError::InvalidEnvelope)?;
-    if op.tag_name().namespace() != Some(NAMESPACE) {
-        return Err(QueryError::InvalidNamespace);
-    }
-    let search = match op.tag_name().name() {
-        "SearchForRecords" => true,
-        "GetRecordCount" => false,
-        _ => return Err(QueryError::UnsupportedOperation),
-    };
-    if !is_container(op) {
-        return Err(QueryError::InvalidEnvelope);
-    }
-    const FIELDS: [&str; 13] = [
-        "gameid",
-        "secretKey",
-        "loginTicket",
-        "tableid",
-        "filter",
-        "cacheFlag",
-        "sort",
-        "targetfilter",
-        "surrounding",
-        "ownerids",
-        "fields",
-        "offset",
-        "max",
-    ];
-    let allowed = if search { &FIELDS[..] } else { &FIELDS[..6] };
-    let slots = collect_children::<13>(op, Some(NAMESPACE), allowed).map_err(|err| match err {
-        ChildError::InvalidNamespace => QueryError::InvalidNamespace,
-        ChildError::UnexpectedField => QueryError::UnexpectedField,
-        ChildError::DuplicateField => QueryError::DuplicateField,
-    })?;
-    let opt = |index: usize| slots[index].map(|n| text(n, FIELDS[index])).transpose();
-    let req = |index: usize| opt(index)?.ok_or(QueryError::MissingField(FIELDS[index]));
-    let common = QueryCommon {
-        game_id: number(&req(0)?, "gameid")?,
-        secret_key: req(1)?,
-        login_ticket: req(2)?,
-        table_id: req(3)?,
-        filter: opt(4)?,
-        cache_flag: opt(5)?
-            .map(|s| match s.trim() {
-                "0" => Ok(false),
-                "1" => Ok(true),
-                _ => Err(QueryError::InvalidField("cacheFlag")),
-            })
-            .transpose()?,
-    };
-    if !search {
-        return Ok(ReadRequest::Count(CountRequest { common }));
-    }
-    let integer = |index: usize| opt(index)?.map(|s| number(&s, FIELDS[index])).transpose();
-    let owner_ids = list(slots[9], "ownerids", "int")?
-        .map(|items| {
-            let mut seen = std::collections::HashSet::with_capacity(items.len());
-            let mut ids = Vec::with_capacity(items.len());
-            for item in &items {
-                let id = number(item, "ownerids")?;
-                if !seen.insert(id) {
-                    return Err(QueryError::DuplicateItem);
-                }
-                ids.push(id);
-            }
-            Ok(ids)
-        })
-        .transpose()?;
-    Ok(ReadRequest::Search(SearchQuery {
-        common,
-        sort: opt(6)?,
-        target_filter: opt(7)?,
-        surrounding: integer(8)?,
-        owner_ids,
-        fields: list(slots[10], "fields", "string")?,
-        offset: integer(11)?,
-        max: integer(12)?,
-    }))
-}
-
-fn text(node: Node<'_, '_>, name: &'static str) -> Result<String, QueryError> {
-    let value = scalar_text(node).ok_or(QueryError::InvalidField(name))?;
-    if value.len() > MAX_QUERY_STRING_BYTES {
-        return Err(QueryError::StringTooLong);
-    }
-    Ok(value.to_owned())
-}
-
-fn number(value: &str, name: &'static str) -> Result<u32, QueryError> {
-    parse_ascii_digits::<i32>(value.trim())
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(QueryError::InvalidField(name))
-}
-
-fn list(
-    container: Option<Node<'_, '_>>,
-    name: &'static str,
-    item: &str,
-) -> Result<Option<Vec<String>>, QueryError> {
-    let Some(container) = container else {
-        return Ok(None);
-    };
-    if !is_container(container) {
-        return Err(QueryError::InvalidField(name));
-    }
-    let mut values = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for child in container.children().filter(Node::is_element) {
-        if values.len() == MAX_QUERY_LIST_ITEMS {
-            return Err(QueryError::TooManyItems);
+    parse_sake_op(body, |name, op| match name {
+        "SearchForRecords" => {
+            let wire: WireSearch = deserialize_node(body, op, Some(NAMESPACE))?;
+            Ok(ReadRequest::Search(SearchQuery {
+                common: QueryCommon {
+                    game_id: wire.game_id,
+                    secret_key: wire.secret_key,
+                    login_ticket: wire.login_ticket,
+                    table_id: wire.table_id,
+                    filter: wire.filter,
+                    cache_flag: wire.cache_flag,
+                },
+                sort: wire.sort,
+                target_filter: wire.target_filter,
+                surrounding: wire.surrounding,
+                owner_ids: wire.owner_ids.map(|items| items.0),
+                fields: wire.fields.map(|items| items.0),
+                offset: wire.offset,
+                max: wire.max,
+            }))
         }
-        if !child.has_tag_name((NAMESPACE, item)) {
-            return Err(QueryError::InvalidField(name));
+        "GetRecordCount" => {
+            let wire: WireCount = deserialize_node(body, op, Some(NAMESPACE))?;
+            Ok(ReadRequest::Count(CountRequest {
+                common: QueryCommon {
+                    game_id: wire.game_id,
+                    secret_key: wire.secret_key,
+                    login_ticket: wire.login_ticket,
+                    table_id: wire.table_id,
+                    filter: wire.filter,
+                    cache_flag: wire.cache_flag,
+                },
+            }))
         }
-        let value = text(child, name)?;
-        if !seen.insert(value.clone()) {
-            return Err(QueryError::DuplicateItem);
-        }
-        values.push(value);
-    }
-    Ok(Some(values))
+        _ => Err(QueryError::UnsupportedOperation),
+    })
 }
 
 /// Count is a nonnegative SDK signed 32-bit integer. Zero is successful.
@@ -278,7 +534,7 @@ pub fn build_count_response(count: u32) -> Result<String, QueryError> {
     Ok(result_envelope(
         "GetRecordCount",
         RESULT_SUCCESS,
-        &format!("<count>{count}</count>"),
+        &serialize_with_root("count", &count),
     ))
 }
 

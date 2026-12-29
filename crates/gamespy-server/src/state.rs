@@ -1185,16 +1185,20 @@ impl discovery::Backend for Title {
         sessions: Vec<(registry::SessionId, registry::SessionData)>,
     ) -> Vec<(registry::SessionId, registry::SessionData)> {
         use gamespy_proto::browser_filter::Filter;
-        let Ok(filter) = Filter::parse_with_preferences(text, |field| {
+        let filter = match Filter::parse_with_preferences(text, |field| {
             self.config.boolean_fields.contains(field)
-        }) else {
-            tracing::warn!(
-                service = "browser",
-                title = %self.config.title_id,
-                event = "filter_parse_error",
-                candidates = sessions.len(),
-            );
-            return Vec::new();
+        }) {
+            Ok(filter) => filter,
+            Err(error) => {
+                tracing::warn!(
+                    service = "browser",
+                    title = %self.config.title_id,
+                    event = "filter_parse_error",
+                    candidates = sessions.len(),
+                    error,
+                );
+                return Vec::new();
+            }
         };
         if self
             .config

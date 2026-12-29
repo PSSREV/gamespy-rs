@@ -18,15 +18,21 @@ pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Largest body this reader will accept.
 pub const MAX_BODY_BYTES: usize = 192 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HttpError {
+    #[error("HTTP request exceeds size limit")]
     TooLarge,
+    #[error("malformed HTTP request line")]
     MalformedRequestLine,
+    #[error("malformed HTTP header")]
     MalformedHeader,
+    #[error("invalid HTTP Content-Length")]
     BadContentLength,
+    #[error("HTTP payload is not valid UTF-8")]
     NotUtf8,
     /// A `Transfer-Encoding` header was present. Chunked bodies are refused
     /// rather than decoded; see [`content_length`].
+    #[error("Transfer-Encoding is not supported")]
     UnsupportedTransferEncoding,
 }
 
@@ -379,87 +385,7 @@ pub fn escape_xml(value: &str) -> String {
 }
 
 pub(crate) fn escape_xml_cow(value: &str) -> std::borrow::Cow<'_, str> {
-    if !value
-        .bytes()
-        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
-    {
-        return std::borrow::Cow::Borrowed(value);
-    }
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            other => escaped.push(other),
-        }
-    }
-    std::borrow::Cow::Owned(escaped)
-}
-
-/// Scan from the `<` at `start` to the byte offset immediately after the
-/// closing delimiter of a comment, CDATA section, PI, declaration, or tag.
-/// Returns `None` on unterminated constructs.
-fn scan_markup(xml: &str, start: usize) -> Option<usize> {
-    let rest = &xml[start..];
-    for (open, close_delim) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
-        if let Some(after_open) = rest.strip_prefix(open) {
-            let close = after_open.find(close_delim)?;
-            return Some(start + open.len() + close + close_delim.len());
-        }
-    }
-    let mut quote: Option<u8> = None;
-    for (offset, byte) in rest.as_bytes().iter().enumerate().skip(1) {
-        match quote {
-            Some(q) if *byte == q => quote = None,
-            Some(_) => {}
-            None if *byte == b'"' || *byte == b'\'' => quote = Some(*byte),
-            None if *byte == b'>' => return Some(start + offset + 1),
-            None => {}
-        }
-    }
-    None
-}
-
-fn tag_local_name(tag: &str) -> &str {
-    let trimmed = tag.trim_end_matches('/').trim();
-    let name_end = trimmed
-        .find(|character: char| character.is_whitespace())
-        .unwrap_or(trimmed.len());
-    local_name(&trimmed[..name_end])
-}
-
-enum XmlTag<'a> {
-    Open(&'a str),
-    SelfClosing(&'a str),
-    Close(&'a str),
-}
-
-fn next_tag<'a>(xml: &'a str, cursor: &mut usize) -> Option<(usize, XmlTag<'a>)> {
-    loop {
-        let start = *cursor + xml[*cursor..].find('<')?;
-        let after = scan_markup(xml, start)?;
-        let raw = &xml[start..after];
-        *cursor = after;
-        if matches!(raw.as_bytes().get(1), Some(b'!' | b'?')) {
-            continue;
-        }
-        let tag = if let Some(close_name) = raw.strip_prefix("</").and_then(|s| s.strip_suffix('>'))
-        {
-            XmlTag::Close(local_name(close_name.trim()))
-        } else {
-            let inner = &xml[start + 1..after - 1];
-            let name = tag_local_name(inner);
-            if inner.ends_with('/') {
-                XmlTag::SelfClosing(name)
-            } else {
-                XmlTag::Open(name)
-            }
-        };
-        return Some((start, tag));
-    }
+    quick_xml::escape::escape(value)
 }
 
 /// Elements with this local name, in document order, as inner text.
@@ -468,22 +394,24 @@ fn next_tag<'a>(xml: &'a str, cursor: &mut usize) -> Option<(usize, XmlTag<'a>)>
 /// element yields an empty string. Comments, CDATA, processing instructions,
 /// and `>` inside quoted attribute values are skipped properly. Iteration stops
 /// at the first unterminated construct or unclosed match.
-fn elements<'a>(xml: &'a str, local: &str) -> impl Iterator<Item = &'a str> {
-    let mut cursor = 0;
+fn elements<'a, 'b>(xml: &'a str, local: &'b str) -> impl Iterator<Item = &'a str> + use<'a, 'b> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().check_end_names = false;
+    let target = local.as_bytes();
     std::iter::from_fn(move || {
-        while let Some((_, tag)) = next_tag(xml, &mut cursor) {
-            match tag {
-                XmlTag::SelfClosing(name) if name == local => return Some(""),
-                XmlTag::Open(name) if name == local => {
-                    let (close, after_close) = find_close(xml, cursor, local)?;
-                    let inner = &xml[cursor..close];
-                    cursor = after_close;
-                    return Some(inner);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Empty(e)) if e.local_name().as_ref() == target => {
+                    return Some("");
                 }
-                _ => {}
+                Ok(quick_xml::events::Event::Start(e)) if e.local_name().as_ref() == target => {
+                    let span = reader.read_to_end(e.name()).ok()?;
+                    return Some(&xml[span.start as usize..span.end as usize]);
+                }
+                Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
+                Ok(_) => {}
             }
         }
-        None
     })
 }
 
@@ -502,28 +430,6 @@ pub fn find_element<'a>(xml: &'a str, local: &str) -> Option<&'a str> {
 /// first.
 pub fn find_all_elements<'a>(xml: &'a str, local: &str) -> Vec<&'a str> {
     elements(xml, local).collect()
-}
-
-fn find_close(xml: &str, from: usize, local: &str) -> Option<(usize, usize)> {
-    let mut cursor = from;
-    let mut depth = 1usize;
-    while let Some((start, tag)) = next_tag(xml, &mut cursor) {
-        match tag {
-            XmlTag::Close(name) if name == local => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((start, cursor));
-                }
-            }
-            XmlTag::Open(name) if name == local => depth += 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn local_name(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
 }
 
 #[cfg(test)]

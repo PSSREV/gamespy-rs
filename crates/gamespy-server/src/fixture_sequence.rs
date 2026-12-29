@@ -31,15 +31,14 @@
 //! - State is per-account, in-memory, and bounded; bodies are never logged.
 
 use crate::auth_hooks::{
-    AuthHook, AuthHookFactory, HookRegistration, MAX_TITLE_IDS, RawResponseOverride,
-    RemoteAuthContext, validate_title_ids,
+    AuthHook, AuthHookFactory, HookRegistration, OneOrMany, RawResponseOverride, RemoteAuthContext,
+    load_bounded_response_file, validate_rule_set,
 };
 use gamespy_runtime::session::AUTH_TOKEN_TTL;
 use rootcause::prelude::*;
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
-    io::Read as _,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
@@ -56,28 +55,9 @@ pub(crate) struct RuleConfig {
     pub response_files: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum Config {
-    Single(RuleConfig),
-    Multiple(Vec<RuleConfig>),
-}
+pub(crate) type Config = OneOrMany<RuleConfig>;
 
 impl Config {
-    pub(crate) fn rules(&self) -> &[RuleConfig] {
-        match self {
-            Self::Single(rule) => std::slice::from_ref(rule),
-            Self::Multiple(rules) => rules.as_slice(),
-        }
-    }
-
-    pub(crate) fn rules_mut(&mut self) -> &mut [RuleConfig] {
-        match self {
-            Self::Single(rule) => std::slice::from_mut(rule),
-            Self::Multiple(rules) => rules.as_mut_slice(),
-        }
-    }
-
     pub(crate) fn resolve_paths(&mut self, base: &Path) {
         for rule in self.rules_mut() {
             for response_file in &mut rule.response_files {
@@ -90,47 +70,28 @@ impl Config {
 
     pub(crate) fn validate(&self) -> rootcause::Result<()> {
         const INVALID: &str = "invalid stock_client_fixture_sequence config";
-        let rules = self.rules();
-        if rules.is_empty() {
-            bail!("{INVALID}");
-        }
-        let mut seen = HashSet::new();
-        for rule in rules {
-            validate_title_ids(&rule.title_ids, INVALID)?;
-            if rule.response_files.is_empty() || rule.response_files.len() > MAX_SEQUENCE_LEN {
-                bail!("{INVALID}");
-            }
-            if rule
-                .response_files
-                .iter()
-                .any(|path| path.as_os_str().is_empty())
+        validate_rule_set(self.rules(), INVALID, |rule| {
+            if rule.response_files.is_empty()
+                || rule.response_files.len() > MAX_SEQUENCE_LEN
+                || rule
+                    .response_files
+                    .iter()
+                    .any(|path| path.as_os_str().is_empty())
             {
                 bail!("{INVALID}");
             }
-            for title_id in &rule.title_ids {
-                if !seen.insert(title_id.as_str()) || seen.len() > MAX_TITLE_IDS {
-                    bail!("{INVALID}");
-                }
-            }
-        }
-        Ok(())
+            Ok(&rule.title_ids)
+        })
     }
 }
 
 fn load_response_file(path: &Path) -> rootcause::Result<Arc<[u8]>> {
-    let read_err = |source: std::io::Error| {
-        report!("cannot read stock_client_fixture_sequence response file")
-            .attach(format!("kind={:?}", source.kind()))
-    };
-    let file = std::fs::File::open(path).map_err(read_err)?;
-    let mut bytes = Vec::new();
-    file.take((MAX_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(read_err)?;
-    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES {
-        bail!("invalid stock_client_fixture_sequence response size");
-    }
-    Ok(Arc::from(bytes))
+    load_bounded_response_file(
+        path,
+        MAX_RESPONSE_BYTES,
+        "cannot read stock_client_fixture_sequence response file",
+        "invalid stock_client_fixture_sequence response size",
+    )
 }
 
 #[derive(Clone)]

@@ -127,3 +127,57 @@ fn my_records_response_carries_binary_data_and_empty_values() {
     assert!(refused.contains("<GetMyRecordsResult>LoginTicketInvalid</GetMyRecordsResult>"));
     assert!(!refused.contains("<values>"));
 }
+
+#[test]
+fn random_delete_rate_and_float_responses_match_wire_contract() {
+    let float_val = Value::float(4.5).unwrap();
+    assert_eq!(float_val.as_f32(), Some(4.5));
+    assert!(Value::float(f32::NAN).is_none());
+    assert!(Value::float(f32::INFINITY).is_none());
+
+    let random = build_random_records_response(2, &[vec![Value::Int(7), float_val]]).unwrap();
+    assert!(random.contains("<GetRandomRecordsResponse xmlns=\"http://gamespy.net/sake\">"));
+    assert!(random.contains("<GetRandomRecordsResult>Success</GetRandomRecordsResult>"));
+    assert!(random.contains("<intValue><value>7</value></intValue>"));
+    assert!(random.contains("<floatValue><value>4.5</value></floatValue>"));
+    assert!(
+        build_random_records_response(1, &[vec![Value::FloatBits(f32::NAN.to_bits())]]).is_none()
+    );
+    assert!(
+        build_random_records_status(RESULT_FILTER_INVALID)
+            .contains("<GetRandomRecordsResult>FilterInvalid</GetRandomRecordsResult>")
+    );
+
+    let deleted = build_delete_response();
+    assert!(deleted.contains("<DeleteRecordResult>Success</DeleteRecordResult>"));
+    assert!(
+        build_delete_status(RESULT_NOT_OWNED)
+            .contains("<DeleteRecordResult>NotOwned</DeleteRecordResult>")
+    );
+
+    let rated = build_rate_response(3, 4.25).unwrap();
+    assert!(rated.contains("<RateRecordResult>Success</RateRecordResult>"));
+    assert!(rated.contains("<numRatings>3</numRatings>"));
+    assert!(rated.contains("<averageRating>4.25</averageRating>"));
+    assert!(build_rate_response(i32::MAX as u32 + 1, 1.0).is_err());
+    assert!(build_rate_response(1, f32::NAN).is_err());
+    assert!(build_rate_response(1, f32::INFINITY).is_err());
+
+    let rate_err = build_rate_status(RESULT_ALREADY_RATED).unwrap();
+    assert!(rate_err.contains("<RateRecordResult>AlreadyRated</RateRecordResult>"));
+    assert!(build_rate_status(RESULT_SUCCESS).is_err());
+    assert!(build_rate_status("").is_err());
+
+    let field = WriteField {
+        name: "avg".into(),
+        encoding: "floatValue".into(),
+        text: "3.5".into(),
+    };
+    assert_eq!(field.as_value(), Value::float(3.5));
+    let nan_field = WriteField {
+        name: "avg".into(),
+        encoding: "floatValue".into(),
+        text: "NaN".into(),
+    };
+    assert_eq!(nan_field.as_value(), None);
+}

@@ -573,15 +573,7 @@ fn unix_timestamp_secs() -> Option<u32> {
 }
 
 pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let nibble = |byte: u8| (byte as char).to_digit(16).map(|value| value as u8);
-    pairs
-        .iter()
-        .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
-        .collect()
+    base16ct::mixed::decode_vec(text).ok()
 }
 
 #[cfg(test)]

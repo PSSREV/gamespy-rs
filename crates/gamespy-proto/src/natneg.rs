@@ -319,9 +319,28 @@ pub mod port_type {
     pub const NEGOTIATION_3: u8 = 3;
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+fn format_unsupported_version(version: u8, accepted: &[Version]) -> String {
+    let mut out = if accepted.len() == Version::SUPPORTED.len() {
+        format!("protocol version {version} is not a generation this crate serves (serving ")
+    } else {
+        format!("protocol version {version} is not accepted by this deployment (accepting ")
+    };
+    for (index, item) in accepted.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{item}");
+    }
+    out.push(')');
+    out
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum NatNegError {
+    #[error("datagram shorter than a negotiation header")]
     TooShort,
+    #[error("not a negotiation packet")]
     WrongMagic,
     /// A version byte at offset 6 that this parser was not asked to accept.
     ///
@@ -330,45 +349,15 @@ pub enum NatNegError {
     /// evidence for or one the deployment chose not to serve. Those are very
     /// different operational problems and a bare "bad version" cannot tell
     /// them apart.
+    #[error("{}", format_unsupported_version(*.version, accepted))]
     UnsupportedVersion {
         version: u8,
         accepted: &'static [Version],
     },
     /// A type this build does not serve. Carried so a listener can log it
     /// with its bytes rather than guess.
+    #[error("unhandled negotiation packet type {0:#04x}")]
     UnhandledType(u8),
-}
-
-impl std::fmt::Display for NatNegError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort => formatter.write_str("datagram shorter than a negotiation header"),
-            Self::WrongMagic => formatter.write_str("not a negotiation packet"),
-            Self::UnsupportedVersion { version, accepted } => {
-                if accepted.len() == Version::SUPPORTED.len() {
-                    write!(
-                        formatter,
-                        "protocol version {version} is not a generation this crate serves (serving "
-                    )?;
-                } else {
-                    write!(
-                        formatter,
-                        "protocol version {version} is not accepted by this deployment (accepting "
-                    )?;
-                }
-                for (index, item) in accepted.iter().enumerate() {
-                    if index > 0 {
-                        formatter.write_str(", ")?;
-                    }
-                    write!(formatter, "{item}")?;
-                }
-                formatter.write_str(")")
-            }
-            Self::UnhandledType(value) => {
-                write!(formatter, "unhandled negotiation packet type {value:#04x}")
-            }
-        }
-    }
 }
 
 /// An INIT packet, which is what a peer sends to be introduced.
@@ -1044,46 +1033,32 @@ pub fn is_routing_name_byte(byte: u8) -> bool {
 /// Every check [`parse_named_init_detailed`] makes has a variant here, because
 /// a title-routing listener drops a datagram it cannot name and a drop with no
 /// reason is indistinguishable from a peer that never sent anything.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum NamedInitRefusal {
     /// Shorter than a header plus a local address plus a one-byte name.
+    #[error("{0} bytes is too short for a named init")]
     TooShort(usize),
     /// Parsed, but not an INIT.
-    NotInit(NatNegError),
+    #[error("not an init: {0}")]
+    NotInit(#[source] NatNegError),
     /// No NUL anywhere after the local address.
+    #[error("no NUL terminating the title name")]
     Unterminated,
     /// The name is the empty string.
+    #[error("empty title name")]
     EmptyName,
     /// Longer than the 63 bytes this accepts.
+    #[error("title name is {0} bytes")]
     NameTooLong(usize),
     /// A NUL-terminated name followed by further bytes.
+    #[error("{0} bytes after the title name's NUL")]
     TrailingBytes(usize),
     /// The name is not UTF-8.
+    #[error("title name is not UTF-8")]
     NotUtf8,
     /// A character outside [`is_routing_name_byte`], which this refuses.
+    #[error("title name contains {0:?}, which a routing name may not contain")]
     DisallowedCharacter(char),
-}
-
-impl std::fmt::Display for NamedInitRefusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort(length) => {
-                write!(formatter, "{length} bytes is too short for a named init")
-            }
-            Self::NotInit(error) => write!(formatter, "not an init: {error}"),
-            Self::Unterminated => formatter.write_str("no NUL terminating the title name"),
-            Self::EmptyName => formatter.write_str("empty title name"),
-            Self::NameTooLong(length) => write!(formatter, "title name is {length} bytes"),
-            Self::TrailingBytes(count) => {
-                write!(formatter, "{count} bytes after the title name's NUL")
-            }
-            Self::NotUtf8 => formatter.write_str("title name is not UTF-8"),
-            Self::DisallowedCharacter(character) => write!(
-                formatter,
-                "title name contains {character:?}, which a routing name may not contain"
-            ),
-        }
-    }
 }
 
 /// INIT routing metadata: the negotiation fields plus the title name the peer

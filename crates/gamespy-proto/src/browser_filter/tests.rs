@@ -288,6 +288,49 @@ fn quoted_string_equality_matches_exact_values_and_fails_closed() {
 }
 
 #[test]
+fn ordered_comparisons_accept_quoted_numeric_literals_used_by_mcla() {
+    let filter = Filter::parse(
+        "k0=2 and k1=1 and k3<k4 and (k8=0 or k9=0) and s0='0' and s6='1' \
+         and s0='0' and s7='11111' and s1='0' and s11='104' and s22<='0' \
+         and s21<='0' and s20<='1' and s19<='1' and s18<='1' and s17<='1' \
+         and s16<='1' and s15<='1'",
+    )
+    .unwrap();
+    let keys: Vec<(String, String)> = [
+        ("k0", "2"),
+        ("k1", "1"),
+        ("k3", "1"),
+        ("k4", "2"),
+        ("k8", "0"),
+        ("s0", "0"),
+        ("s6", "1"),
+        ("s7", "11111"),
+        ("s1", "0"),
+        ("s11", "104"),
+        ("s22", "0"),
+        ("s21", "0"),
+        ("s20", "1"),
+        ("s19", "1"),
+        ("s18", "1"),
+        ("s17", "1"),
+        ("s16", "1"),
+        ("s15", "1"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
+    assert!(filter.matches(&keys));
+    for (field, value) in [("s22", "1"), ("s20", "2"), ("k3", "5")] {
+        let mut changed = keys.clone();
+        changed.iter_mut().find(|(key, _)| key == field).unwrap().1 = value.into();
+        assert!(!filter.matches(&changed), "{field}={value}");
+    }
+    for invalid in ["s22 <= 'many'", "s22 > '0x1'", "s22 >= ''"] {
+        assert!(Filter::parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn typed_baseline_lookup_matches_numeric_boolean_string_and_like_predicates() {
     let mut baseline = BaselineKeys::default();
     baseline.set("hostname", "O'Brien Arena");

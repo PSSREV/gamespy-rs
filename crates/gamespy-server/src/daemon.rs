@@ -1657,45 +1657,89 @@ struct HttpRoute {
     motd_default_ok: bool,
 }
 
-struct MotdSelector<'a> {
-    game_name: Option<&'a str>,
+fn deserialize_motd_game_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if !crate::state::is_valid_game_name(&value) {
+        return Err(serde::de::Error::custom("invalid motd gamename"));
+    }
+    Ok(Some(value))
+}
+
+fn deserialize_motd_product_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(serde::de::Error::custom("invalid motd productid"));
+    }
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid motd productid"))
+}
+
+#[derive(Default, Deserialize)]
+struct MotdSelector {
+    #[serde(
+        default,
+        rename = "gamename",
+        deserialize_with = "deserialize_motd_game_name"
+    )]
+    game_name: Option<String>,
+    #[serde(
+        default,
+        rename = "productid",
+        deserialize_with = "deserialize_motd_product_id"
+    )]
     product_id: Option<i64>,
 }
 
-fn parse_motd_query(target: &str) -> rootcause::Result<MotdSelector<'_>> {
-    let mut selector = MotdSelector {
-        game_name: None,
-        product_id: None,
-    };
-    let Some((_, query)) = target.split_once('?') else {
-        return Ok(selector);
-    };
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("gamename") {
-            if !crate::state::is_valid_game_name(value) {
-                bail!("invalid motd gamename");
-            }
-            if selector.game_name.replace(value).is_some() {
-                bail!("duplicate motd gamename");
-            }
-        } else if name.eq_ignore_ascii_case("productid") {
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                bail!("invalid motd productid");
-            }
-            let product_id = value
-                .parse::<i64>()
-                .ok()
-                .filter(|&id| id > 0)
-                .ok_or_else(|| report!("invalid motd productid"))?;
-            if selector.product_id.replace(product_id).is_some() {
-                bail!("duplicate motd productid");
-            }
+#[derive(Debug)]
+struct MotdQueryError(&'static str);
+
+impl std::fmt::Display for MotdQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for MotdQueryError {}
+
+impl serde::de::Error for MotdQueryError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        match msg.to_string().as_str() {
+            "invalid motd gamename" => Self("invalid motd gamename"),
+            "invalid motd productid" => Self("invalid motd productid"),
+            _ => Self("invalid motd query"),
         }
     }
-    Ok(selector)
+
+    fn duplicate_field(field: &'static str) -> Self {
+        match field {
+            "gamename" => Self("duplicate motd gamename"),
+            "productid" => Self("duplicate motd productid"),
+            _ => Self("invalid motd query"),
+        }
+    }
+}
+
+fn parse_motd_query(target: &str) -> rootcause::Result<MotdSelector> {
+    let Some((_, query)) = target.split_once('?') else {
+        return Ok(MotdSelector::default());
+    };
+    let pairs: Vec<(String, String)> =
+        serde_urlencoded::from_str(query).map_err(|_| report!("invalid motd query"))?;
+    let normalized = pairs.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v));
+    MotdSelector::deserialize(serde::de::value::MapDeserializer::<_, MotdQueryError>::new(
+        normalized,
+    ))
+    .map_err(|err| report!("{}", err.0))
 }
 
 fn route_motd(
@@ -1710,6 +1754,7 @@ fn route_motd(
     let title = if let Some(title) = claimed {
         if selector
             .game_name
+            .as_deref()
             .is_some_and(|name| !title.config.game_name.eq_ignore_ascii_case(name))
         {
             return Err(title_report(&title, "motd gamename conflicts with host"));
@@ -1721,7 +1766,7 @@ fn route_motd(
             return Err(title_report(&title, "motd productid conflicts with host"));
         }
         title
-    } else if let Some(name) = selector.game_name {
+    } else if let Some(name) = selector.game_name.as_deref() {
         let title = registry
             .by_game_name(name)
             .ok_or_else(|| report!("unknown motd title"))?;
@@ -2402,5 +2447,31 @@ mod tests {
             format!("{base}[stock_client_gp_login]\ntitle_ids = [\"bltd-ps3-npub30224\"]\n");
         std::fs::write(&path, &invalid).unwrap();
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn parse_motd_query_preserves_redacted_error_categories() {
+        for (target, expected) in [
+            ("/motd/motd.asp?gamename=", "invalid motd gamename"),
+            (
+                "/motd/motd.asp?gamename=alpha&GAMENAME=beta",
+                "duplicate motd gamename",
+            ),
+            ("/motd/motd.asp?productid=0", "invalid motd productid"),
+            (
+                "/motd/motd.asp?productid=1&PRODUCTID=2",
+                "duplicate motd productid",
+            ),
+        ] {
+            let Err(err) = parse_motd_query(target) else {
+                panic!("expected error for {target}");
+            };
+            let flat = crate::report::flatten(&err).to_string();
+            assert!(
+                flat.contains(expected),
+                "{target}: expected {expected:?}, got {flat:?}"
+            );
+            assert!(!flat.contains("alpha") && !flat.contains("beta"), "{flat}");
+        }
     }
 }

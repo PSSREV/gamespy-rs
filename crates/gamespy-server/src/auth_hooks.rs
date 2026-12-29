@@ -10,10 +10,78 @@ use crate::state::TitleConfig;
 use gamespy_proto::authservice::{AuthDialect, RemoteAuthRequest};
 use gamespy_runtime::auth;
 use rootcause::prelude::*;
-use std::{collections::HashSet, path::Path, sync::Arc};
+use serde::Deserialize;
+use std::{collections::HashSet, io::Read as _, path::Path, sync::Arc};
 
 /// Matches `credentials::MAX_REMOTE_AUTH_GAMES`.
 pub(crate) const MAX_TITLE_IDS: usize = 256;
+
+/// Shared single-table or array-of-tables TOML rule list for opt-in hook configs.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum OneOrMany<T> {
+    Single(T),
+    Multiple(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    pub(crate) fn rules(&self) -> &[T] {
+        match self {
+            Self::Single(rule) => std::slice::from_ref(rule),
+            Self::Multiple(rules) => rules.as_slice(),
+        }
+    }
+
+    pub(crate) fn rules_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Single(rule) => std::slice::from_mut(rule),
+            Self::Multiple(rules) => rules.as_mut_slice(),
+        }
+    }
+}
+
+/// Validate a non-empty list of hook rules with disjoint `title_ids` (up to [`MAX_TITLE_IDS`]).
+pub(crate) fn validate_rule_set<T>(
+    rules: &[T],
+    invalid_message: &'static str,
+    mut validate_rule: impl FnMut(&T) -> rootcause::Result<&[String]>,
+) -> rootcause::Result<()> {
+    if rules.is_empty() {
+        bail!("{invalid_message}");
+    }
+    let mut seen = HashSet::new();
+    for rule in rules {
+        let title_ids = validate_rule(rule)?;
+        validate_title_ids(title_ids, invalid_message)?;
+        for title_id in title_ids {
+            if !seen.insert(title_id.as_str()) || seen.len() > MAX_TITLE_IDS {
+                bail!("{invalid_message}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read an opaque, non-empty response fixture bounded to `max_bytes`.
+pub(crate) fn load_bounded_response_file(
+    path: &Path,
+    max_bytes: usize,
+    read_message: &'static str,
+    size_message: &'static str,
+) -> rootcause::Result<Arc<[u8]>> {
+    let read_err = |source: std::io::Error| {
+        report!("{read_message}").attach(format!("kind={:?}", source.kind()))
+    };
+    let file = std::fs::File::open(path).map_err(read_err)?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        bail!("{size_message}");
+    }
+    Ok(Arc::from(bytes))
+}
 
 /// Returns whether `title_id` matches `TitleConfig`'s registration grammar.
 pub(crate) fn is_valid_title_id(title_id: &str) -> bool {

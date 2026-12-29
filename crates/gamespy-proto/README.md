@@ -4,8 +4,8 @@ Pure-Rust GameSpy wire codecs for embedded game servers and service runtimes.
 
 ## Features
 
-- **Default (no optional dependencies)**: Availability, QR2, Server Browsing (request parsing, filter evaluation, stream cipher, response framing), GP presence, NAT Negotiation (v3 and v4), SAKE file URL queries, and strict HTTP/1.1 framing.
-- **`soap`**: Enables XML/SOAP and DIME codecs via `roxmltree` for AuthService (strict request parsing and certificate transcripts), SAKE storage reads/writes, and Competition SOAP/DIME reports.
+- **Default**: Availability, QR2, Server Browsing (request parsing, filter evaluation, stream cipher, response framing), GP presence, NAT Negotiation (v3/v4), SAKE file download/upload queries and binary framing, and strict HTTP/1.1 framing.
+- **`soap`**: Enables XML/SOAP and DIME codecs for AuthService (`Standard` and `WithGameId` dialects, strict XML parsing, certificate transcripts), SAKE storage reads/writes/deletes/ratings and SQL-subset filter/sort evaluation, and Competition SOAP/DIME reports.
 
 ## Documentation & License
 

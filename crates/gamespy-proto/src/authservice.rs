@@ -1,6 +1,8 @@
 //! Authservice.
 
 use crate::http;
+use crate::xml::serialize_with_root;
+use serde::Serialize;
 
 mod certificate;
 pub use certificate::{
@@ -68,15 +70,23 @@ pub struct CertLoginResponse {
     pub partner_challenge: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
+    #[error("unknown AuthService method")]
     UnknownMethod,
+    #[error("invalid AuthService integer field `{0}`")]
     InvalidInteger(&'static str),
+    #[error("AuthService field `{0}` exceeds maximum length")]
     FieldTooLong(&'static str),
+    #[error("AuthService request exceeds maximum size")]
     TooLarge,
+    #[error("malformed AuthService XML")]
     MalformedXml,
+    #[error("invalid AuthService SOAP envelope")]
     InvalidEnvelope,
+    #[error("invalid AuthService field `{0}`")]
     InvalidField(&'static str),
+    #[error("missing AuthService field `{0}`")]
     MissingField(&'static str),
 }
 
@@ -138,21 +148,72 @@ pub fn parse_request(xml: &str) -> Result<AuthRequest, AuthError> {
     Err(AuthError::UnknownMethod)
 }
 
-fn result_envelope(root: &str, body: &str) -> String {
-    format!("{ENVELOPE_OPEN}<{root} xmlns=\"{SOAP_NAMESPACE}\">{body}</{root}>{ENVELOPE_CLOSE}")
+#[derive(Serialize)]
+struct CertLoginResultXml<'a> {
+    #[serde(rename = "@xmlns")]
+    xmlns: &'static str,
+    #[serde(rename = "responseCode")]
+    response_code: i64,
+    #[serde(rename = "authToken")]
+    auth_token: &'a str,
+    #[serde(rename = "partnerChallenge")]
+    partner_challenge: &'a str,
+}
+
+#[derive(Serialize)]
+struct ErrorResultXml {
+    #[serde(rename = "@xmlns")]
+    xmlns: &'static str,
+    #[serde(rename = "responseCode")]
+    response_code: i64,
+}
+
+#[derive(Serialize)]
+struct CertificateXml<'a> {
+    length: u32,
+    version: u32,
+    partnercode: u32,
+    namespaceid: u32,
+    userid: u32,
+    profileid: u32,
+    expiretime: u32,
+    profilenick: &'a str,
+    uniquenick: &'a str,
+    cdkeyhash: &'a str,
+    peerkeymodulus: &'a str,
+    peerkeyexponent: &'a str,
+    serverdata: &'a str,
+    signature: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RemoteAuthResultXml<'a> {
+    #[serde(rename = "@xmlns")]
+    xmlns: &'static str,
+    #[serde(rename = "responseCode")]
+    response_code: i64,
+    certificate: CertificateXml<'a>,
+    #[serde(rename = "peerkeyprivate")]
+    peer_key_private: &'a str,
+}
+
+fn wrap_envelope(root: &str, payload: &impl Serialize) -> String {
+    let body = serialize_with_root(root, payload);
+    format!("{ENVELOPE_OPEN}{body}{ENVELOPE_CLOSE}")
 }
 
 /// Build the cert-login success body for `dialect`.
 pub fn build_cert_login_response_for(dialect: AuthDialect, response: &CertLoginResponse) -> String {
-    result_envelope(
+    wrap_envelope(
         dialect.result_root_name(AuthMethodKind::CertLogin),
-        &format!(
-            "<responseCode>0</responseCode>\
-             <authToken>{}</authToken>\
-             <partnerChallenge>{}</partnerChallenge>",
-            http::escape_xml_cow(&response.auth_token),
-            http::escape_xml_cow(&response.partner_challenge),
-        ),
+        &CertLoginResultXml {
+            xmlns: SOAP_NAMESPACE,
+            response_code: response_code::SUCCESS,
+            auth_token: &response.auth_token,
+            partner_challenge: &response.partner_challenge,
+        },
     )
 }
 
@@ -174,9 +235,12 @@ pub mod response_code {
 }
 
 fn build_error_for(dialect: AuthDialect, kind: AuthMethodKind, code: i64) -> String {
-    result_envelope(
+    wrap_envelope(
         dialect.result_root_name(kind),
-        &format!("<responseCode>{code}</responseCode>"),
+        &ErrorResultXml {
+            xmlns: SOAP_NAMESPACE,
+            response_code: code,
+        },
     )
 }
 
@@ -252,58 +316,40 @@ pub fn build_remote_auth_response_for(
     certificate: &LoginCertificate,
     peer_key_private: &str,
 ) -> String {
-    use std::fmt::Write as _;
-
-    let root = dialect.result_root_name(AuthMethodKind::RemoteAuth);
-    let mut out = String::with_capacity(1024);
-    let _ = write!(
-        &mut out,
-        "{ENVELOPE_OPEN}<{root} xmlns=\"{SOAP_NAMESPACE}\">\
-         <responseCode>0</responseCode>\
-         <certificate>\
-         <length>{}</length>\
-         <version>{}</version>\
-         <partnercode>{}</partnercode>\
-         <namespaceid>{}</namespaceid>\
-         <userid>{}</userid>\
-         <profileid>{}</profileid>\
-         <expiretime>{}</expiretime>\
-         <profilenick>{}</profilenick>\
-         <uniquenick>{}</uniquenick>\
-         <cdkeyhash>{}</cdkeyhash>\
-         <peerkeymodulus>{}</peerkeymodulus>\
-         <peerkeyexponent>{}</peerkeyexponent>\
-         <serverdata>{}</serverdata>\
-         <signature>{}</signature>",
-        certificate.length,
-        certificate.version,
-        certificate.partner_code,
-        certificate.namespace_id,
-        certificate.user_id,
-        certificate.profile_id,
-        certificate.expire_time,
-        http::escape_xml_cow(&certificate.profile_nick),
-        http::escape_xml_cow(&certificate.unique_nick),
-        http::escape_xml_cow(&certificate.cdkey_hash),
-        http::escape_xml_cow(&certificate.peer_key_modulus),
-        http::escape_xml_cow(&certificate.peer_key_exponent),
-        http::escape_xml_cow(&certificate.server_data),
-        http::escape_xml_cow(&certificate.signature),
+    let extra_fields = dialect.certificate_extra_fields();
+    debug_assert!(
+        extra_fields.iter().all(|&(name, _)| name == "timestamp"),
+        "CertificateXml only serializes the `timestamp` extra field"
     );
-    for &(name, default) in dialect.certificate_extra_fields() {
-        let value = if name == "timestamp" {
-            certificate.timestamp.as_deref().unwrap_or(default)
-        } else {
-            default
-        };
-        let _ = write!(&mut out, "<{name}>{}</{name}>", http::escape_xml_cow(value));
-    }
-    let _ = write!(
-        &mut out,
-        "</certificate><peerkeyprivate>{}</peerkeyprivate></{root}>{ENVELOPE_CLOSE}",
-        http::escape_xml_cow(peer_key_private),
-    );
-    out
+    let timestamp = extra_fields
+        .iter()
+        .find(|&&(name, _)| name == "timestamp")
+        .map(|&(_, default)| certificate.timestamp.as_deref().unwrap_or(default));
+    wrap_envelope(
+        dialect.result_root_name(AuthMethodKind::RemoteAuth),
+        &RemoteAuthResultXml {
+            xmlns: SOAP_NAMESPACE,
+            response_code: response_code::SUCCESS,
+            certificate: CertificateXml {
+                length: certificate.length,
+                version: certificate.version,
+                partnercode: certificate.partner_code,
+                namespaceid: certificate.namespace_id,
+                userid: certificate.user_id,
+                profileid: certificate.profile_id,
+                expiretime: certificate.expire_time,
+                profilenick: &certificate.profile_nick,
+                uniquenick: &certificate.unique_nick,
+                cdkeyhash: &certificate.cdkey_hash,
+                peerkeymodulus: &certificate.peer_key_modulus,
+                peerkeyexponent: &certificate.peer_key_exponent,
+                serverdata: &certificate.server_data,
+                signature: &certificate.signature,
+                timestamp,
+            },
+            peer_key_private,
+        },
+    )
 }
 
 /// Serialize a `LoginRemoteAuth` success body for a client whose trust anchor

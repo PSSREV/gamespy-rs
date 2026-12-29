@@ -1,6 +1,10 @@
 //! Gp.
 
 use md5::compute as md5_digest;
+use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
+use serde::ser::{self, SerializeStruct};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt::Write as _;
 
 pub const CONNECTION_MANAGER_PORT: u16 = crate::ports::GP;
 pub const SEARCH_MANAGER_PORT: u16 = 29901;
@@ -39,15 +43,524 @@ pub fn md5_hex(input: &[u8]) -> String {
     format!("{:x}", md5_digest(input))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GpError {
+    #[error("GP message exceeds maximum length")]
     MessageTooLong,
+    #[error("GP message is not properly delimited")]
     NotDelimited,
+    #[error("GP message has an odd field count")]
     OddFieldCount,
+    #[error("unexpected GP command")]
     UnexpectedCommand,
+    #[error("missing required GP field `{0}`")]
     MissingField(&'static str),
+    #[error("GP field `{0}` exceeds maximum length")]
     FieldTooLong(&'static str),
+    #[error("invalid GP field `{0}`")]
     InvalidField(&'static str),
+}
+
+const KNOWN_GP_FIELDS: &[&str] = &[
+    "challenge",
+    "authtoken",
+    "response",
+    "partnerid",
+    "productid",
+    "namespaceid",
+    "sdkrevision",
+    "quiet",
+    "port",
+    "gamename",
+    "user",
+    "uniquenick",
+    "profileid",
+    "sesskey",
+    "id",
+    "publicmask",
+    "status",
+    "statstring",
+    "locstring",
+    "nick",
+    "lt",
+    "proof",
+];
+
+fn static_gp_field(name: &str) -> &'static str {
+    KNOWN_GP_FIELDS
+        .iter()
+        .copied()
+        .find(|&known| known == name)
+        .unwrap_or("field")
+}
+
+impl de::Error for GpError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        let text = msg.to_string();
+        if let Some(key) = text.strip_prefix("@missing:") {
+            Self::MissingField(static_gp_field(key))
+        } else if let Some(key) = text.strip_prefix("@too_long:") {
+            Self::FieldTooLong(static_gp_field(key))
+        } else if let Some(key) = text.strip_prefix("@invalid:") {
+            Self::InvalidField(static_gp_field(key))
+        } else {
+            Self::InvalidField("field")
+        }
+    }
+
+    fn missing_field(field: &'static str) -> Self {
+        Self::MissingField(field)
+    }
+
+    fn duplicate_field(field: &'static str) -> Self {
+        Self::InvalidField(field)
+    }
+}
+
+impl ser::Error for GpError {
+    fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+        Self::InvalidField("field")
+    }
+}
+
+fn encode_gp_error<E: de::Error>(err: GpError) -> E {
+    match err {
+        GpError::MissingField(key) => E::custom(format_args!("@missing:{key}")),
+        GpError::FieldTooLong(key) => E::custom(format_args!("@too_long:{key}")),
+        GpError::InvalidField(key) => E::custom(format_args!("@invalid:{key}")),
+        _ => E::custom("@invalid:field"),
+    }
+}
+
+/// Zero-copy `serde::Deserializer` over a validated GP `\cmd\val(\key\val)*\final\` frame.
+struct GpFrameDeserializer<'de> {
+    cmd_entry: Option<(&'static str, &'de str)>,
+    tokens: std::str::Split<'de, char>,
+}
+
+impl<'de> de::Deserializer<'de> for GpFrameDeserializer<'de> {
+    type Error = GpError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_map(GpMapAccess {
+            cmd_entry: self.cmd_entry,
+            tokens: self.tokens,
+            pending_value: None,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct GpMapAccess<'de> {
+    cmd_entry: Option<(&'static str, &'de str)>,
+    tokens: std::str::Split<'de, char>,
+    pending_value: Option<&'de str>,
+}
+
+impl<'de> MapAccess<'de> for GpMapAccess<'de> {
+    type Error = GpError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        if let Some((key, value)) = self.cmd_entry.take() {
+            self.pending_value = Some(value);
+            return seed
+                .deserialize(de::value::BorrowedStrDeserializer::<GpError>::new(key))
+                .map(Some);
+        }
+        let (Some(key), Some(val)) = (self.tokens.next(), self.tokens.next()) else {
+            return Ok(None);
+        };
+        self.pending_value = Some(val);
+        seed.deserialize(de::value::BorrowedStrDeserializer::<GpError>::new(key))
+            .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let value = self.pending_value.take().ok_or(GpError::OddFieldCount)?;
+        seed.deserialize(GpValueDeserializer(value))
+    }
+}
+
+struct GpValueDeserializer<'de>(&'de str);
+
+impl<'de> de::Deserializer<'de> for GpValueDeserializer<'de> {
+    type Error = GpError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier
+    }
+}
+
+fn from_gp_str<'de, T: Deserialize<'de>>(
+    message: &'de str,
+    expected_cmd: &str,
+    cmd_value_key: Option<&'static str>,
+) -> Result<T, GpError> {
+    let (command, command_value, tokens) = split_fields_with_value(message)?;
+    if command != expected_cmd {
+        return Err(GpError::UnexpectedCommand);
+    }
+    T::deserialize(GpFrameDeserializer {
+        cmd_entry: cmd_value_key.map(|key| (key, command_value)),
+        tokens,
+    })
+}
+
+/// Serialize a flat GP response struct as `\<cmd>\<cmd_value>(\<key>\<val>)*\final\`.
+fn to_gp_string<T: Serialize>(cmd: &str, cmd_value: &str, payload: &T) -> Result<String, GpError> {
+    let mut out = String::with_capacity(128);
+    out.push('\\');
+    out.push_str(cmd);
+    out.push('\\');
+    out.push_str(cmd_value);
+    payload.serialize(GpStructSerializer { out: &mut out })?;
+    out.push_str("\\final\\");
+    Ok(out)
+}
+
+macro_rules! unsupported_ser {
+    ($self:ident => $err:expr; $($method:ident ( $($arg:ty),* ) => $ret:ty;)*) => {
+        $(fn $method($self, $(_: $arg),*) -> Result<$ret, GpError> { Err($err) })*
+    };
+}
+
+struct GpStructSerializer<'a> {
+    out: &'a mut String,
+}
+
+impl<'a> Serializer for GpStructSerializer<'a> {
+    type Ok = ();
+    type Error = GpError;
+    type SerializeSeq = ser::Impossible<(), GpError>;
+    type SerializeTuple = ser::Impossible<(), GpError>;
+    type SerializeTupleStruct = ser::Impossible<(), GpError>;
+    type SerializeTupleVariant = ser::Impossible<(), GpError>;
+    type SerializeMap = ser::Impossible<(), GpError>;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = ser::Impossible<(), GpError>;
+
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Ok(self)
+    }
+    fn serialize_none(self) -> Result<(), GpError> {
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), GpError> {
+        v.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), GpError> {
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), GpError> {
+        Ok(())
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), GpError> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), GpError> {
+        Err(GpError::InvalidField("field"))
+    }
+    unsupported_ser! {
+        self => GpError::InvalidField("field");
+        serialize_bool(bool) => ();
+        serialize_i8(i8) => ();
+        serialize_i16(i16) => ();
+        serialize_i32(i32) => ();
+        serialize_i64(i64) => ();
+        serialize_u8(u8) => ();
+        serialize_u16(u16) => ();
+        serialize_u32(u32) => ();
+        serialize_u64(u64) => ();
+        serialize_f32(f32) => ();
+        serialize_f64(f64) => ();
+        serialize_char(char) => ();
+        serialize_str(&str) => ();
+        serialize_bytes(&[u8]) => ();
+        serialize_unit_variant(&'static str, u32, &'static str) => ();
+        serialize_seq(Option<usize>) => Self::SerializeSeq;
+        serialize_tuple(usize) => Self::SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) => Self::SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) => Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) => Self::SerializeMap;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) => Self::SerializeStructVariant;
+    }
+}
+
+impl SerializeStruct for GpStructSerializer<'_> {
+    type Ok = ();
+    type Error = GpError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(GpFieldValueSerializer { out: self.out, key })
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct GpFieldValueSerializer<'a> {
+    out: &'a mut String,
+    key: &'static str,
+}
+
+impl GpFieldValueSerializer<'_> {
+    fn write_key(&mut self) {
+        self.out.push('\\');
+        self.out.push_str(self.key);
+        self.out.push('\\');
+    }
+
+    fn write_display(mut self, value: impl std::fmt::Display) -> Result<(), GpError> {
+        self.write_key();
+        let _ = write!(self.out, "{value}");
+        Ok(())
+    }
+}
+
+macro_rules! display_ser {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(fn $method(self, v: $ty) -> Result<(), GpError> { self.write_display(v) })*
+    };
+}
+
+impl Serializer for GpFieldValueSerializer<'_> {
+    type Ok = ();
+    type Error = GpError;
+    type SerializeSeq = ser::Impossible<(), GpError>;
+    type SerializeTuple = ser::Impossible<(), GpError>;
+    type SerializeTupleStruct = ser::Impossible<(), GpError>;
+    type SerializeTupleVariant = ser::Impossible<(), GpError>;
+    type SerializeMap = ser::Impossible<(), GpError>;
+    type SerializeStruct = ser::Impossible<(), GpError>;
+    type SerializeStructVariant = ser::Impossible<(), GpError>;
+
+    fn serialize_none(self) -> Result<(), GpError> {
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), GpError> {
+        value.serialize(self)
+    }
+    fn serialize_unit(mut self) -> Result<(), GpError> {
+        self.write_key();
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), GpError> {
+        self.serialize_unit()
+    }
+    fn serialize_str(mut self, value: &str) -> Result<(), GpError> {
+        if value
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'\r' | b'\n' | 0))
+        {
+            return Err(GpError::InvalidField(self.key));
+        }
+        self.write_key();
+        self.out.push_str(value);
+        Ok(())
+    }
+    fn serialize_bool(self, v: bool) -> Result<(), GpError> {
+        self.write_display(u8::from(v))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        v: &'static str,
+    ) -> Result<(), GpError> {
+        self.serialize_str(v)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), GpError> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), GpError> {
+        Err(GpError::InvalidField(self.key))
+    }
+    fn serialize_char(mut self, v: char) -> Result<(), GpError> {
+        if matches!(v, '\\' | '\r' | '\n' | '\0') {
+            return Err(GpError::InvalidField(self.key));
+        }
+        self.write_key();
+        self.out.push(v);
+        Ok(())
+    }
+    display_ser!(
+        serialize_i8(i8),
+        serialize_i16(i16),
+        serialize_i32(i32),
+        serialize_i64(i64),
+        serialize_u8(u8),
+        serialize_u16(u16),
+        serialize_u32(u32),
+        serialize_u64(u64),
+    );
+    unsupported_ser! {
+        self => GpError::InvalidField(self.key);
+        serialize_f32(f32) => ();
+        serialize_f64(f64) => ();
+        serialize_bytes(&[u8]) => ();
+        serialize_seq(Option<usize>) => Self::SerializeSeq;
+        serialize_tuple(usize) => Self::SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) => Self::SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) => Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) => Self::SerializeMap;
+        serialize_struct(&'static str, usize) => Self::SerializeStruct;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) => Self::SerializeStructVariant;
+    }
+}
+
+fn de_safe_str<'de, D: Deserializer<'de>>(
+    d: D,
+    key: &'static str,
+    max: usize,
+) -> Result<&'de str, D::Error> {
+    let value = <&'de str>::deserialize(d)?;
+    check_text(value, key, max).map_err(encode_gp_error)?;
+    Ok(value)
+}
+
+fn de_user_challenge<'de, D: Deserializer<'de>>(d: D) -> Result<&'de str, D::Error> {
+    de_safe_str(d, "challenge", MAX_USER_CHALLENGE_BYTES)
+}
+
+fn de_auth_token<'de, D: Deserializer<'de>>(d: D) -> Result<&'de str, D::Error> {
+    de_safe_str(d, "authtoken", MAX_AUTH_TOKEN_BYTES)
+}
+
+fn de_opt_non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
+    Ok(non_empty(Some(<&'de str>::deserialize(d)?)))
+}
+
+fn de_opt_num<'de, D: Deserializer<'de>, T: std::str::FromStr>(
+    d: D,
+    key: &'static str,
+) -> Result<Option<T>, D::Error> {
+    let raw = <&'de str>::deserialize(d)?;
+    parse_optional_number(Some(raw), key).map_err(encode_gp_error)
+}
+
+fn de_partner_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    de_opt_num(d, "partnerid")
+}
+fn de_product_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    de_opt_num(d, "productid")
+}
+fn de_namespace_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    de_opt_num(d, "namespaceid")
+}
+fn de_sdk_revision<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    de_opt_num(d, "sdkrevision")
+}
+fn de_quiet<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    de_opt_num(d, "quiet")
+}
+fn de_port<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    de_opt_num(d, "port")
+}
+
+fn de_nonzero_id<'de, D: Deserializer<'de>>(d: D, key: &'static str) -> Result<u32, D::Error> {
+    let raw = <&'de str>::deserialize(d)?;
+    parse_nonzero_id(Some(raw), key).map_err(encode_gp_error)
+}
+
+fn de_profile_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_nonzero_id(d, "profileid")
+}
+fn de_sesskey<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_nonzero_id(d, "sesskey")
+}
+fn de_operation_id<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_nonzero_id(d, "id")
+}
+
+fn de_status_code<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    let raw = <&'de str>::deserialize(d)?;
+    if raw.is_empty() || raw.starts_with('+') {
+        return Err(encode_gp_error(GpError::InvalidField("status")));
+    }
+    raw.parse::<i32>()
+        .map_err(|_| encode_gp_error(GpError::InvalidField("status")))
+}
+
+fn de_opt_status_sesskey<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let raw = <&'de str>::deserialize(d)?;
+    if raw.is_empty() {
+        return Err(encode_gp_error(GpError::InvalidField("sesskey")));
+    }
+    parse_nonzero_id(Some(raw), "sesskey")
+        .map(Some)
+        .map_err(encode_gp_error)
+}
+
+fn de_opt_bounded_status<'de, D: Deserializer<'de>>(
+    d: D,
+    key: &'static str,
+) -> Result<Option<&'de str>, D::Error> {
+    let value = <&'de str>::deserialize(d)?;
+    if value.len() > MAX_STATUS_STRING_BYTES {
+        return Err(encode_gp_error(GpError::FieldTooLong(key)));
+    }
+    Ok(Some(value))
+}
+
+fn de_statstring<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
+    de_opt_bounded_status(d, "statstring")
+}
+fn de_locstring<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
+    de_opt_bounded_status(d, "locstring")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +577,34 @@ pub struct LoginRequest<'a> {
     pub game_name: Option<&'a str>,
     pub user: Option<&'a str>,
     pub unique_nick: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct WireLoginRequest<'a> {
+    #[serde(rename = "challenge", deserialize_with = "de_user_challenge")]
+    user_challenge: &'a str,
+    #[serde(rename = "authtoken", deserialize_with = "de_auth_token")]
+    auth_token: &'a str,
+    #[serde(default, rename = "response", deserialize_with = "de_opt_non_empty")]
+    client_response: Option<&'a str>,
+    #[serde(default, rename = "partnerid", deserialize_with = "de_partner_id")]
+    partner_id: Option<i32>,
+    #[serde(default, rename = "productid", deserialize_with = "de_product_id")]
+    product_id: Option<i32>,
+    #[serde(default, rename = "namespaceid", deserialize_with = "de_namespace_id")]
+    namespace_id: Option<i32>,
+    #[serde(default, rename = "sdkrevision", deserialize_with = "de_sdk_revision")]
+    sdk_revision: Option<i32>,
+    #[serde(default, deserialize_with = "de_quiet")]
+    quiet: Option<i32>,
+    #[serde(default, deserialize_with = "de_port")]
+    port: Option<u16>,
+    #[serde(default, rename = "gamename", deserialize_with = "de_opt_non_empty")]
+    game_name: Option<&'a str>,
+    #[serde(default, deserialize_with = "de_opt_non_empty")]
+    user: Option<&'a str>,
+    #[serde(default, rename = "uniquenick", deserialize_with = "de_opt_non_empty")]
+    unique_nick: Option<&'a str>,
 }
 
 impl std::fmt::Debug for LoginRequest<'_> {
@@ -88,86 +629,24 @@ impl std::fmt::Debug for LoginRequest<'_> {
     }
 }
 
-fn extract_fields_with_value<'a, const N: usize>(
-    message: &'a str,
-    expected_cmd: &str,
-    keys: [&'static str; N],
-) -> Result<(&'a str, [Option<&'a str>; N]), GpError> {
-    let (command, command_value, mut tokens) = split_fields_with_value(message)?;
-    if command != expected_cmd {
-        return Err(GpError::UnexpectedCommand);
-    }
-    let mut slots = [None; N];
-    while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
-        if let Some(index) = keys.iter().position(|&known| known == key)
-            && slots[index].replace(val).is_some()
-        {
-            return Err(GpError::InvalidField(keys[index]));
-        }
-    }
-    Ok((command_value, slots))
-}
-
-fn extract_fields<'a, const N: usize>(
-    message: &'a str,
-    expected_cmd: &str,
-    keys: [&'static str; N],
-) -> Result<[Option<&'a str>; N], GpError> {
-    extract_fields_with_value(message, expected_cmd, keys).map(|(_, slots)| slots)
-}
-
 /// Parse the pre-authenticated `\login\...\final\` message. Unknown fields are
 /// ignored because the shipped client adds platform-specific ones; known
 /// fields are length- and syntax-checked.
 pub fn parse_login(message: &str) -> Result<LoginRequest<'_>, GpError> {
-    let [
-        user_challenge,
-        auth_token,
-        client_response,
-        partner_id,
-        product_id,
-        namespace_id,
-        sdk_revision,
-        quiet,
-        port,
-        game_name,
-        user,
-        unique_nick,
-    ] = extract_fields(
-        message,
-        "login",
-        [
-            "challenge",
-            "authtoken",
-            "response",
-            "partnerid",
-            "productid",
-            "namespaceid",
-            "sdkrevision",
-            "quiet",
-            "port",
-            "gamename",
-            "user",
-            "uniquenick",
-        ],
-    )?;
-
-    let user_challenge = required_safe_str(user_challenge, "challenge", MAX_USER_CHALLENGE_BYTES)?;
-    let auth_token = required_safe_str(auth_token, "authtoken", MAX_AUTH_TOKEN_BYTES)?;
-
+    let wire: WireLoginRequest<'_> = from_gp_str(message, "login", None)?;
     Ok(LoginRequest {
-        user_challenge,
-        auth_token,
-        client_response: non_empty(client_response),
-        partner_id: parse_optional_number(partner_id, "partnerid")?,
-        product_id: parse_optional_number(product_id, "productid")?,
-        namespace_id: parse_optional_number(namespace_id, "namespaceid")?,
-        sdk_revision: parse_optional_number(sdk_revision, "sdkrevision")?,
-        quiet: parse_optional_number(quiet, "quiet")?,
-        port: parse_optional_number(port, "port")?,
-        game_name: non_empty(game_name),
-        user: non_empty(user),
-        unique_nick: non_empty(unique_nick),
+        user_challenge: wire.user_challenge,
+        auth_token: wire.auth_token,
+        client_response: wire.client_response,
+        partner_id: wire.partner_id,
+        product_id: wire.product_id,
+        namespace_id: wire.namespace_id,
+        sdk_revision: wire.sdk_revision,
+        quiet: wire.quiet,
+        port: wire.port,
+        game_name: wire.game_name,
+        user: wire.user,
+        unique_nick: wire.unique_nick,
     })
 }
 
@@ -184,6 +663,16 @@ pub struct GetProfileRequest {
     pub operation_id: u32,
 }
 
+#[derive(Deserialize)]
+struct WireGetProfileRequest {
+    #[serde(rename = "profileid", deserialize_with = "de_profile_id")]
+    profile_id: u32,
+    #[serde(rename = "sesskey", deserialize_with = "de_sesskey")]
+    session_key: u32,
+    #[serde(rename = "id", deserialize_with = "de_operation_id")]
+    operation_id: u32,
+}
+
 fn parse_nonzero_id(found: Option<&str>, name: &'static str) -> Result<u32, GpError> {
     let raw = required_str(found, name, 10)?;
     crate::wire::parse_ascii_digits::<u32>(raw)
@@ -194,12 +683,11 @@ fn parse_nonzero_id(found: Option<&str>, name: &'static str) -> Result<u32, GpEr
 /// The game's stats callback queues this lookup for row display names.
 /// Native request: 0x00ac1158..0x00ac11f8; response parser: 0x00ac0280.
 pub fn parse_get_profile(message: &str) -> Result<GetProfileRequest, GpError> {
-    let [profile_id, session_key, operation_id] =
-        extract_fields(message, "getprofile", ["profileid", "sesskey", "id"])?;
+    let wire: WireGetProfileRequest = from_gp_str(message, "getprofile", None)?;
     Ok(GetProfileRequest {
-        profile_id: parse_nonzero_id(profile_id, "profileid")?,
-        session_key: parse_nonzero_id(session_key, "sesskey")?,
-        operation_id: parse_nonzero_id(operation_id, "id")?,
+        profile_id: wire.profile_id,
+        session_key: wire.session_key,
+        operation_id: wire.operation_id,
     })
 }
 
@@ -212,6 +700,59 @@ pub struct UpdateProfileRequest {
     pub partner_id: Option<i32>,
 }
 
+struct WireUpdateProfileRequest(UpdateProfileRequest);
+
+impl<'de> Deserialize<'de> for WireUpdateProfileRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UpdateProfileVisitor;
+        impl<'de> Visitor<'de> for UpdateProfileVisitor {
+            type Value = WireUpdateProfileRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("GP updatepro key/value map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut session_key: Option<&'de str> = None;
+                let mut public_mask: Option<i32> = None;
+                let mut partner_id: Option<&'de str> = None;
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    match key {
+                        "sesskey" => {
+                            let val = map.next_value::<&'de str>()?;
+                            if session_key.replace(val).is_some() {
+                                return Err(de::Error::duplicate_field("sesskey"));
+                            }
+                        }
+                        "partnerid" => {
+                            let val = map.next_value::<&'de str>()?;
+                            if partner_id.replace(val).is_some() {
+                                return Err(de::Error::duplicate_field("partnerid"));
+                            }
+                        }
+                        "publicmask" => {
+                            let val = map.next_value::<&'de str>()?;
+                            public_mask = parse_optional_number(Some(val), "publicmask")
+                                .map_err(encode_gp_error)?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(WireUpdateProfileRequest(UpdateProfileRequest {
+                    session_key: parse_nonzero_id(session_key, "sesskey")
+                        .map_err(encode_gp_error)?,
+                    public_mask,
+                    partner_id: parse_optional_number(partner_id, "partnerid")
+                        .map_err(encode_gp_error)?,
+                }))
+            }
+        }
+        deserializer.deserialize_map(UpdateProfileVisitor)
+    }
+}
+
 /// Parse `\updatepro\\sesskey\<n>[\publicmask\<m>][\partnerid\<p>]...\final\`.
 /// Unknown profile attribute keys are ignored after framing validation.
 ///
@@ -221,36 +762,7 @@ pub struct UpdateProfileRequest {
 /// last-value-wins while framing-added `\sesskey\` and `\partnerid\` remain
 /// single-occurrence.
 pub fn parse_update_profile(message: &str) -> Result<UpdateProfileRequest, GpError> {
-    let (command, mut tokens) = split_fields(message)?;
-    if command != "updatepro" {
-        return Err(GpError::UnexpectedCommand);
-    }
-    let mut session_key = None;
-    let mut public_mask = None;
-    let mut partner_id = None;
-    while let (Some(key), Some(val)) = (tokens.next(), tokens.next()) {
-        match key {
-            "sesskey" => {
-                if session_key.replace(val).is_some() {
-                    return Err(GpError::InvalidField("sesskey"));
-                }
-            }
-            "partnerid" => {
-                if partner_id.replace(val).is_some() {
-                    return Err(GpError::InvalidField("partnerid"));
-                }
-            }
-            "publicmask" => {
-                public_mask = parse_optional_number(Some(val), "publicmask")?;
-            }
-            _ => {}
-        }
-    }
-    Ok(UpdateProfileRequest {
-        session_key: parse_nonzero_id(session_key, "sesskey")?,
-        public_mask,
-        partner_id: parse_optional_number(partner_id, "partnerid")?,
-    })
+    from_gp_str::<WireUpdateProfileRequest>(message, "updatepro", None).map(|wire| wire.0)
 }
 
 /// Parsed `\status\` presence update (`gpSetStatus`). Fire-and-forget on the wire.
@@ -265,36 +777,30 @@ pub struct StatusUpdate<'a> {
     pub location_string: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct WireStatusUpdate<'a> {
+    #[serde(deserialize_with = "de_status_code")]
+    status: i32,
+    #[serde(
+        default,
+        rename = "sesskey",
+        deserialize_with = "de_opt_status_sesskey"
+    )]
+    session_key: Option<u32>,
+    #[serde(default, rename = "statstring", deserialize_with = "de_statstring")]
+    status_string: Option<&'a str>,
+    #[serde(default, rename = "locstring", deserialize_with = "de_locstring")]
+    location_string: Option<&'a str>,
+}
+
 /// Parse `\status\<code_i32>[\sesskey\<n>][\statstring\...][\locstring\...]\final\`.
 pub fn parse_status(message: &str) -> Result<StatusUpdate<'_>, GpError> {
-    let (status_raw, [session_key, status_string, location_string]) =
-        extract_fields_with_value(message, "status", ["sesskey", "statstring", "locstring"])?;
-    if status_raw.is_empty() || status_raw.starts_with('+') {
-        return Err(GpError::InvalidField("status"));
-    }
-    let status = status_raw
-        .parse::<i32>()
-        .map_err(|_| GpError::InvalidField("status"))?;
-    let session_key = match session_key {
-        Some("") => return Err(GpError::InvalidField("sesskey")),
-        Some(raw) => Some(parse_nonzero_id(Some(raw), "sesskey")?),
-        None => None,
-    };
-    if let Some(value) = status_string
-        && value.len() > MAX_STATUS_STRING_BYTES
-    {
-        return Err(GpError::FieldTooLong("statstring"));
-    }
-    if let Some(value) = location_string
-        && value.len() > MAX_STATUS_STRING_BYTES
-    {
-        return Err(GpError::FieldTooLong("locstring"));
-    }
+    let wire: WireStatusUpdate<'_> = from_gp_str(message, "status", Some("status"))?;
     Ok(StatusUpdate {
-        status,
-        session_key,
-        status_string,
-        location_string,
+        status: wire.status,
+        session_key: wire.session_key,
+        status_string: wire.status_string,
+        location_string: wire.location_string,
     })
 }
 
@@ -304,12 +810,27 @@ pub struct UpdateUserInfoRequest {
     pub session_key: u32,
 }
 
+#[derive(Deserialize)]
+struct WireUpdateUserInfoRequest {
+    #[serde(rename = "sesskey", deserialize_with = "de_sesskey")]
+    session_key: u32,
+}
+
 /// Parse `\updateui\\sesskey\<n>...\final\`.
 pub fn parse_update_ui(message: &str) -> Result<UpdateUserInfoRequest, GpError> {
-    let [session_key] = extract_fields(message, "updateui", ["sesskey"])?;
+    let wire: WireUpdateUserInfoRequest = from_gp_str(message, "updateui", None)?;
     Ok(UpdateUserInfoRequest {
-        session_key: parse_nonzero_id(session_key, "sesskey")?,
+        session_key: wire.session_key,
     })
+}
+
+#[derive(Serialize)]
+struct ProfileInfoWire<'a> {
+    profileid: u32,
+    nick: &'a str,
+    uniquenick: &'a str,
+    sig: &'static str,
+    id: u32,
 }
 
 /// `sig` must be present but may be empty: 0x00ac0a90..0x00ac0ba4 only
@@ -329,9 +850,17 @@ pub fn profile_info_response(
     if nick.len() > MAX_NICK_BYTES.min(MAX_UNIQUE_NICK_BYTES) || !is_safe_value(nick) {
         return Err(GpError::InvalidField("nick"));
     }
-    Ok(format!(
-        "\\pi\\\\profileid\\{profile_id}\\nick\\{nick}\\uniquenick\\{nick}\\sig\\\\id\\{operation_id}\\final\\"
-    ))
+    to_gp_string(
+        "pi",
+        "",
+        &ProfileInfoWire {
+            profileid: profile_id,
+            nick,
+            uniquenick: nick,
+            sig: "",
+            id: operation_id,
+        },
+    )
 }
 
 /// A failed profile lookup, scoped to the operation that asked.
@@ -344,12 +873,23 @@ pub fn profile_info_error(operation_id: u32, message: &str) -> String {
     error_with(256, false, message, Some(operation_id))
 }
 
+#[derive(Serialize)]
+struct ChallengeWire<'a> {
+    challenge: &'a str,
+    id: u32,
+}
+
 /// Server challenge message. The connect operation is always id 1 in the SDK.
 pub fn challenge_message(server_challenge: &str) -> Result<String, GpError> {
     check_text(server_challenge, "challenge", MAX_SERVER_CHALLENGE_BYTES)?;
-    Ok(format!(
-        "\\lc\\1\\challenge\\{server_challenge}\\id\\1\\final\\"
-    ))
+    to_gp_string(
+        "lc",
+        "1",
+        &ChallengeWire {
+            challenge: server_challenge,
+            id: 1,
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +910,17 @@ pub struct LoginSuccess<'a> {
     /// *write* is the one operation that needs it.
     pub login_ticket: &'a str,
     pub proof: &'a str,
+}
+
+#[derive(Serialize)]
+struct LoginResponseWire<'a> {
+    sesskey: u32,
+    userid: u32,
+    profileid: u32,
+    uniquenick: &'a str,
+    lt: Option<&'a str>,
+    proof: &'a str,
+    id: u32,
 }
 
 /// `\lc\2` success message, read by `gpiProcessConnect` in state `GPI_LOGIN`.
@@ -399,15 +950,19 @@ pub fn login_response(success: &LoginSuccess<'_>) -> Result<String, GpError> {
     // The ticket sits between the nickname and the proof, which is where
     // the SDK's own login response carries it. The client searches by key
     // rather than by position, so the order is convention, not contract.
-    let (lt_key, lt_val) = if success.login_ticket.is_empty() {
-        ("", "")
-    } else {
-        ("\\lt\\", success.login_ticket)
-    };
-    Ok(format!(
-        "\\lc\\2\\sesskey\\{}\\userid\\{}\\profileid\\{}\\uniquenick\\{}{lt_key}{lt_val}\\proof\\{}\\id\\1\\final\\",
-        success.sess_key, success.user_id, success.profile_id, success.unique_nick, success.proof,
-    ))
+    to_gp_string(
+        "lc",
+        "2",
+        &LoginResponseWire {
+            sesskey: success.sess_key,
+            userid: success.user_id,
+            profileid: success.profile_id,
+            uniquenick: success.unique_nick,
+            lt: (!success.login_ticket.is_empty()).then_some(success.login_ticket),
+            proof: success.proof,
+            id: 1,
+        },
+    )
 }
 
 /// Error message shape read by `gpiCheckForError`:
@@ -432,6 +987,14 @@ pub fn error_message_non_fatal(code: u16, message: &str) -> String {
     error_with(code, false, message, None)
 }
 
+#[derive(Serialize)]
+struct ErrorWire<'a> {
+    err: u16,
+    fatal: Option<()>,
+    errmsg: &'a str,
+    id: Option<u32>,
+}
+
 fn error_with(code: u16, fatal: bool, message: &str, operation_id: Option<u32>) -> String {
     let mut sanitized = String::with_capacity(message.len().min(128));
     for character in message.chars() {
@@ -447,13 +1010,17 @@ fn error_with(code: u16, fatal: bool, message: &str, operation_id: Option<u32>) 
     if sanitized.eq_ignore_ascii_case("final") {
         sanitized.push('.');
     }
-    let fatal = if fatal { "\\fatal\\" } else { "" };
-    match operation_id {
-        Some(id) => {
-            format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{sanitized}\\id\\{id}\\final\\")
-        }
-        None => format!("\\error\\\\err\\{code}{fatal}\\errmsg\\{sanitized}\\final\\"),
-    }
+    to_gp_string(
+        "error",
+        "",
+        &ErrorWire {
+            err: code,
+            fatal: fatal.then_some(()),
+            errmsg: &sanitized,
+            id: operation_id,
+        },
+    )
+    .expect("in-memory GP error serialization cannot fail")
 }
 
 /// Keep-alive the client answers on its presence connection.
@@ -777,16 +1344,6 @@ fn parse_optional_number<T: std::str::FromStr>(
         Some(_) => Err(GpError::InvalidField(key)),
         None => Ok(None),
     }
-}
-
-fn required_safe_str<'a>(
-    found: Option<&'a str>,
-    key: &'static str,
-    max: usize,
-) -> Result<&'a str, GpError> {
-    let value = found.ok_or(GpError::MissingField(key))?;
-    check_text(value, key, max)?;
-    Ok(value)
 }
 
 fn check_text(value: &str, key: &'static str, max: usize) -> Result<(), GpError> {

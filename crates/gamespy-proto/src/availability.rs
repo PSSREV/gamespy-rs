@@ -9,11 +9,15 @@ pub const RESPONSE_MAGIC: [u8; 3] = [0xFE, 0xFD, 0x09];
 /// Smallest valid probe: type, four reserved bytes, one NUL.
 pub const MIN_PROBE_BYTES: usize = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AvailabilityError {
+    #[error("availability probe too short")]
     TooShort,
+    #[error("unexpected availability probe type")]
     WrongType,
+    #[error("availability probe missing NUL terminator")]
     MissingTerminator,
+    #[error("availability probe game name is not UTF-8")]
     InvalidName,
 }
 

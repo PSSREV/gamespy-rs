@@ -1,6 +1,8 @@
 //! Internal binary cursor and strict ASCII integer parsing helpers.
 
-/// Slice-advancing big/little-endian binary reader.
+use bytes::Buf;
+
+/// Slice-advancing big/little-endian binary reader backed by [`bytes::Buf`].
 pub(crate) struct ByteReader<'a> {
     remaining: &'a [u8],
 }
@@ -12,7 +14,7 @@ impl<'a> ByteReader<'a> {
 
     #[cfg(feature = "soap")]
     pub(crate) fn is_empty(&self) -> bool {
-        self.remaining.is_empty()
+        !self.remaining.has_remaining()
     }
 
     pub(crate) fn rest(&self) -> &'a [u8] {
@@ -26,28 +28,26 @@ impl<'a> ByteReader<'a> {
     }
 
     pub(crate) fn byte(&mut self) -> Option<u8> {
-        let (&first, tail) = self.remaining.split_first()?;
-        self.remaining = tail;
-        Some(first)
+        self.remaining.try_get_u8().ok()
     }
 
     pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (&chunk, tail) = self.remaining.split_first_chunk::<N>()?;
-        self.remaining = tail;
-        Some(chunk)
+        let mut out = [0u8; N];
+        self.remaining.try_copy_to_slice(&mut out).ok()?;
+        Some(out)
     }
 
     #[cfg(feature = "soap")]
     pub(crate) fn be_u16(&mut self) -> Option<u16> {
-        self.array::<2>().map(u16::from_be_bytes)
+        self.remaining.try_get_u16().ok()
     }
 
     pub(crate) fn be_u32(&mut self) -> Option<u32> {
-        self.array::<4>().map(u32::from_be_bytes)
+        self.remaining.try_get_u32().ok()
     }
 
     pub(crate) fn le_u32(&mut self) -> Option<u32> {
-        self.array::<4>().map(u32::from_le_bytes)
+        self.remaining.try_get_u32_le().ok()
     }
 }
 

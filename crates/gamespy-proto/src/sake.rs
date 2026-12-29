@@ -1,10 +1,14 @@
 //! Sake.
 
 use crate::http;
-use crate::xml::{SOAP_ENVELOPE_NS, is_container, only_element, scalar_text, single_child_ns};
-use std::fmt::Write as _;
+use crate::xml::{
+    SOAP_ENVELOPE_NS, is_container, only_element, scalar_text, serialize_with_root, single_child_ns,
+};
+use serde::Serialize;
 
+mod filter;
 mod query;
+pub use filter::*;
 pub use query::*;
 
 /// Status strings the client maps to its own result codes (`0x00accaf4`).
@@ -22,6 +26,14 @@ pub const RESULT_RECORD_LIMIT_REACHED: &str = "RecordLimitReached";
 pub const RESULT_FIELD_NOT_FOUND: &str = "FieldNotFound";
 pub const RESULT_FIELD_TYPE_INVALID: &str = "FieldTypeInvalid";
 pub const RESULT_DATABASE_UNAVAILABLE: &str = "DatabaseUnavailable";
+pub const RESULT_SERVICE_DISABLED: &str = "ServiceDisabled";
+pub const RESULT_LOGIN_TICKET_EXPIRED: &str = "LoginTicketExpired";
+pub const RESULT_ALREADY_RATED: &str = "AlreadyRated";
+pub const RESULT_NOT_RATEABLE: &str = "NotRateable";
+pub const RESULT_NOT_OWNED: &str = "NotOwned";
+pub const RESULT_FILTER_INVALID: &str = "FilterInvalid";
+pub const RESULT_SORT_INVALID: &str = "SortInvalid";
+pub const RESULT_TARGET_FILTER_INVALID: &str = "TargetFilterInvalid";
 
 /// The SOAP namespace every element in the answer carries.
 pub const NAMESPACE: &str = "http://gamespy.net/sake";
@@ -100,6 +112,8 @@ pub enum Value {
     Int(i32),
     /// `int64Value`: preserves the game's split 64-bit date values exactly.
     Int64(i64),
+    /// `floatValue`: IEEE-754 single-precision bit pattern (must be finite when serialized).
+    FloatBits(u32),
     /// `asciiStringValue`.
     Ascii(String),
     Unicode(String),
@@ -111,28 +125,83 @@ pub enum Value {
 }
 
 impl Value {
-    fn write_xml(&self, out: &mut String) {
-        let _ = match self {
-            Self::Int(n) => write!(out, "<intValue><value>{n}</value></intValue>"),
-            Self::Int64(n) => write!(out, "<int64Value><value>{n}</value></int64Value>"),
-            Self::Ascii(t) => write!(
-                out,
-                "<asciiStringValue><value>{}</value></asciiStringValue>",
-                http::escape_xml_cow(t)
-            ),
-            Self::Unicode(t) => write!(
-                out,
-                "<unicodeStringValue><value>{}</value></unicodeStringValue>",
-                http::escape_xml_cow(t)
-            ),
-            Self::Boolean(b) => write!(out, "<booleanValue><value>{b}</value></booleanValue>"),
-            Self::Binary(b64) => write!(
-                out,
-                "<binaryDataValue><value>{}</value></binaryDataValue>",
-                http::escape_xml_cow(b64)
-            ),
-        };
+    pub fn float(value: f32) -> Option<Self> {
+        value.is_finite().then(|| Self::FloatBits(value.to_bits()))
     }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        match self {
+            Self::FloatBits(bits) => {
+                let value = f32::from_bits(*bits);
+                value.is_finite().then_some(value)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_valid_wire_value(&self) -> bool {
+        match self {
+            Self::FloatBits(bits) => f32::from_bits(*bits).is_finite(),
+            _ => true,
+        }
+    }
+
+    fn to_xml(&self) -> TypedValueXml<'_> {
+        match self {
+            Self::Int(n) => TypedValueXml::Int(ValueField { value: *n }),
+            Self::Int64(n) => TypedValueXml::Int64(ValueField { value: *n }),
+            Self::FloatBits(bits) => TypedValueXml::Float(ValueField {
+                value: f32::from_bits(*bits),
+            }),
+            Self::Ascii(t) => TypedValueXml::Ascii(ValueField { value: t.as_str() }),
+            Self::Unicode(t) => TypedValueXml::Unicode(ValueField { value: t.as_str() }),
+            Self::Boolean(b) => TypedValueXml::Boolean(ValueField { value: *b }),
+            Self::Binary(b64) => TypedValueXml::Binary(ValueField {
+                value: b64.as_str(),
+            }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ValueField<T: Serialize> {
+    value: T,
+}
+
+#[derive(Serialize)]
+enum TypedValueXml<'a> {
+    #[serde(rename = "intValue")]
+    Int(ValueField<i32>),
+    #[serde(rename = "int64Value")]
+    Int64(ValueField<i64>),
+    #[serde(rename = "floatValue")]
+    Float(ValueField<f32>),
+    #[serde(rename = "asciiStringValue")]
+    Ascii(ValueField<&'a str>),
+    #[serde(rename = "unicodeStringValue")]
+    Unicode(ValueField<&'a str>),
+    #[serde(rename = "booleanValue")]
+    Boolean(ValueField<bool>),
+    #[serde(rename = "binaryDataValue")]
+    Binary(ValueField<&'a str>),
+}
+
+#[derive(Serialize)]
+struct RecordValueXml<'a> {
+    #[serde(rename = "$value")]
+    value: TypedValueXml<'a>,
+}
+
+#[derive(Serialize)]
+struct ArrayOfRecordValueXml<'a> {
+    #[serde(rename = "RecordValue")]
+    fields: Vec<RecordValueXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct ValuesXml<'a> {
+    #[serde(rename = "ArrayOfRecordValue")]
+    records: Vec<ArrayOfRecordValueXml<'a>>,
 }
 
 fn build_records_response(
@@ -140,23 +209,30 @@ fn build_records_response(
     field_count: usize,
     records: &[Vec<Value>],
 ) -> Option<String> {
-    if records.iter().any(|record| record.len() != field_count) {
+    if records.iter().any(|record| {
+        record.len() != field_count || record.iter().any(|value| !value.is_valid_wire_value())
+    }) {
         return None;
     }
 
-    let mut extra = String::from("<values>");
-    for record in records {
-        extra.push_str("<ArrayOfRecordValue>");
-        for value in record {
-            extra.push_str("<RecordValue>");
-            value.write_xml(&mut extra);
-            extra.push_str("</RecordValue>");
-        }
-        extra.push_str("</ArrayOfRecordValue>");
-    }
-    extra.push_str("</values>");
-
-    Some(result_envelope(operation, RESULT_SUCCESS, &extra))
+    let values = ValuesXml {
+        records: records
+            .iter()
+            .map(|record| ArrayOfRecordValueXml {
+                fields: record
+                    .iter()
+                    .map(|value| RecordValueXml {
+                        value: value.to_xml(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    Some(result_envelope(
+        operation,
+        RESULT_SUCCESS,
+        &serialize_with_root("values", &values),
+    ))
 }
 
 /// Build a `Success` answer carrying records.
@@ -180,6 +256,53 @@ pub fn build_my_records_status(status: &str) -> String {
     result_envelope("GetMyRecords", status, "")
 }
 
+/// Build a `Success` answer to `GetRandomRecords` carrying zero or more records.
+pub fn build_random_records_response(field_count: usize, records: &[Vec<Value>]) -> Option<String> {
+    build_records_response("GetRandomRecords", field_count, records)
+}
+
+/// Build an answer to `GetRandomRecords` carrying a status and no values.
+pub fn build_random_records_status(status: &str) -> String {
+    result_envelope("GetRandomRecords", status, "")
+}
+
+/// Build a `Success` answer to `DeleteRecord`.
+pub fn build_delete_response() -> String {
+    result_envelope("DeleteRecord", RESULT_SUCCESS, "")
+}
+
+/// Build a status answer to `DeleteRecord`.
+pub fn build_delete_status(status: &str) -> String {
+    result_envelope("DeleteRecord", status, "")
+}
+
+/// Build a `Success` answer to `RateRecord`.
+///
+/// The GameSpy SAKE client parses both `numRatings` (int) and `averageRating`
+/// (float) on `Success`, failing the whole parse if either is absent.
+pub fn build_rate_response(num_ratings: u32, average_rating: f32) -> Result<String, QueryError> {
+    if num_ratings > i32::MAX as u32 {
+        return Err(QueryError::InvalidField("numRatings"));
+    }
+    if !average_rating.is_finite() {
+        return Err(QueryError::InvalidField("averageRating"));
+    }
+    let extra = format!(
+        "{}{}",
+        serialize_with_root("numRatings", &num_ratings),
+        serialize_with_root("averageRating", &average_rating),
+    );
+    Ok(result_envelope("RateRecord", RESULT_SUCCESS, &extra))
+}
+
+/// Build a non-success answer to `RateRecord`.
+pub fn build_rate_status(status: &str) -> Result<String, QueryError> {
+    if status == RESULT_SUCCESS || status.is_empty() {
+        return Err(QueryError::InvalidField("status"));
+    }
+    Ok(result_envelope("RateRecord", status, ""))
+}
+
 /// Build an answer that carries a status other than `Success` and no values.
 ///
 /// This is the whole reply for [`RESULT_RECORD_NOT_FOUND`], which is what
@@ -191,14 +314,14 @@ pub fn build_search_status(status: &str) -> String {
 
 /// Build a SOAP response envelope carrying `<{operation}Result>{status}</{operation}Result>{extra}`.
 pub(super) fn result_envelope(operation: &str, status: &str, extra: &str) -> String {
-    let status = http::escape_xml_cow(status);
+    let result = serialize_with_root(&format!("{operation}Result"), &status);
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
          <soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" \
          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
          xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\
          <soap:Body><{operation}Response xmlns=\"{NAMESPACE}\">\
-         <{operation}Result>{status}</{operation}Result>{extra}\
+         {result}{extra}\
          </{operation}Response></soap:Body></soap:Envelope>"
     )
 }
@@ -240,6 +363,7 @@ impl WriteField {
         match self.encoding.as_str() {
             "byteValue" | "shortValue" | "intValue" => self.as_int().map(Value::Int),
             "int64Value" => self.text.trim().parse().ok().map(Value::Int64),
+            "floatValue" => self.text.trim().parse::<f32>().ok().and_then(Value::float),
             "booleanValue" => match self.text.trim() {
                 "true" => Some(Value::Boolean(true)),
                 "false" => Some(Value::Boolean(false)),
@@ -528,7 +652,7 @@ pub fn build_create_response(record_id: u32) -> String {
     result_envelope(
         WriteOperation::Create.element(),
         RESULT_SUCCESS,
-        &format!("<recordid>{record_id}</recordid>"),
+        &serialize_with_root("recordid", &record_id),
     )
 }
 
@@ -542,57 +666,16 @@ pub fn build_write_status(operation: WriteOperation, status: &str) -> String {
     result_envelope(operation.element(), status, "")
 }
 
-fn base64_sextet(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 fn compact_valid_base64(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if !byte.is_ascii() {
-            return None;
-        }
-        out.push(byte as char);
-    }
-    if out.is_empty() {
-        return Some(out);
-    }
-    let bytes = out.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    use base64::Engine as _;
+    if !input.is_ascii() {
         return None;
     }
-    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 {
-        return None;
-    }
-    let data = &bytes[..bytes.len() - pad];
-    if !data.iter().all(|&b| base64_sextet(b).is_some()) {
-        return None;
-    }
-    let trailing_mask = match pad {
-        1 => 0x03,
-        2 => 0x0f,
-        _ => 0,
-    };
-    if trailing_mask != 0
-        && data
-            .last()
-            .and_then(|&b| base64_sextet(b))
-            .is_none_or(|sextet| sextet & trailing_mask != 0)
-    {
-        return None;
-    }
-    Some(out)
+    let compacted: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&compacted)
+        .ok()?;
+    Some(compacted)
 }
 
 #[cfg(test)]

@@ -146,4 +146,26 @@ fn strict_with_game_id_requests_parse_default_and_prefixed_envelopes_and_require
         ),
         Err(AuthError::UnknownMethod)
     );
+    assert_eq!(
+        parse_request_strict(&default_cert.replace("<Value>AAECAwQ=</Value>", "")),
+        Err(AuthError::MissingField("Value"))
+    );
+    for bad_ticket in [
+        default_cert.replace("<Value>AAECAwQ=</Value>", "<Other>AAECAwQ=</Other>"),
+        default_cert.replace(
+            "<Value>AAECAwQ=</Value>",
+            "<Value>AAECAwQ=</Value><Value>AAECAwQ=</Value>",
+        ),
+        default_cert.replace(
+            "<Value>AAECAwQ=</Value>",
+            "<Value xmlns=\"urn:other\">AAECAwQ=</Value>",
+        ),
+        default_cert.replace("<Value>AAECAwQ=</Value>", "<Value>AAECAwQ=</Value><Extra/>"),
+    ] {
+        assert_eq!(
+            parse_request_strict(&bad_ticket),
+            Err(AuthError::InvalidField("npticket")),
+            "{bad_ticket}"
+        );
+    }
 }

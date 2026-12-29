@@ -4,7 +4,6 @@
 //! Observers and formatting helpers have no DNS endpoint. A callback's `service`
 //! argument is a diagnostic label, not a hostname; peer addresses are numeric.
 //! See the [crate endpoint table](crate) for service mappings.
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 
 pub trait Observer: Send + 'static {
@@ -26,11 +25,7 @@ pub struct Noop;
 impl Observer for Noop {}
 
 pub fn hex(data: &[u8]) -> String {
-    let mut text = String::with_capacity(data.len() * 2);
-    for byte in data {
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
+    base16ct::lower::encode_string(data)
 }
 
 /// ASCII rendering of a payload with every non-printable byte shown as `.`.

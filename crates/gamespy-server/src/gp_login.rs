@@ -9,11 +9,11 @@
 //! AuthService validation and unlisted titles unchanged.
 
 use crate::auth_hooks::{
-    AuthHook, AuthHookFactory, HookRegistration, MAX_TITLE_IDS, validate_title_ids,
+    AuthHook, AuthHookFactory, HookRegistration, OneOrMany, validate_rule_set,
 };
 use rootcause::prelude::*;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const INVALID: &str = "invalid stock_client_gp_login config";
 
@@ -27,29 +27,11 @@ pub(crate) struct RuleConfig {
     pub namespace_id: Option<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum Config {
-    Single(RuleConfig),
-    Multiple(Vec<RuleConfig>),
-}
+pub(crate) type Config = OneOrMany<RuleConfig>;
 
 impl Config {
-    pub(crate) fn rules(&self) -> &[RuleConfig] {
-        match self {
-            Self::Single(rule) => std::slice::from_ref(rule),
-            Self::Multiple(rules) => rules.as_slice(),
-        }
-    }
-
     pub(crate) fn validate(&self) -> rootcause::Result<()> {
-        let rules = self.rules();
-        if rules.is_empty() {
-            bail!("{INVALID}");
-        }
-        let mut seen = HashSet::new();
-        for rule in rules {
-            validate_title_ids(&rule.title_ids, INVALID)?;
+        validate_rule_set(self.rules(), INVALID, |rule| {
             if rule.partner_id.is_none() && rule.namespace_id.is_none() {
                 bail!("{INVALID}");
             }
@@ -58,13 +40,8 @@ impl Config {
                     bail!("{INVALID}");
                 }
             }
-            for title_id in &rule.title_ids {
-                if !seen.insert(title_id.as_str()) || seen.len() > MAX_TITLE_IDS {
-                    bail!("{INVALID}");
-                }
-            }
-        }
-        Ok(())
+            Ok(&rule.title_ids)
+        })
     }
 }
 

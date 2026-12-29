@@ -1,8 +1,11 @@
 //! Competition.
 
-use crate::http::escape_xml;
 use crate::wire::{ByteReader, parse_ascii_digits};
-use crate::xml::{decode_hex_fixed, is_container, scalar_text, single_child_ns, soap_envelope_op};
+use crate::xml::{
+    RawXmlElement, XmlDeError, decode_hex_fixed, deserialize_node, parse_scalar, scalar_text,
+    serialize_with_root, single_child_ns, soap_envelope_op,
+};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const PATH: &str = "/CompetitionService/CompetitionService.asmx";
 pub const ATLAS_PATH: &str = "/AtlasDataServices/GameConfig.asmx";
@@ -32,22 +35,37 @@ impl Operation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    #[error("competition request too large")]
     TooLarge,
+    #[error("unsupported competition content type")]
     UnsupportedContentType,
+    #[error("malformed competition XML")]
     MalformedXml,
+    #[error("unsupported competition operation")]
     UnsupportedOperation,
+    #[error("malformed DIME envelope")]
     MalformedDime,
+    #[error("chunked DIME records are not supported")]
     UnsupportedDimeChunk,
+    #[error("missing competition report attachment")]
     MissingReport,
+    #[error("invalid competition report header")]
     InvalidReportHeader,
+    #[error("invalid competition report checksum")]
     InvalidChecksum,
+    #[error("truncated competition binary payload")]
     Truncated,
+    #[error("invalid competition report section")]
     InvalidSection,
+    #[error("unknown competition report value type {0}")]
     UnknownValueType(u16),
+    #[error("invalid string in competition report")]
     InvalidString,
+    #[error("invalid competition GUID")]
     InvalidGuid,
+    #[error("invalid competition proof")]
     InvalidProof,
 }
 
@@ -157,6 +175,74 @@ pub fn parse_request<'a>(content_type: Option<&str>, body: &'a [u8]) -> Result<R
     parse_request_with_envelope(content_type, body).map(|(request, _)| request)
 }
 
+fn de_bounded_trimmed<'de, D, T, F>(deserializer: D, parse: F) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    F: FnOnce(&str) -> Result<T, &'static str>,
+{
+    parse_scalar(deserializer, |raw| {
+        if raw.len() > 4096 {
+            return Err("@string_too_long");
+        }
+        parse(raw.trim()).map(Some)
+    })
+}
+
+fn de_opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    de_bounded_trimmed(d, |s| Ok(s.to_owned()))
+}
+
+fn de_opt_parsed<'de, D: Deserializer<'de>, T: std::str::FromStr>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    de_bounded_trimmed(d, |s| s.parse().map_err(|_| "@malformed"))
+}
+
+fn de_opt_proof<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 16]>, D::Error> {
+    de_bounded_trimmed(d, |s| decode_hex_fixed::<16>(s).ok_or("@invalid_proof"))
+}
+
+fn de_opt_authoritative<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    de_bounded_trimmed(d, |s| match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("@malformed"),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireCompetitionRequest<'a> {
+    #[serde(
+        default,
+        rename = "proof",
+        alias = "Proof",
+        deserialize_with = "de_opt_proof"
+    )]
+    proof: Option<[u8; 16]>,
+    #[serde(
+        default,
+        rename = "gameid",
+        alias = "GameId",
+        deserialize_with = "de_opt_parsed"
+    )]
+    game_id: Option<i64>,
+    #[serde(default, rename = "platformid", deserialize_with = "de_opt_parsed")]
+    platform_id: Option<u32>,
+    #[serde(default, rename = "csid", deserialize_with = "de_opt_string")]
+    session_id: Option<String>,
+    #[serde(default, rename = "ccid", deserialize_with = "de_opt_string")]
+    connection_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_authoritative")]
+    authoritative: Option<bool>,
+    #[serde(default, rename = "HostProfileId", deserialize_with = "de_opt_parsed")]
+    target_profile_id: Option<u64>,
+    #[serde(default, rename = "HostPlatformId", deserialize_with = "de_opt_parsed")]
+    target_platform_id: Option<u64>,
+    #[serde(default, borrow)]
+    certificate: Option<RawXmlElement<'a>>,
+}
+
 /// Like [`parse_request`], also returning the decoded SOAP envelope XML slice
 /// (already unwrapped from DIME when `Content-Type` is `application/dime`) so
 /// downstream certificate verifiers do not need to parse DIME a second time.
@@ -181,86 +267,37 @@ pub fn parse_request_with_envelope<'a>(
     // Retain unqualified legacy fixtures, but never interpret a foreign
     // namespace or duplicate/aliased field as an absent optional value.
     let op_ns = op.tag_name().namespace();
-    if op_ns.is_some_and(|ns| ns != NAMESPACE) || !is_container(op) {
+    if op_ns.is_some_and(|ns| ns != NAMESPACE) {
         return Err(Error::MalformedXml);
     }
-    let mut certificate = None;
-    let mut texts: [Option<&str>; 8] = [None; 8];
-    for field in op.children().filter(|n| n.is_element()) {
-        if field.tag_name().namespace() != op_ns {
-            return Err(Error::MalformedXml);
-        }
-        let name = field.tag_name().name();
-        if name == "certificate" {
-            if certificate.replace(field).is_some() {
-                return Err(Error::MalformedXml);
-            }
-            continue;
-        }
-        let slot = match name {
-            "proof" | "Proof" => 0,
-            "gameid" | "GameId" => 1,
-            "platformid" => 2,
-            "csid" => 3,
-            "ccid" => 4,
-            "authoritative" => 5,
-            "HostProfileId" => 6,
-            "HostPlatformId" => 7,
-            _ => return Err(Error::MalformedXml),
-        };
-        let text = scalar_text(field)
-            .filter(|s| s.len() <= 4096)
-            .ok_or(Error::MalformedXml)?;
-        if texts[slot].replace(text.trim()).is_some() {
-            return Err(Error::MalformedXml);
-        }
-    }
+    let wire: WireCompetitionRequest<'a> =
+        deserialize_node(xml, op, op_ns).map_err(|err| match err {
+            XmlDeError::InvalidProof => Error::InvalidProof,
+            _ => Error::MalformedXml,
+        })?;
     if operation == Operation::SubmitReport && report.is_none() {
         return Err(Error::MissingReport);
     }
     if operation != Operation::SubmitReport && report.is_some() {
         return Err(Error::MalformedDime);
     }
-    let certificate_profile_id = certificate
+    let certificate_profile_id = single_child_ns(op, op_ns, "certificate")
         .and_then(|cert| single_child_ns(cert, cert.tag_name().namespace(), "profileid"))
         .and_then(scalar_text)
         .map(str::trim)
         .and_then(parse_ascii_digits);
-    let [
-        proof_raw,
-        game_id_raw,
-        platform_id_raw,
-        csid,
-        ccid,
-        authoritative_raw,
-        host_profile_id_raw,
-        host_platform_id_raw,
-    ] = texts;
-    let proof = proof_raw
-        .map(|v| decode_hex_fixed::<16>(v).ok_or(Error::InvalidProof))
-        .transpose()?;
-    fn parse_opt<T: std::str::FromStr>(raw: Option<&str>) -> Result<Option<T>, Error> {
-        raw.map(|v| v.parse().map_err(|_| Error::MalformedXml))
-            .transpose()
-    }
     let request = Request {
         operation,
-        game_id: parse_opt(game_id_raw)?,
-        platform_id: parse_opt(platform_id_raw)?,
-        target_profile_id: parse_opt(host_profile_id_raw)?,
-        target_platform_id: parse_opt(host_platform_id_raw)?,
-        session_id: csid.map(str::to_owned),
-        connection_id: ccid.map(str::to_owned),
-        authoritative: authoritative_raw
-            .map(|v| match v {
-                "0" => Ok(false),
-                "1" => Ok(true),
-                _ => Err(Error::MalformedXml),
-            })
-            .transpose()?,
+        game_id: wire.game_id,
+        platform_id: wire.platform_id,
+        target_profile_id: wire.target_profile_id,
+        target_platform_id: wire.target_platform_id,
+        session_id: wire.session_id,
+        connection_id: wire.connection_id,
+        authoritative: wire.authoritative,
         certificate_profile_id,
-        proof,
-        certificate_xml: certificate.map(|cert| &xml[cert.range()]),
+        proof: wire.proof,
+        certificate_xml: wire.certificate.map(|raw| raw.0),
         report,
     };
     Ok((request, xml))
@@ -305,39 +342,58 @@ fn extract_soap_and_report<'a>(
 /// In particular, its first three groups are not Windows GUID byte-swapped.
 pub fn parse_guid(value: &str) -> Result<[u8; 16], Error> {
     let bytes = value.as_bytes();
-    if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&at| bytes[at] != b'-') {
+    if bytes.len() != 36 || [8, 13, 18, 23].into_iter().any(|at| bytes[at] != b'-') {
         return Err(Error::InvalidGuid);
     }
-    let mut out = [0u8; 16];
-    let g0: [u8; 4] = decode_hex_fixed(&value[0..8]).ok_or(Error::InvalidGuid)?;
-    let g1: [u8; 2] = decode_hex_fixed(&value[9..13]).ok_or(Error::InvalidGuid)?;
-    let g2: [u8; 2] = decode_hex_fixed(&value[14..18]).ok_or(Error::InvalidGuid)?;
-    let g3: [u8; 2] = decode_hex_fixed(&value[19..23]).ok_or(Error::InvalidGuid)?;
-    let g4: [u8; 6] = decode_hex_fixed(&value[24..36]).ok_or(Error::InvalidGuid)?;
-    out[0..4].copy_from_slice(&g0);
-    out[4..6].copy_from_slice(&g1);
-    out[6..8].copy_from_slice(&g2);
-    out[8..10].copy_from_slice(&g3);
-    out[10..16].copy_from_slice(&g4);
-    Ok(out)
+    uuid::Uuid::parse_str(value)
+        .map(uuid::Uuid::into_bytes)
+        .map_err(|_| Error::InvalidGuid)
 }
 
 pub fn format_guid(value: &[u8; 16]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(36);
-    for (index, byte) in value.iter().enumerate() {
-        if [4, 6, 8, 10].contains(&index) {
-            text.push('-');
-        }
-        write!(&mut text, "{byte:02x}").unwrap();
-    }
-    text
+    uuid::Uuid::from_bytes(*value).hyphenated().to_string()
 }
 
-fn response(operation: Operation, fields: &str) -> String {
+#[derive(Serialize)]
+struct CreateResultXml<'a> {
+    result: u32,
+    csid: &'a str,
+    ccid: &'a str,
+}
+
+#[derive(Serialize)]
+struct IntentionResultXml<'a> {
+    result: u32,
+    ccid: &'a str,
+}
+
+#[derive(Serialize)]
+struct SubmitResultXml {
+    result: u32,
+}
+
+#[derive(Serialize)]
+struct UserConfigXml {
+    #[serde(rename = "ProfileID")]
+    profile_id: u64,
+    #[serde(rename = "PlatformID")]
+    platform_id: u64,
+    #[serde(rename = "IsBanned")]
+    is_banned: bool,
+}
+
+#[derive(Serialize)]
+struct BanResultXml {
+    result: u32,
+    #[serde(rename = "UserConfig")]
+    user_config: UserConfigXml,
+}
+
+fn response(operation: Operation, payload: &impl Serialize) -> String {
     let name = operation.name();
+    let result_xml = serialize_with_root(&format!("{name}Result"), payload);
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><{name}Response xmlns=\"{NAMESPACE}\"><{name}Result>{fields}</{name}Result></{name}Response></soap:Body></soap:Envelope>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><{name}Response xmlns=\"{NAMESPACE}\">{result_xml}</{name}Response></soap:Body></soap:Envelope>"
     )
 }
 
@@ -356,21 +412,14 @@ pub fn build_create_response(
     ) {
         return Err(Error::UnsupportedOperation);
     }
-    Ok(response(
-        operation,
-        &format!(
-            "<result>{result}</result><csid>{}</csid><ccid>{}</ccid>",
-            escape_xml(csid),
-            escape_xml(ccid)
-        ),
-    ))
+    Ok(response(operation, &CreateResultXml { result, csid, ccid }))
 }
 
 /// 0xaef998..0xaef9e8 reads ccid even for a nonzero result.
 pub fn build_intention_response(result: u32, ccid: &str) -> String {
     response(
         Operation::SetReportIntention,
-        &format!("<result>{result}</result><ccid>{}</ccid>", escape_xml(ccid)),
+        &IntentionResultXml { result, ccid },
     )
 }
 
@@ -380,19 +429,21 @@ pub fn build_intention_response(result: u32, ccid: &str) -> String {
 /// Result 7 is a refusal in both inspected callbacks.
 /// Return 0 only after the backend has durably accepted the report transaction.
 pub fn build_submit_response(result: u32) -> String {
-    response(
-        Operation::SubmitReport,
-        &format!("<result>{result}</result>"),
-    )
+    response(Operation::SubmitReport, &SubmitResultXml { result })
 }
 
 /// Atlas callback 0xaef0c4..0xaef154 reads UserConfig after result=0.
 pub fn build_ban_response(result: u32, profile_id: u64, platform_id: u64, banned: bool) -> String {
     response(
         Operation::CheckProfileOnBanList,
-        &format!(
-            "<result>{result}</result><UserConfig><ProfileID>{profile_id}</ProfileID><PlatformID>{platform_id}</PlatformID><IsBanned>{banned}</IsBanned></UserConfig>"
-        ),
+        &BanResultXml {
+            result,
+            user_config: UserConfigXml {
+                profile_id,
+                platform_id,
+                is_banned: banned,
+            },
+        },
     )
 }
 

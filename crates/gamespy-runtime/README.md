@@ -4,8 +4,8 @@ Embeddable, caller-driven async GameSpy service runtime built on `gamespy-proto`
 
 ## Services
 
-- **Default**: Availability/QR2 (`availability::Server`, `qr2`), NAT Negotiation v3/v4 (`natneg::Server`), Server Browsing (`browser::SessionSocket`, `browser::Relay`), GP presence (`gp::SessionSocket`), session token/ticket authority (`session::TokenAuthority`), scoped lifecycle revocation (`lifecycle`), and strict HTTP framing (`http`).
-- **`soap`**: Adds AuthService (`auth::Runtime`, `auth::authority` with explicit RSA-1024 signing/verification), Competition (`competition`), and SAKE (`sake`).
+- **Default**: Availability/QR2 (`availability::Server`, `qr2`), NAT Negotiation v3/v4 (`natneg::Server`), Server Browsing (`browser::SessionSocket`, `browser::Relay`), GP presence (`gp::SessionSocket`), SAKE file downloads (`sake_file`), session token/ticket authority (`session::TokenAuthority`), scoped lifecycle revocation (`lifecycle`), and strict HTTP framing (`http`).
+- **`soap`**: Adds AuthService (`auth::Runtime`, `auth::authority` with explicit RSA-1024 signing/verification), Competition (`competition`), and SAKE storage (`sake`).
 
 The runtime never spawns background tasks or owns executors; callers drive listeners, accepted sessions, admission limits, and shutdown deadlines.
 

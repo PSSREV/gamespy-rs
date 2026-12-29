@@ -261,3 +261,106 @@ fn parses_get_my_records_with_fields_and_rejects_foreign_controls() {
         Err(QueryError::TooLarge)
     ));
 }
+
+#[test]
+fn parses_get_random_records_and_rejects_foreign_controls() {
+    let xml = request(
+        "GetRandomRecords",
+        "<filter>recordid &gt; 0</filter><max>1</max><cacheFlag>0</cacheFlag><fields><string>recordid</string><string>rating</string></fields>",
+    );
+    let parsed = parse_random_records(&xml).unwrap();
+    assert_eq!(parsed.common.game_id, 42);
+    assert_eq!(parsed.common.table_id, "scores");
+    assert_eq!(parsed.common.filter.as_deref(), Some("recordid > 0"));
+    assert_eq!(parsed.common.cache_flag, Some(false));
+    assert_eq!(parsed.max, Some(1));
+    assert_eq!(
+        parsed.fields,
+        Some(vec!["recordid".into(), "rating".into()])
+    );
+
+    assert!(matches!(
+        parse_random_records(&request("SearchForRecords", "")),
+        Err(QueryError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        parse_random_records(&request("GetRandomRecords", "<sort>recordid desc</sort>")),
+        Err(QueryError::UnexpectedField)
+    ));
+    assert!(matches!(
+        parse_random_records(&request("GetRandomRecords", "<max>-1</max>")),
+        Err(QueryError::InvalidField("max"))
+    ));
+    assert!(matches!(
+        parse_random_records(&request("GetRandomRecords", "<cacheFlag>2</cacheFlag>")),
+        Err(QueryError::InvalidField("cacheFlag"))
+    ));
+}
+
+#[test]
+fn parses_delete_record_and_rejects_invalid_fields() {
+    let xml = request("DeleteRecord", "<recordid>99</recordid>");
+    let parsed = parse_delete_record(&xml).unwrap();
+    assert_eq!(parsed.game_id, 42);
+    assert_eq!(parsed.table_id, "scores");
+    assert_eq!(parsed.record_id, 99);
+
+    assert!(matches!(
+        parse_delete_record(&request("DeleteRecord", "")),
+        Err(QueryError::MissingField("recordid"))
+    ));
+    assert!(matches!(
+        parse_delete_record(&request("DeleteRecord", "<recordid>-5</recordid>")),
+        Err(QueryError::InvalidField("recordid"))
+    ));
+    assert!(matches!(
+        parse_delete_record(&request("DeleteRecord", "<recordid>1</recordid><extra/>")),
+        Err(QueryError::UnexpectedField)
+    ));
+    assert!(matches!(
+        parse_delete_record(&request("RateRecord", "<recordid>1</recordid>")),
+        Err(QueryError::UnsupportedOperation)
+    ));
+}
+
+#[test]
+fn parses_rate_record_and_enforces_u8_rating() {
+    let xml = request("RateRecord", "<recordid>12</recordid><rating>255</rating>");
+    let parsed = parse_rate_record(&xml).unwrap();
+    assert_eq!(parsed.game_id, 42);
+    assert_eq!(parsed.table_id, "scores");
+    assert_eq!(parsed.record_id, 12);
+    assert_eq!(parsed.rating, 255);
+
+    assert_eq!(
+        parse_rate_record(&request(
+            "RateRecord",
+            "<recordid>12</recordid><rating>0</rating>"
+        ))
+        .unwrap()
+        .rating,
+        0
+    );
+    assert!(matches!(
+        parse_rate_record(&request(
+            "RateRecord",
+            "<recordid>12</recordid><rating>256</rating>"
+        )),
+        Err(QueryError::InvalidField("rating"))
+    ));
+    assert!(matches!(
+        parse_rate_record(&request(
+            "RateRecord",
+            "<recordid>12</recordid><rating>-1</rating>"
+        )),
+        Err(QueryError::InvalidField("rating"))
+    ));
+    assert!(matches!(
+        parse_rate_record(&request("RateRecord", "<recordid>12</recordid>")),
+        Err(QueryError::MissingField("rating"))
+    ));
+    assert!(matches!(
+        parse_rate_record(&request("DeleteRecord", "<recordid>12</recordid>")),
+        Err(QueryError::UnsupportedOperation)
+    ));
+}
