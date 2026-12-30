@@ -749,7 +749,7 @@ fn route_qr2(
 ) -> Result<usize, Qr2Refusal> {
     use gamespy_proto::qr2::{HostPacket, parse_host_packet};
     let packet = parse_host_packet(datagram).map_err(Qr2Refusal::NotQr2)?;
-    let (key, name, exiting) = match &packet {
+    let (key, name, exiting, rebound_local) = match &packet {
         HostPacket::Heartbeat { instance_key, keys } => {
             keys.validate().map_err(Qr2Refusal::MalformedKeyBlock)?;
             let mut names = keys
@@ -762,11 +762,24 @@ fn route_qr2(
             if names.any(|value| !value.is_empty()) {
                 return Err(Qr2Refusal::RepeatedGamename);
             }
-            (*instance_key, name, keys.is_exiting())
+            let local_ip = keys
+                .get("localip0")
+                .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|&ip| crate::net::is_usable_ipv4(ip));
+            let local_port = keys
+                .get("localport")
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|&port| port != 0);
+            (
+                *instance_key,
+                name,
+                keys.is_exiting(),
+                local_ip.map(|ip| (ip, local_port)),
+            )
         }
         HostPacket::Keepalive { instance_key }
         | HostPacket::Reply { instance_key, .. }
-        | HostPacket::ClientMessageAck { instance_key, .. } => (*instance_key, None, true),
+        | HostPacket::ClientMessageAck { instance_key, .. } => (*instance_key, None, true, None),
     };
     if name.is_none() && !exiting {
         return Err(Qr2Refusal::NoTitleToRouteOn);
@@ -814,9 +827,20 @@ fn route_qr2(
             return Err(Qr2Refusal::TitleConflictsWithPending(name.to_owned()));
         }
         // The legacy per-title registry keys IP/instance, so do not overwrite a
-        // different live source socket using that same identity.
+        // different live source socket using that same identity — unless this
+        // non-exiting heartbeat carries the exact same usable LAN identity
+        // (`localip0` and `localport`) proving the live host's NAT rebound its
+        // source port.
         if statuses[selected] == LiveSource::OtherSource {
-            return Err(Qr2Refusal::InstanceHeldByAnotherSource(name.to_owned()));
+            let is_rebind = !exiting
+                && rebound_local.is_some_and(|(local_ip, local_port)| {
+                    routes[selected]
+                        .registry
+                        .matches_rebound_host(&id, peer, local_ip, local_port, now)
+                });
+            if !is_rebind {
+                return Err(Qr2Refusal::InstanceHeldByAnotherSource(name.to_owned()));
+            }
         }
         Ok(selected)
     } else {

@@ -747,3 +747,55 @@ fn scoped_qr2_callbacks_can_reenter_scope_without_deadlocking() {
     assert!(inner.listed().is_empty());
     drop(owner);
 }
+
+#[test]
+fn verified_host_can_rebind_nat_source_port_with_matching_local_identity() {
+    let mut fx = Harness::new();
+    fx.admit(&[
+        ("hostname", "owner"),
+        ("localip0", "192.168.1.50"),
+        ("localport", "6500"),
+    ]);
+    assert_eq!(fx.recorder.listed()[0].1.source, fx.wire.peer);
+
+    // Another host behind the same NAT with a different localip0 still cannot take over.
+    let impostor = UdpSocket::bind("127.0.0.1:0").unwrap();
+    impostor
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let impostor_peer = impostor.local_addr().unwrap();
+    fx.feed_from(
+        impostor_peer,
+        &heartbeat(&[
+            ("hostname", "hijacked"),
+            ("localip0", "192.168.1.51"),
+            ("localport", "6500"),
+        ]),
+    );
+    let mut buf = [0u8; 256];
+    let (len, _) = impostor.recv_from(&mut buf).unwrap();
+    let ch_impostor = std::str::from_utf8(&buf[7..len - 1]).unwrap().to_owned();
+    fx.feed_from(impostor_peer, &answer_packet(SECRET, &ch_impostor));
+    assert_eq!(fx.recorder.listed()[0].1.source, fx.wire.peer);
+
+    // Legitimate host whose NAT rebound its UDP port sends matching localip0/localport
+    // and answers the fresh challenge -> source mapping updates cleanly.
+    let rebound = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rebound
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let rebound_peer = rebound.local_addr().unwrap();
+    fx.feed_from(
+        rebound_peer,
+        &heartbeat(&[
+            ("hostname", "owner-rebound"),
+            ("localip0", "192.168.1.50"),
+            ("localport", "6500"),
+        ]),
+    );
+    let (len, _) = rebound.recv_from(&mut buf).unwrap();
+    let ch_rebound = std::str::from_utf8(&buf[7..len - 1]).unwrap().to_owned();
+    fx.feed_from(rebound_peer, &answer_packet(SECRET, &ch_rebound));
+    assert_eq!(fx.recorder.listed().len(), 1);
+    assert_eq!(fx.recorder.listed()[0].1.source, rebound_peer);
+}

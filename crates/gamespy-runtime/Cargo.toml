@@ -17,6 +17,7 @@ soap = ["gamespy-proto/soap", "dep:md5", "dep:rsa", "dep:subtle", "dep:thiserror
 [dependencies]
 base16ct.workspace = true
 gamespy-proto = { workspace = true }
+peer-nat-core = { workspace = true }
 md5 = { workspace = true, optional = true }
 rsa = { version = "0.10", features = ["pkcs1v15"], optional = true }
 subtle = { version = "2.6", optional = true }

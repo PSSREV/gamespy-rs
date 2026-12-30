@@ -215,6 +215,7 @@ fn server_info_with_nat_preserves_flags_and_counts_private_bytes_against_frame_c
         connect_negotiate: true,
         private_ip: Some([192, 168, 1, 50]),
         private_port: Some(6500),
+        ..EntryNat::default()
     };
     let message =
         server_info_message_with_nat([203, 0, 113, 20], Some(7777), nat, &values, &[]).unwrap();

@@ -57,6 +57,11 @@ pub fn empty_list_payload(peer_ip: [u8; 4], query_port: u16) -> Vec<u8> {
     payload
 }
 
+/// Flags bit meaning "this host accepts unsolicited direct UDP connections"
+/// (`UNSOLICITED_UDP_FLAG` in `sb_internal.h`, checked by
+/// `SBServerDirectConnect`). Carries no extra bytes.
+pub const ENTRY_UNSOLICITED_UDP: u8 = 0x01;
+
 /// Flags bit meaning "a four-byte private IPv4 address follows the public
 /// address/port" (`PRIVATE_IP_FLAG` in `sb_internal.h`, `0x00aeb544`).
 pub const ENTRY_HAS_PRIVATE_IP: u8 = 0x02;
@@ -77,6 +82,9 @@ pub const ENTRY_HAS_KEYS: u8 = 0x40;
 /// entry (`sb_internal.h` / `sb_serverlist.c:ParseServer`).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct EntryNat {
+    /// Set [`ENTRY_UNSOLICITED_UDP`] (`0x01`) when the host accepts direct
+    /// unsolicited UDP connections (e.g., explicitly announced `natneg=0`).
+    pub unsolicited_udp: bool,
     /// Set [`ENTRY_CONNECT_NEGOTIATE`] (`0x04`) when the host advertised
     /// `natneg=1`.
     pub connect_negotiate: bool,
@@ -93,6 +101,9 @@ impl EntryNat {
     /// Additional flags bits implied by this metadata.
     pub const fn flags(self) -> u8 {
         let mut flags = 0u8;
+        if self.unsolicited_udp {
+            flags |= ENTRY_UNSOLICITED_UDP;
+        }
         if self.connect_negotiate {
             flags |= ENTRY_CONNECT_NEGOTIATE;
         }

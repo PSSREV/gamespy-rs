@@ -133,6 +133,15 @@ pub trait Backend: crate::observe::Observer + Sync {
     ) -> impl std::future::Future<Output = Option<Profile>> + Send {
         async move { self.account_for_profile(profile_id) }
     }
+    /// Optional async notification invoked immediately after a GP `\lc\2` login
+    /// response has been written and the ticket transitioned to active.
+    fn on_login_delivered(
+        &self,
+        _profile_id: u32,
+        _auth_token: Option<&str>,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
     fn fill_random(&self, bytes: &mut [u8]) -> Result<(), String>;
 }
 
@@ -503,6 +512,9 @@ async fn serve_scoped_connection<B: Backend>(
             return;
         }
         let active_ticket = login_ticket.deliver();
+        tokens
+            .on_login_delivered(record.profile_id(), Some(login.auth_token))
+            .await;
         tokens.peer_event(
             "gp",
             peer,

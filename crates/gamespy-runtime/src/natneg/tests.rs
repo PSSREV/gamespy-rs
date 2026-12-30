@@ -451,7 +451,7 @@ async fn an_ipv4_mapped_partner_is_encoded_as_ipv4() {
         "",
         123,
         (&one, &two),
-        None,
+        ScopeCheck::None,
     )
     .await;
 
@@ -761,18 +761,21 @@ fn a_negotiation_is_traced_field_by_field() {
         3,
         1,
         1,
-        Some(([192, 168, 1, 50], 7777)),
+        Some(([192, 168, 1, 51], 7777)),
         None,
     );
     one.send_to(&first, server.addr).unwrap();
     two.send_to(&second, server.addr).unwrap();
-    for (peer, sent) in [(&one, &first), (&two, &second)] {
-        recv_init_ack(peer, sent);
-        assert_eq!(
-            recv_connect(peer),
-            natneg::connect(0x6E8A73CD, [192, 168, 1, 50], 7777)
-        );
-    }
+    recv_init_ack(&one, &first);
+    assert_eq!(
+        recv_connect(&one),
+        natneg::connect(0x6E8A73CD, [192, 168, 1, 51], 7777)
+    );
+    recv_init_ack(&two, &second);
+    assert_eq!(
+        recv_connect(&two),
+        natneg::connect(0x6E8A73CD, [192, 168, 1, 50], 7777)
+    );
     let capture = server.shutdown();
 
     let trace = capture.find("init trace:").unwrap();
@@ -945,7 +948,7 @@ async fn a_connect_leaves_from_the_socket_its_target_used() {
         "",
         7,
         (&one, &two),
-        None,
+        ScopeCheck::None,
     )
     .await;
 
@@ -3481,4 +3484,332 @@ async fn natneg_ip_limiter_drops_over_limit_datagrams() {
     );
     stop.stop();
     task.await.unwrap();
+}
+
+#[test]
+fn symmetric_nat_port_prediction_handles_v4_preinit_persistent_gamesock_and_mixed_with_game_port() {
+    let sockets = [
+        SocketAddr::from(([198, 51, 100, 1], 27901)),
+        SocketAddr::from(([198, 51, 100, 2], 27901)),
+        SocketAddr::from(([198, 51, 100, 3], 27901)),
+    ];
+    let ip: IpAddr = [203, 0, 113, 88].into();
+    let mapped_side = |game_port: Option<u16>, nn_ports: [u16; 3], local: Option<u16>| {
+        let mut s = side(88, 1);
+        s.address = SocketAddr::new(ip, nn_ports[2]);
+        s.use_game_port = game_port.is_some();
+        s.local_address = local.map(|p| SocketAddrV4::new([192, 168, 1, 88].into(), p));
+        if let Some(gp) = game_port {
+            s.mappings.insert(
+                natneg::port_type::GAME,
+                Mapping {
+                    socket: 0,
+                    address: SocketAddr::new(ip, gp),
+                },
+            );
+        }
+        for (idx, (pt, port)) in [
+            (natneg::port_type::NEGOTIATION_1, nn_ports[0]),
+            (natneg::port_type::NEGOTIATION_2, nn_ports[1]),
+            (natneg::port_type::NEGOTIATION_3, nn_ports[2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.mappings.insert(
+                pt,
+                Mapping {
+                    socket: idx,
+                    address: SocketAddr::new(ip, port),
+                },
+            );
+        }
+        s
+    };
+
+    // 1. v4 NN_PREINIT + use_game_port on global sequential (+1):
+    // PREINIT allocates 50000 (NN1), GP allocates 50001, NN2=50002, NN3=50003 -> 50004.
+    let v4_preinit = mapped_side(Some(50001), [50000, 50002, 50003], Some(3658));
+    let pred = predict_symmetric_port_detailed(&v4_preinit, &sockets, false).unwrap();
+    assert_eq!(pred.address, SocketAddr::new(ip, 50004));
+    assert_eq!(pred.delta, 1);
+    assert!(pred.global_allocator);
+
+    // 2. v4 NN_PREINIT + use_game_port with stride +2 -> 50008.
+    let v4_stride2 = mapped_side(Some(50002), [50000, 50004, 50006], Some(3658));
+    let pred = predict_symmetric_port_detailed(&v4_stride2, &sockets, false).unwrap();
+    assert_eq!(pred.address, SocketAddr::new(ip, 50008));
+    assert_eq!(pred.delta, 2);
+    assert!(pred.global_allocator);
+
+    // 3. GP arriving between NN2 and NN3 -> 50004.
+    let gp_mid = mapped_side(Some(50002), [50000, 50001, 50003], None);
+    let pred = predict_symmetric_port_detailed(&gp_mid, &sockets, false).unwrap();
+    assert_eq!(pred.address, SocketAddr::new(ip, 50004));
+    assert!(pred.global_allocator);
+
+    // 4. Persistent host gameSock reuse on a peer already proven to be global sequential:
+    // GP reused 50001 from player 1 while negotiateSock got 50010..50012 -> 50013 (not stale 50002).
+    let persistent_host = mapped_side(Some(50001), [50010, 50011, 50012], Some(3658));
+    let mut pending = Pending::default();
+    let now = Instant::now();
+    pending.record_global_game_port(ip, 50001, now);
+    assert!(pending.is_known_global_game_port(ip, 50001, now));
+    let pred = predict_symmetric_port_detailed(
+        &persistent_host,
+        &sockets,
+        pending.is_known_global_game_port(ip, 50001, now),
+    )
+    .unwrap();
+    assert_eq!(pred.address, SocketAddr::new(ip, 50013));
+    assert!(pred.global_allocator);
+
+    // 5. SDK mixed scheme with use_game_port=true (GP preserves private port 3658, NN2/NN3 +1).
+    let mixed_gp = mapped_side(Some(3658), [40000, 45000, 45001], Some(3658));
+    let pred = predict_symmetric_port_detailed(&mixed_gp, &sockets, false).unwrap();
+    assert_eq!(pred.address, SocketAddr::new(ip, 45002));
+}
+
+#[test]
+fn synchronized_v4_preinit_waits_for_partner_then_releases_both() {
+    let server = TestServer::with_policy(Policy::default().with_sync_preinit(true));
+    let (peer_a, peer_b) = peer_pair();
+    let cookie = 0xCAFE_1234;
+
+    // Peer A arrives first -> receives WAITING_FOR_CLIENT (0).
+    let mut pre_a = preinit(cookie, 0, 0);
+    pre_a[14..18].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    peer_a.send_to(&pre_a, server.addr).unwrap();
+    let ack_a1 = recv(&peer_a, "waiting preinit_ack for peer A");
+    assert_eq!(ack_a1[7], natneg::packet_type::PREINIT_ACK);
+    assert_eq!(ack_a1[12], 0);
+    assert_eq!(ack_a1[13], natneg::preinit_state::WAITING_FOR_CLIENT);
+    assert_eq!(&ack_a1[14..18], &[0x11, 0x22, 0x33, 0x44]);
+
+    // Peer A resending while still alone stays in WAITING_FOR_CLIENT.
+    peer_a.send_to(&pre_a, server.addr).unwrap();
+    let ack_a2 = recv(&peer_a, "second waiting preinit_ack for peer A");
+    assert_eq!(ack_a2[13], natneg::preinit_state::WAITING_FOR_CLIENT);
+
+    // Peer B arrives -> BOTH Peer A and Peer B receive READY (2) simultaneously.
+    let mut pre_b = preinit(cookie, 1, 0);
+    pre_b[14..18].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+    peer_b.send_to(&pre_b, server.addr).unwrap();
+
+    let ready_a = recv(&peer_a, "synchronized READY for peer A");
+    assert_eq!(ready_a[7], natneg::packet_type::PREINIT_ACK);
+    assert_eq!(ready_a[12], 0);
+    assert_eq!(ready_a[13], natneg::preinit_state::READY);
+    assert_eq!(&ready_a[14..18], &[0x11, 0x22, 0x33, 0x44]);
+
+    let ready_b = recv(&peer_b, "synchronized READY for peer B");
+    assert_eq!(ready_b[7], natneg::packet_type::PREINIT_ACK);
+    assert_eq!(ready_b[12], 1);
+    assert_eq!(ready_b[13], natneg::preinit_state::READY);
+    assert_eq!(&ready_b[14..18], &[0x55, 0x66, 0x77, 0x88]);
+
+    // Once Peer A enters INIT, a duplicate PREINIT from Peer A is still suppressed,
+    // while a lost-READY resend from Peer B immediately gets READY because Peer A is in INIT.
+    let init_a = init_packet(
+        natneg::VERSION,
+        cookie,
+        natneg::port_type::NEGOTIATION_1,
+        0,
+        0,
+        Some(([192, 168, 1, 50], 7777)),
+        None,
+    );
+    peer_a.send_to(&init_a, server.addr).unwrap();
+    recv_init_ack(&peer_a, &init_a);
+
+    peer_a.send_to(&pre_a, server.addr).unwrap();
+    expect_silence(
+        &peer_a,
+        Duration::from_millis(200),
+        "duplicate preinit after INIT must stay suppressed under sync_preinit",
+    );
+
+    peer_b.send_to(&pre_b, server.addr).unwrap();
+    let ready_b_retry = recv(&peer_b, "resend READY while partner is in INIT");
+    assert_eq!(ready_b_retry[13], natneg::preinit_state::READY);
+
+    let capture = server.shutdown();
+    assert!(capture.find("WAITING_FOR_CLIENT").is_some());
+    assert!(capture.find("synchronized across both sides").is_some());
+}
+
+#[test]
+fn readiness_grace_fallback_introduces_pair_missing_nn2_and_nn3() {
+    let server = TestServer::with_policy(Policy {
+        readiness: Readiness::AllRegistrationsOrGrace(Duration::from_millis(150)),
+        control_endpoint: ControlEndpoint::NegotiationMapping,
+        ..Policy::default()
+    });
+    let (gp_a, nn1_a) = peer_pair();
+    let (gp_b, nn1_b) = peer_pair();
+    let cookie = 0x55AA_1234;
+
+    // Both sides announce GP and NN1 only (simulating NN2/NN3 never reaching the server).
+    for (gp_sock, nn1_sock, idx, ip_last) in
+        [(&gp_a, &nn1_a, 0u8, 50u8), (&gp_b, &nn1_b, 1u8, 51u8)]
+    {
+        let gp = init_packet(
+            natneg::VERSION,
+            cookie,
+            natneg::port_type::GAME,
+            idx,
+            1,
+            Some(([192, 168, 1, ip_last], 3658)),
+            None,
+        );
+        let nn1 = init_packet(
+            natneg::VERSION,
+            cookie,
+            natneg::port_type::NEGOTIATION_1,
+            idx,
+            1,
+            Some(([192, 168, 1, ip_last], 3658)),
+            None,
+        );
+        gp_sock.send_to(&gp, server.addr).unwrap();
+        recv_init_ack(gp_sock, &gp);
+        nn1_sock.send_to(&nn1, server.addr).unwrap();
+        recv_init_ack(nn1_sock, &nn1);
+    }
+
+    // Before the grace window expires, no CONNECT should be sent yet.
+    expect_silence(
+        &nn1_a,
+        Duration::from_millis(50),
+        "pair must wait during grace period for NN2/NN3",
+    );
+    nn1_a
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    // Once grace elapses, both peers are introduced on NN1 naming each other's LAN address.
+    let conn_a = recv(&nn1_a, "grace fallback CONNECT for A");
+    let conn_b = recv(&nn1_b, "grace fallback CONNECT for B");
+    assert_eq!(conn_a, natneg::connect(cookie, [192, 168, 1, 51], 3658));
+    assert_eq!(conn_b, natneg::connect(cookie, [192, 168, 1, 50], 3658));
+
+    let capture = server.shutdown();
+    assert!(
+        capture.find("readiness grace fallback").is_some(),
+        "expected grace fallback trace in {:?}",
+        capture.lines()
+    );
+}
+
+#[test]
+fn cgnat_guards_and_failed_private_report_steer_retries_to_public() {
+    // 1. Identical private endpoint (192.168.1.2:3658 on both CGNAT peers) -> Public.
+    let a = side(10, 0).with_local([192, 168, 1, 2], 3658);
+    let b = side(10, 1).with_local([192, 168, 1, 2], 3658);
+    let (chosen, reason) = connect_address(&a, &b);
+    assert_eq!(chosen, ConnectAddress::Public(b.address));
+    assert!(reason.contains("identical local endpoints"), "{reason}");
+
+    // 2. Incompatible RFC1918 ranges (192.168.x vs 10.x behind one CGNAT) -> Public.
+    let c = side(10, 0).with_local([192, 168, 1, 2], 3658);
+    let d = side(10, 1).with_local([10, 0, 0, 5], 3658);
+    let (chosen, reason) = connect_address(&c, &d);
+    assert_eq!(chosen, ConnectAddress::Public(d.address));
+    assert!(
+        reason.contains("incompatible private IPv4 ranges"),
+        "{reason}"
+    );
+
+    // 3. Same RFC1918 family with distinct IPs: attempt 1 tries Private; after
+    // NN_REPORT { success: false }, attempt 2 automatically switches to Public hairpinning!
+    let server = TestServer::new();
+    let (peer_a, peer_b) = peer_pair();
+    let addr_a = peer_a.local_addr().unwrap();
+    let addr_b = peer_b.local_addr().unwrap();
+
+    let cookie1 = 0x1111_2222;
+    let init_a1 = init_packet(
+        natneg::VERSION,
+        cookie1,
+        natneg::port_type::GAME,
+        0,
+        1,
+        Some(([192, 168, 1, 20], 3658)),
+        None,
+    );
+    let init_b1 = init_packet(
+        natneg::VERSION,
+        cookie1,
+        natneg::port_type::GAME,
+        1,
+        1,
+        Some(([192, 168, 1, 21], 3658)),
+        None,
+    );
+    peer_a.send_to(&init_a1, server.addr).unwrap();
+    peer_b.send_to(&init_b1, server.addr).unwrap();
+    recv_init_ack(&peer_a, &init_a1);
+    recv_init_ack(&peer_b, &init_b1);
+    assert_eq!(
+        recv_connect(&peer_a),
+        natneg::connect(cookie1, [192, 168, 1, 21], 3658)
+    );
+    assert_eq!(
+        recv_connect(&peer_b),
+        natneg::connect(cookie1, [192, 168, 1, 20], 3658)
+    );
+
+    // Peer A reports private introduction failed (`success = false`).
+    let mut report = natneg::MAGIC.to_vec();
+    report.extend_from_slice(&[natneg::VERSION, natneg::packet_type::REPORT]);
+    report.extend_from_slice(&cookie1.to_be_bytes());
+    report.push(0); // port_type
+    report.push(0); // client_index = 0
+    report.push(0); // negResult = false
+    report.resize(natneg::REPORT_LEN, 0);
+    peer_a.send_to(&report, server.addr).unwrap();
+    let report_ack = recv(&peer_a, "report_ack for failed private connect");
+    assert_eq!(report_ack[7], natneg::packet_type::REPORT_ACK);
+
+    // Retry on a fresh cookie: both sides now receive Public addresses for hairpinning!
+    let cookie2 = 0x1111_2223;
+    let init_a2 = init_packet(
+        natneg::VERSION,
+        cookie2,
+        natneg::port_type::GAME,
+        0,
+        1,
+        Some(([192, 168, 1, 20], 3658)),
+        None,
+    );
+    let init_b2 = init_packet(
+        natneg::VERSION,
+        cookie2,
+        natneg::port_type::GAME,
+        1,
+        1,
+        Some(([192, 168, 1, 21], 3658)),
+        None,
+    );
+    peer_a.send_to(&init_a2, server.addr).unwrap();
+    peer_b.send_to(&init_b2, server.addr).unwrap();
+    recv_init_ack(&peer_a, &init_a2);
+    recv_init_ack(&peer_b, &init_b2);
+    assert_eq!(
+        recv_connect(&peer_a),
+        natneg::connect(cookie2, [127, 0, 0, 1], addr_b.port())
+    );
+    assert_eq!(
+        recv_connect(&peer_b),
+        natneg::connect(cookie2, [127, 0, 0, 1], addr_a.port())
+    );
+
+    let capture = server.shutdown();
+    assert!(
+        capture
+            .find("recent private introduction failed (likely CGNAT)")
+            .is_some(),
+        "expected CGNAT fallback trace in {:?}",
+        capture.lines()
+    );
 }

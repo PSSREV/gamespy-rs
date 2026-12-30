@@ -104,6 +104,24 @@ const CONNECT_ATTEMPTS: u32 = 10;
 /// minute-long stall into an immediate, named failure the title can show.
 pub const DEFAULT_PARTNER_WAIT: Duration = Duration::from_secs(30);
 
+/// Default grace period for [`Readiness::AllRegistrationsOrGrace`]: gives
+/// `NN_PT_NN2`/`NN_PT_NN3` four SDK init-retry cycles (0, 500, 1000, 1500 ms)
+/// to arrive while introducing well before the 5.5 s `nr_inittimeout` wall.
+pub const DEFAULT_READINESS_GRACE: Duration = Duration::from_millis(2_000);
+
+/// How long a lone v4 `NN_PREINIT` waiter is held under synchronized preinit
+/// (matching the v4 SDK's 10 s × 12 retry window with margin).
+const PREINIT_WAIT_TTL: Duration = Duration::from_secs(125);
+
+/// Short window after a synchronized `NN_PREINIT` pair is released so a peer
+/// whose `READY` reply was dropped gets `READY` immediately on resend before
+/// its partner's first `INIT` lands.
+const PREINIT_RELEASE_GRACE: Duration = Duration::from_secs(10);
+
+/// Fallback cap on tracked synchronized preinit cookies when
+/// [`Policy::max_negotiations`] is unset.
+const MAX_PREINIT_COOKIES_DEFAULT: usize = 4_096;
+
 /// Every version this build can be configured to accept.
 pub const BOTH_VERSIONS: &[Version] = &Version::SUPPORTED;
 /// Accept version 3 alone, refusing version 4 with a reason.
@@ -176,6 +194,18 @@ pub enum Readiness {
     /// their own init budget — `INIT_RETRY_TIME` 500 ms by
     /// `INIT_RETRY_COUNT` 10, about 5.5 s — with `nr_inittimeout`.
     AllRegistrations,
+    /// Wait for every required port type like [`Readiness::AllRegistrations`],
+    /// but once **both** pairable sides have arrived, introduce them with
+    /// whatever mappings have been observed after the given grace period if
+    /// secondary probes (such as `NN_PT_NN2` or `NN_PT_NN3`) never reached this
+    /// listener.
+    ///
+    /// Healthy deployments where all three `{game}.natneg{1,2,3}` names reach
+    /// the server incur zero extra delay: pairs still introduce immediately
+    /// when the last required registration lands. Degraded clients or single-IP
+    /// routes fall back before the SDK's 5.5 s `nr_inittimeout` instead of
+    /// stalling both sides.
+    AllRegistrationsOrGrace(Duration),
 }
 
 /// Which of a peer's public mappings this service sends a CONNECT to.
@@ -286,6 +316,19 @@ pub struct Policy {
     /// version 3 deployment is unaffected either way, because a version 3
     /// client never sends the packet.
     pub serve_preinit: bool,
+    /// Whether to synchronize v4 `NN_PREINIT` peers before releasing them into
+    /// the `INIT` phase.
+    ///
+    /// When `false` (the default, preserving existing single-peer embedder
+    /// behaviour), the first `NN_PREINIT` is answered with
+    /// [`natneg::preinit_state::READY`] immediately. When `true` (and
+    /// `serve_preinit` is enabled), the first v4 peer receives
+    /// [`natneg::preinit_state::WAITING_FOR_CLIENT`] — parking it in the SDK's
+    /// 10 s × 12 preinit wait loop without burning its 5.5 s init budget or
+    /// drifting symmetric NAT ports — and both peers receive `READY`
+    /// simultaneously as soon as the second peer checks in (or immediately if a
+    /// partner is already active in `INIT`).
+    pub sync_preinit: bool,
 }
 
 impl Default for Policy {
@@ -302,6 +345,7 @@ impl Default for Policy {
             partner_wait: None,
             max_negotiations: None,
             serve_preinit: true,
+            sync_preinit: false,
         }
     }
 }
@@ -344,6 +388,13 @@ impl Policy {
     /// leaving it silent.
     pub fn with_partner_wait(mut self, wait: Option<Duration>) -> Self {
         self.partner_wait = wait;
+        self
+    }
+
+    /// Synchronize v4 `NN_PREINIT` peers with `WAITING_FOR_CLIENT` until both
+    /// sides have checked in, then release both with `READY` simultaneously.
+    pub fn with_sync_preinit(mut self, sync: bool) -> Self {
+        self.sync_preinit = sync;
         self
     }
 
@@ -472,6 +523,10 @@ struct Connect {
     /// The address this side was told to punch. A CONNECT naming a different
     /// address is a different introduction and restarts delivery.
     partner: SocketAddrV4,
+    /// When this introduction used a same-public-IP private LAN address, the
+    /// canonical pair key so a failed `NN_REPORT` can steer retries to
+    /// public-address hairpinning (CGNAT self-healing).
+    private_pair: Option<peer_nat_core::PrivatePairKey>,
     /// How many have been sent, including the one in flight.
     attempts: u32,
     last_sent: Instant,
@@ -770,63 +825,46 @@ enum ConnectAddress {
 
 /// Predict a peer's next public port when `NN_PT_NN1..=NN_PT_NN3` reached three
 /// distinct server endpoints and exhibited a consistent incremental symmetric
-/// NAT stride (`|delta| in 1..=4`), matching GameSpy's multi-matchup design
-/// (`NATify.c:373-392`).
-///
-/// Returns `None` for cone NATs (`delta == 0`), single-endpoint deployments
-/// (where distinct destination IPs cannot be distinguished), incomplete probes,
-/// or non-incremental/random port allocators.
+/// NAT stride (`|delta| in 1..=4`), delegating to [`peer_nat_core::PredictPort`].
+#[cfg(test)]
 fn predict_symmetric_port(side: &Side, socket_addrs: &[SocketAddr]) -> Option<(SocketAddr, i32)> {
+    predict_symmetric_port_detailed(side, socket_addrs, false)
+        .map(|prediction| (prediction.address, prediction.delta))
+}
+
+fn predict_symmetric_port_detailed(
+    side: &Side,
+    socket_addrs: &[SocketAddr],
+    known_global_game_port: bool,
+) -> Option<peer_nat_core::EndpointPortPrediction> {
+    use peer_nat_core::PredictPort;
     let m1 = side.mappings.get(&natneg::port_type::NEGOTIATION_1)?;
     let m2 = side.mappings.get(&natneg::port_type::NEGOTIATION_2)?;
     let m3 = side.mappings.get(&natneg::port_type::NEGOTIATION_3)?;
-    let s1 = *socket_addrs.get(m1.socket)?;
-    let s2 = *socket_addrs.get(m2.socket)?;
-    let s3 = *socket_addrs.get(m3.socket)?;
-    if s1 == s2 || s2 == s3 || s1 == s3 {
-        return None;
-    }
-    let ip1 = canonical_ip(m1.address.ip());
-    if ip1 != canonical_ip(m2.address.ip()) || ip1 != canonical_ip(m3.address.ip()) {
-        return None;
-    }
-    let p1 = i32::from(m1.address.port());
-    let p2 = i32::from(m2.address.port());
-    let p3 = i32::from(m3.address.port());
-    let d12 = p2 - p1;
-    let d23 = p3 - p2;
-    if d23 == 0 || d23.abs() > 4 {
-        return None;
-    }
-    let predicted = if d12 == d23 {
-        if side.use_game_port
-            && let Some(mg) = side.mappings.get(&natneg::port_type::GAME)
-            && canonical_ip(mg.address.ip()) == ip1
-        {
-            let p0 = i32::from(mg.address.port());
-            if p1 - p0 == d23 {
-                // Global sequential allocator across gameSock and negotiateSock
-                // (GP=p0, NN1=p0+d, NN2=p0+2d, NN3=p0+3d): next allocation is p3+d.
-                p3 + d23
-            } else {
-                // Per-socket sequential allocator: gameSock's next mapping is p0+d.
-                p0 + d23
-            }
-        } else {
-            p3 + d23
-        }
-    } else if d23 == 1
-        && !side.use_game_port
-        && usable_local(side).is_some_and(|local| i32::from(local.port()) == p1)
-    {
-        // SDK `mixed` scheme (`NATify.c:382-386`): first mapping preserves
-        // private port, subsequent mappings increment by +1.
-        p3 + 1
-    } else {
-        return None;
-    };
-    let port = u16::try_from(predicted).ok().filter(|&p| p != 0)?;
-    Some((SocketAddr::new(ip1, port), d23))
+    let probes = [
+        peer_nat_core::ProbeObservation {
+            server: *socket_addrs.get(m1.socket)?,
+            observed: m1.address,
+        },
+        peer_nat_core::ProbeObservation {
+            server: *socket_addrs.get(m2.socket)?,
+            observed: m2.address,
+        },
+        peer_nat_core::ProbeObservation {
+            server: *socket_addrs.get(m3.socket)?,
+            observed: m3.address,
+        },
+    ];
+    let game_mapping = side
+        .use_game_port
+        .then(|| {
+            side.mappings
+                .get(&natneg::port_type::GAME)
+                .map(|m| m.address)
+        })
+        .flatten();
+    let local_port = usable_local(side).map(|local| local.port());
+    probes.predict_port(game_mapping, local_port, known_global_game_port)
 }
 
 /// Choose between a partner's public mapping and its announced private
@@ -836,36 +874,89 @@ fn connect_address(target: &Side, partner: &Side) -> (ConnectAddress, &'static s
     connect_address_with_sockets(target, partner, &[])
 }
 
+#[cfg(test)]
 fn connect_address_with_sockets(
     target: &Side,
     partner: &Side,
     socket_addrs: &[SocketAddr],
 ) -> (ConnectAddress, &'static str) {
-    let public = advertised_mapping(partner);
-    if canonical_ip(target.address.ip()) != canonical_ip(partner.address.ip()) {
-        if let Some((predicted, _)) = predict_symmetric_port(partner, socket_addrs) {
-            return (
-                ConnectAddress::Public(predicted),
-                "peers reach this service from different public addresses; \
-                 predicted next port from incremental symmetric NAT mappings",
-            );
+    let (chosen, reason, _) = connect_address_resolved(target, partner, socket_addrs, false, false);
+    (chosen, reason)
+}
+
+fn connect_address_resolved(
+    target: &Side,
+    partner: &Side,
+    socket_addrs: &[SocketAddr],
+    known_global_game_port: bool,
+    private_failed: bool,
+) -> (
+    ConnectAddress,
+    &'static str,
+    Option<peer_nat_core::EndpointPortPrediction>,
+) {
+    use peer_nat_core::{PeerConnectAddress, PeerConnectDecision, PeerConnectReason};
+
+    let predicted = predict_symmetric_port_detailed(partner, socket_addrs, known_global_game_port);
+    let decision = PeerConnectDecision::select(
+        target.address.ip(),
+        usable_local(target),
+        advertised_mapping(partner),
+        usable_local(partner),
+        predicted,
+        private_failed,
+    );
+    let chosen = match decision.address {
+        PeerConnectAddress::Public(addr) => ConnectAddress::Public(addr),
+        PeerConnectAddress::Private(addr) => ConnectAddress::Private(addr),
+    };
+    let reason = match (decision.reason, decision.is_predicted()) {
+        (PeerConnectReason::DifferentPublicAddresses, false) => {
+            "peers reach this service from different public addresses"
         }
-        return (
-            ConnectAddress::Public(public),
-            "peers reach this service from different public addresses",
-        );
-    }
-    match usable_local(partner) {
-        Some(local) => (
-            ConnectAddress::Private(local),
-            "peers share a public address, so they are behind one NAT",
-        ),
-        None => (
-            ConnectAddress::Public(public),
+        (PeerConnectReason::DifferentPublicAddresses, true) => {
+            "peers reach this service from different public addresses; \
+             predicted next port from incremental symmetric NAT mappings"
+        }
+        (PeerConnectReason::SameNatPrivate, _) => {
+            "peers share a public address, so they are behind one NAT"
+        }
+        (PeerConnectReason::SamePublicNoUsableLocal, false) => {
             "peers share a public address but the partner announced no usable \
-             local address, so this connect needs NAT hairpinning",
-        ),
-    }
+             local address, so this connect needs NAT hairpinning"
+        }
+        (PeerConnectReason::SamePublicNoUsableLocal, true) => {
+            "peers share a public address without a usable local address; \
+             predicted next port from incremental symmetric NAT mappings for hairpinning"
+        }
+        (PeerConnectReason::SamePublicIdenticalLocalEndpoints, false) => {
+            "peers share a public address and announced identical local endpoints \
+             (likely CGNAT collision); falling back to public mapping"
+        }
+        (PeerConnectReason::SamePublicIdenticalLocalEndpoints, true) => {
+            "peers share a public address and announced identical local endpoints \
+             (likely CGNAT collision); predicted next port from incremental \
+             symmetric NAT mappings"
+        }
+        (PeerConnectReason::SamePublicIncompatiblePrivateRanges, false) => {
+            "peers share a public address but announced incompatible private IPv4 \
+             ranges (likely CGNAT); falling back to public mapping"
+        }
+        (PeerConnectReason::SamePublicIncompatiblePrivateRanges, true) => {
+            "peers share a public address with incompatible private IPv4 ranges \
+             (likely CGNAT); predicted next port from incremental symmetric NAT \
+             mappings"
+        }
+        (PeerConnectReason::SamePublicRecentPrivateFailure, false) => {
+            "peers share a public address but a recent private introduction failed \
+             (likely CGNAT); falling back to public mapping"
+        }
+        (PeerConnectReason::SamePublicRecentPrivateFailure, true) => {
+            "peers share a public address and a recent private introduction failed \
+             (likely CGNAT); predicted next port from incremental symmetric NAT mappings"
+        }
+    };
+    (chosen, reason, decision.prediction)
 }
 
 /// What distinguishes one side of a negotiation from the other.
@@ -919,7 +1010,7 @@ fn required_port_types(side: &Side) -> std::ops::RangeInclusive<u8> {
 fn is_ready(side: &Side, readiness: Readiness) -> bool {
     match readiness {
         Readiness::OnFirstInit => true,
-        Readiness::AllRegistrations => {
+        Readiness::AllRegistrations | Readiness::AllRegistrationsOrGrace(_) => {
             required_port_types(side).all(|port_type| side.mappings.contains_key(&port_type))
         }
     }
@@ -965,6 +1056,9 @@ struct Negotiation {
     /// is measured from. Not refreshed by resends: the question it answers is
     /// how long the *negotiation* has been short of a partner.
     created: Instant,
+    /// When a second pairable active side first arrived, which is what
+    /// [`Readiness::AllRegistrationsOrGrace`] measures its grace period from.
+    paired_at: Option<Instant>,
     /// Set once a lone side has been told no partner arrived. Nothing more is
     /// sent for this cookie and a late peer cannot revive it, because the
     /// peer that was told has already reported the failure to its title.
@@ -973,6 +1067,9 @@ struct Negotiation {
     /// active `Connect` on `NN_REPORT` cannot cause a remaining side to be
     /// misclassified as having never had a partner.
     introduced: bool,
+    /// Set once [`Pending::grace_ready_pairs`] has claimed this negotiation for
+    /// degraded grace introduction so subsequent ticks do not claim it again.
+    grace_claimed: bool,
 }
 
 impl Negotiation {
@@ -1051,12 +1148,58 @@ impl Negotiation {
     }
 }
 
+/// A v4 peer parked in `NN_PREINIT` waiting for its partner before both enter
+/// the `INIT` phase simultaneously.
+#[derive(Clone, Debug)]
+struct PreinitWaiter {
+    socket: usize,
+    address: SocketAddr,
+    datagram: [u8; natneg::PREINIT_LEN],
+    seen: Instant,
+    version: Version,
+    client_index: u8,
+}
+
+struct PreinitEntry {
+    waiters: HashMap<SideKey, PreinitWaiter>,
+    released_at: Option<Instant>,
+}
+
+enum PreinitAction {
+    SuppressDuplicate,
+    SendWaiting,
+    Release(Vec<PreinitWaiter>),
+}
+
+/// A pair held under [`Readiness::AllRegistrationsOrGrace`] whose grace window
+/// has elapsed without every secondary registration arriving.
+#[derive(Clone, Debug)]
+struct GraceReadyPair {
+    title: String,
+    generation_id: Option<crate::lifecycle::ScopeId>,
+    cookie: u32,
+    one: Side,
+    two: Side,
+    waited: Duration,
+}
+
 /// Negotiations waiting for their second peer, keyed by cookie and then by
 /// [`SideKey`].
 struct Pending {
     negotiations: HashMap<(String, u32), Negotiation>,
     policy: Policy,
     generations: HashMap<String, crate::lifecycle::OperationLease>,
+    /// Synchronized v4 `NN_PREINIT` waiters keyed by cookie (preinit packets
+    /// carry no title name).
+    preinit_waiters: HashMap<u32, PreinitEntry>,
+    /// Same-public-IP private-address pairs whose recent introduction failed
+    /// via `NN_REPORT { success: false }` (for example two CGNAT households
+    /// sharing an RFC1918 subnet), steering retries to public hairpinning.
+    failed_private_pairs: peer_nat_core::FailedPrivateHistory,
+    /// `(public_ip, game_port)` mappings observed on a global-sequential
+    /// symmetric NAT, so subsequent negotiations reusing a persistent
+    /// `gameSock` predict `p3 + delta` instead of stale `p0 + delta`.
+    global_sym_game_ports: peer_nat_core::GlobalPortHistory,
 }
 
 impl Default for Pending {
@@ -1132,7 +1275,189 @@ impl Pending {
             negotiations: HashMap::new(),
             policy,
             generations: HashMap::new(),
+            preinit_waiters: HashMap::new(),
+            failed_private_pairs: peer_nat_core::FailedPrivateHistory::new(),
+            global_sym_game_ports: peer_nat_core::GlobalPortHistory::new(),
         }
+    }
+
+    fn record_global_game_port(&mut self, ip: IpAddr, port: u16, now: Instant) {
+        self.global_sym_game_ports.record((ip, port), now);
+    }
+
+    fn is_known_global_game_port(&self, ip: IpAddr, port: u16, now: Instant) -> bool {
+        self.global_sym_game_ports.has_recent((ip, port), now)
+    }
+
+    fn record_failed_private_pair(&mut self, key: peer_nat_core::PrivatePairKey, now: Instant) {
+        self.failed_private_pairs.record(key, now);
+    }
+
+    fn has_recent_failed_private_pair(
+        &self,
+        key: &peer_nat_core::PrivatePairKey,
+        now: Instant,
+    ) -> bool {
+        self.failed_private_pairs.has_recent(*key, now)
+    }
+
+    fn clear_failed_private_pair(&mut self, key: &peer_nat_core::PrivatePairKey) {
+        self.failed_private_pairs.clear(*key);
+    }
+
+    fn sweep_preinit(&mut self, now: Instant) {
+        self.preinit_waiters.retain(|_, entry| {
+            entry
+                .waiters
+                .retain(|_, w| now.saturating_duration_since(w.seen) <= PREINIT_WAIT_TTL);
+            if entry
+                .released_at
+                .is_some_and(|at| now.saturating_duration_since(at) > PREINIT_RELEASE_GRACE)
+            {
+                entry.released_at = None;
+            }
+            !entry.waiters.is_empty() || entry.released_at.is_some()
+        });
+    }
+
+    fn has_active_partner_in_init(
+        &self,
+        cookie: u32,
+        this_key: SideKey,
+        version: Version,
+        now: Instant,
+    ) -> bool {
+        self.negotiations.iter().any(|((_, held), negotiation)| {
+            *held == cookie
+                && !negotiation.abandoned
+                && negotiation.sides.iter().any(|(key, side)| {
+                    *key != this_key
+                        && side.is_active(now)
+                        && (side.version == version || self.policy.pair_across_versions)
+                })
+        })
+    }
+
+    fn record_preinit(
+        &mut self,
+        socket: usize,
+        peer: SocketAddr,
+        datagram: &[u8],
+        preinit: &natneg::Preinit,
+        now: Instant,
+    ) -> PreinitAction {
+        if self.has_live_side(preinit.cookie, preinit.client_index, peer, now) {
+            return PreinitAction::SuppressDuplicate;
+        }
+        let Ok(raw): Result<[u8; natneg::PREINIT_LEN], _> =
+            datagram[..natneg::PREINIT_LEN].try_into()
+        else {
+            return PreinitAction::SuppressDuplicate;
+        };
+        let this_key = SideKey {
+            client_index: preinit.client_index,
+            host: canonical_ip(peer.ip()),
+        };
+        let this_waiter = PreinitWaiter {
+            socket,
+            address: peer,
+            datagram: raw,
+            seen: now,
+            version: preinit.version,
+            client_index: preinit.client_index,
+        };
+        if self.has_active_partner_in_init(preinit.cookie, this_key, preinit.version, now) {
+            if let Some(entry) = self.preinit_waiters.get_mut(&preinit.cookie) {
+                entry.waiters.remove(&this_key);
+                entry.released_at = Some(now);
+            }
+            return PreinitAction::Release(vec![this_waiter]);
+        }
+        let limit = self
+            .policy
+            .max_negotiations
+            .unwrap_or(MAX_PREINIT_COOKIES_DEFAULT);
+        if !self.preinit_waiters.contains_key(&preinit.cookie)
+            && self.preinit_waiters.len() >= limit
+        {
+            self.sweep_preinit(now);
+            if self.preinit_waiters.len() >= limit {
+                // Fail open rather than silently parking or dropping a valid v4 peer.
+                return PreinitAction::Release(vec![this_waiter]);
+            }
+        }
+        let pair_across_versions = self.policy.pair_across_versions;
+        let entry = self
+            .preinit_waiters
+            .entry(preinit.cookie)
+            .or_insert_with(|| PreinitEntry {
+                waiters: HashMap::new(),
+                released_at: None,
+            });
+        entry
+            .waiters
+            .retain(|_, w| now.saturating_duration_since(w.seen) <= PREINIT_WAIT_TTL);
+        if entry
+            .released_at
+            .is_some_and(|at| now.saturating_duration_since(at) > PREINIT_RELEASE_GRACE)
+        {
+            entry.released_at = None;
+        }
+        if entry.released_at.is_some() {
+            return PreinitAction::Release(vec![this_waiter]);
+        }
+        entry.waiters.insert(this_key, this_waiter);
+        let has_partner = entry.waiters.iter().any(|(key, waiter)| {
+            *key != this_key && (waiter.version == preinit.version || pair_across_versions)
+        });
+        if has_partner {
+            let mut released: Vec<PreinitWaiter> = entry
+                .waiters
+                .extract_if(|key, waiter| {
+                    *key == this_key || waiter.version == preinit.version || pair_across_versions
+                })
+                .map(|(_, waiter)| waiter)
+                .collect();
+            released.sort_by_key(|w| (w.seen, w.client_index, w.address));
+            entry.released_at = Some(now);
+            PreinitAction::Release(released)
+        } else {
+            PreinitAction::SendWaiting
+        }
+    }
+
+    /// Release any parked v4 `NN_PREINIT` waiter for `cookie` when a partner
+    /// enters the `INIT` phase directly (for instance a mixed-version v3 peer
+    /// or a peer whose partner's `PREINIT` arrived on another path).
+    fn release_preinit_for_init(
+        &mut self,
+        cookie: u32,
+        side: &Side,
+        now: Instant,
+    ) -> Vec<PreinitWaiter> {
+        if !self.policy.sync_preinit {
+            return Vec::new();
+        }
+        let Some(entry) = self.preinit_waiters.get_mut(&cookie) else {
+            return Vec::new();
+        };
+        entry
+            .waiters
+            .retain(|_, w| now.saturating_duration_since(w.seen) <= PREINIT_WAIT_TTL);
+        let this_key = SideKey::of(side);
+        let pair_across_versions = self.policy.pair_across_versions;
+        let mut released: Vec<PreinitWaiter> = entry
+            .waiters
+            .extract_if(|key, waiter| {
+                *key != this_key && (waiter.version == side.version || pair_across_versions)
+            })
+            .map(|(_, waiter)| waiter)
+            .collect();
+        if !released.is_empty() {
+            released.sort_by_key(|w| (w.seen, w.client_index, w.address));
+            entry.released_at = Some(now);
+        }
+        released
     }
 
     fn is_generation_active(
@@ -1267,8 +1592,10 @@ impl Pending {
             .or_insert_with(|| Negotiation {
                 sides: HashMap::new(),
                 created,
+                paired_at: None,
                 abandoned: false,
                 introduced: false,
+                grace_claimed: false,
             });
         // Sweeps reclaim idle cookies, but a new INIT must not pair with a
         // peer that expired since the last sweep, nor inherit an expired or
@@ -1278,8 +1605,10 @@ impl Pending {
         if negotiation.sides.values().all(|held| held.completed) {
             negotiation.sides.clear();
             negotiation.created = created;
+            negotiation.paired_at = None;
             negotiation.abandoned = false;
             negotiation.introduced = false;
+            negotiation.grace_claimed = false;
         }
         let sides = &mut negotiation.sides;
         let key = SideKey::of(&side);
@@ -1355,6 +1684,9 @@ impl Pending {
                 }
             })
             .map(|(_, held)| (*held).clone());
+        if partner.is_some() {
+            negotiation.paired_at.get_or_insert(current.seen);
+        }
         let mut inventory: Vec<(u8, SocketAddr, u8)> = sides
             .iter()
             .filter(|(_, side)| !side.completed)
@@ -1418,7 +1750,7 @@ impl Pending {
         partner: SocketAddrV4,
         now: Instant,
     ) -> bool {
-        self.arm_connect_impl(title, cookie, key, partner, now, false)
+        self.arm_connect_impl(title, cookie, key, partner, None, now, false)
     }
 
     /// Scoped variant of [`Self::arm_connect`]: if the negotiation or side was
@@ -1432,15 +1764,17 @@ impl Pending {
         partner: SocketAddrV4,
         now: Instant,
     ) -> bool {
-        self.arm_connect_impl(title, cookie, key, partner, now, true)
+        self.arm_connect_impl(title, cookie, key, partner, None, now, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn arm_connect_impl(
         &mut self,
         title: &str,
         cookie: u32,
         key: SideKey,
         partner: SocketAddrV4,
+        private_pair: Option<peer_nat_core::PrivatePairKey>,
         now: Instant,
         require_present: bool,
     ) -> bool {
@@ -1470,12 +1804,68 @@ impl Pending {
         }
         side.connect = Some(Connect {
             partner,
+            private_pair,
             attempts: 1,
             last_sent: now,
             acknowledged: false,
         });
         negotiation.introduced = true;
         true
+    }
+
+    /// Pairs held under [`Readiness::AllRegistrationsOrGrace`] whose grace
+    /// window has elapsed without full readiness, claimed once each.
+    fn grace_ready_pairs(&mut self, now: Instant) -> Vec<GraceReadyPair> {
+        let Readiness::AllRegistrationsOrGrace(grace) = self.policy.readiness else {
+            return Vec::new();
+        };
+        let pair_across_versions = self.policy.pair_across_versions;
+        let mut ready = Vec::new();
+        for ((title, cookie), negotiation) in self.negotiations.iter_mut() {
+            if negotiation.abandoned || negotiation.introduced || negotiation.grace_claimed {
+                continue;
+            }
+            let Some(paired_at) = negotiation.paired_at else {
+                continue;
+            };
+            if now.saturating_duration_since(paired_at) < grace {
+                continue;
+            }
+            let mut active: Vec<(&SideKey, &Side)> = negotiation
+                .sides
+                .iter()
+                .filter(|(_, side)| side.is_active(now) && !side.mappings.is_empty())
+                .collect();
+            if active.len() < 2 {
+                continue;
+            }
+            active.sort_by_key(|(key, side)| {
+                (std::cmp::Reverse(side.seen), key.client_index, key.host)
+            });
+            let mut pair = None;
+            'find: for (i, (_, a)) in active.iter().enumerate() {
+                for (_, b) in &active[i + 1..] {
+                    if a.version == b.version || pair_across_versions {
+                        pair = Some(((*a).clone(), (*b).clone()));
+                        break 'find;
+                    }
+                }
+            }
+            let Some((one, two)) = pair else {
+                continue;
+            };
+            negotiation.grace_claimed = true;
+            let generation_id = self.generations.get(title).map(|lease| lease.id());
+            ready.push(GraceReadyPair {
+                title: title.clone(),
+                generation_id,
+                cookie: *cookie,
+                one,
+                two,
+                waited: now.saturating_duration_since(paired_at),
+            });
+        }
+        ready
     }
 
     /// Every CONNECT whose resend is due, counted as sent.
@@ -1639,15 +2029,28 @@ impl Pending {
         from: SocketAddr,
         now: Instant,
     ) -> bool {
-        self.complete_side_with_title(cookie, client_index, from, None, now)
+        self.complete_side_with_result(cookie, client_index, from, None, true, now)
     }
 
+    #[cfg(test)]
     fn complete_side_with_title(
         &mut self,
         cookie: u32,
         client_index: u8,
         from: SocketAddr,
         game_name: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        self.complete_side_with_result(cookie, client_index, from, game_name, true, now)
+    }
+
+    fn complete_side_with_result(
+        &mut self,
+        cookie: u32,
+        client_index: u8,
+        from: SocketAddr,
+        game_name: Option<&str>,
+        success: bool,
         now: Instant,
     ) -> bool {
         let canonical_from = canonical_addr(from);
@@ -1714,10 +2117,21 @@ impl Pending {
         let Some(side) = negotiation.sides.get_mut(&key).filter(|s| s.is_live(now)) else {
             return false;
         };
+        let private_pair = side
+            .connect
+            .as_ref()
+            .and_then(|connect| connect.private_pair);
         side.connect = None;
         side.completed = true;
         if !negotiation.has_active_side(now) {
             self.negotiations.remove(&negotiation_key);
+        }
+        if let Some(pair) = private_pair {
+            if success {
+                self.clear_failed_private_pair(&pair);
+            } else {
+                self.record_failed_private_pair(pair, now);
+            }
         }
         true
     }
@@ -1820,6 +2234,9 @@ impl Pending {
                 true
             }
         });
+        self.sweep_preinit(now);
+        self.failed_private_pairs.sweep(now);
+        self.global_sym_game_ports.sweep(now);
         dropped
     }
 }
@@ -2029,11 +2446,15 @@ fn prepare<O: Observer>(
             natneg::packet_type::ERT_TEST,
             natneg::packet_type::PREINIT,
             natneg::packet_type::PREINIT_ACK,
-            if policy.serve_preinit {
+            if !policy.serve_preinit {
+                "is NOT answered, so a version 4 peer that sends one will never send an init"
+            } else if policy.sync_preinit {
+                "is synchronized across both sides: the first peer waits on state 0 \
+                 (WAITING_FOR_CLIENT) and both peers receive state 2 (READY) together once \
+                 the partner arrives"
+            } else {
                 "is answered with state 2 (READY), which is what lets a version 4 peer send \
                  its inits at all"
-            } else {
-                "is NOT answered, so a version 4 peer that sends one will never send an init"
             },
             binds.len(),
             binds
@@ -2124,6 +2545,7 @@ async fn serve<O: Observer>(
                     }
                     last_sweep = now;
                 }
+                introduce_grace_ready(shared, sockets, &socket_addrs, now).await;
                 retry_connects(shared, sockets, now).await;
                 fail_without_partner(shared, sockets, now).await;
                 continue;
@@ -2187,7 +2609,7 @@ async fn serve<O: Observer>(
                 handle_init(shared, sockets, &socket_addrs, index, peer, datagram, init).await;
             }
             Ok(Packet::Preinit(preinit)) => {
-                handle_preinit(shared, &sockets[index], peer, datagram, &preinit).await;
+                handle_preinit(shared, sockets, index, peer, datagram, &preinit).await;
             }
             Ok(Packet::ConnectAck { version: _, cookie }) => {
                 handle_connect_ack(shared, peer, datagram, cookie);
@@ -2353,14 +2775,20 @@ async fn handle_init<O: Observer>(
         completed: false,
     };
     // Admission runs before the acknowledgement, and the acknowledgement before pairing.
-    let recorded = {
+    let (recorded, released_preinit) = {
         let mut pending = shared.pending();
         if let Some(op) = &operation
             && !pending.is_operation_active(title, op)
         {
             return;
         }
-        pending.accept_init(title, init.cookie, &side)
+        match pending.accept_init(title, init.cookie, &side) {
+            Ok(recorded) => {
+                let released = pending.release_preinit_for_init(init.cookie, &side, now);
+                (Ok(recorded), released)
+            }
+            Err(refusal) => (Err(refusal), Vec::new()),
+        }
     };
     let recorded = match recorded {
         Ok(recorded) => recorded,
@@ -2379,6 +2807,21 @@ async fn handle_init<O: Observer>(
         }
     };
     acknowledge_init(shared, &sockets[index], peer, datagram, &init).await;
+    for waiter in released_preinit {
+        if let Some(socket) = sockets.get(waiter.socket) {
+            send_preinit_ack(
+                shared,
+                socket,
+                waiter.address,
+                &waiter.datagram,
+                init.cookie,
+                waiter.client_index,
+                waiter.version,
+                natneg::preinit_state::READY,
+            )
+            .await;
+        }
+    }
     let arrived_on = socket_addrs[index].port();
     observer.peer_event(
         "natneg",
@@ -2479,7 +2922,10 @@ async fn handle_init<O: Observer>(
             title,
             init.cookie,
             (&recorded.current, partner),
-            operation.as_ref(),
+            operation
+                .as_ref()
+                .map(ScopeCheck::Operation)
+                .unwrap_or(ScopeCheck::None),
         )
         .await;
     } else {
@@ -2512,7 +2958,8 @@ async fn handle_init<O: Observer>(
 
 async fn handle_preinit<O: Observer>(
     shared: &Shared<O>,
-    socket: &tokio::net::UdpSocket,
+    sockets: &[tokio::net::UdpSocket],
+    socket_index: usize,
     peer: SocketAddr,
     datagram: &[u8],
     preinit: &natneg::Preinit,
@@ -2528,23 +2975,73 @@ async fn handle_preinit<O: Observer>(
                 preinit.cookie, preinit.client_index,
             ),
         );
-    } else if shared.pending().has_live_side(
-        preinit.cookie,
-        preinit.client_index,
-        peer,
-        Instant::now(),
-    ) {
-        shared.observer.peer_event(
-            "natneg",
-            peer,
-            &format!(
-                "preinit trace: cookie={:#010x} index={} suppressed duplicate \
-                 preinit_ack because this side is already active in init phase",
-                preinit.cookie, preinit.client_index,
-            ),
-        );
-    } else {
-        acknowledge_preinit(shared, socket, peer, datagram, preinit).await;
+        return;
+    }
+    let now = Instant::now();
+    if !shared.policy.sync_preinit {
+        if shared
+            .pending()
+            .has_live_side(preinit.cookie, preinit.client_index, peer, now)
+        {
+            shared.observer.peer_event(
+                "natneg",
+                peer,
+                &format!(
+                    "preinit trace: cookie={:#010x} index={} suppressed duplicate \
+                     preinit_ack because this side is already active in init phase",
+                    preinit.cookie, preinit.client_index,
+                ),
+            );
+        } else {
+            acknowledge_preinit(shared, &sockets[socket_index], peer, datagram, preinit).await;
+        }
+        return;
+    }
+    let action = shared
+        .pending()
+        .record_preinit(socket_index, peer, datagram, preinit, now);
+    match action {
+        PreinitAction::SuppressDuplicate => {
+            shared.observer.peer_event(
+                "natneg",
+                peer,
+                &format!(
+                    "preinit trace: cookie={:#010x} index={} suppressed duplicate \
+                     preinit_ack because this side is already active in init phase",
+                    preinit.cookie, preinit.client_index,
+                ),
+            );
+        }
+        PreinitAction::SendWaiting => {
+            send_preinit_ack(
+                shared,
+                &sockets[socket_index],
+                peer,
+                datagram,
+                preinit.cookie,
+                preinit.client_index,
+                preinit.version,
+                natneg::preinit_state::WAITING_FOR_CLIENT,
+            )
+            .await;
+        }
+        PreinitAction::Release(waiters) => {
+            for waiter in waiters {
+                if let Some(socket) = sockets.get(waiter.socket) {
+                    send_preinit_ack(
+                        shared,
+                        socket,
+                        waiter.address,
+                        &waiter.datagram,
+                        preinit.cookie,
+                        waiter.client_index,
+                        waiter.version,
+                        natneg::preinit_state::READY,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 }
 
@@ -2603,11 +3100,12 @@ async fn handle_report<O: Observer>(
     acknowledge_report(shared, socket, peer, datagram, report).await;
     // Retire this side's active CONNECT so an immediate retry on the same cookie
     // against the same stable partner is not suppressed for PENDING_TTL.
-    shared.pending().complete_side_with_title(
+    shared.pending().complete_side_with_result(
         report.cookie,
         report.client_index,
         peer,
         report.game_name.as_deref(),
+        report.success,
         Instant::now(),
     );
     shared.observer.peer_event(
@@ -2734,8 +3232,32 @@ async fn acknowledge_preinit<O: Observer>(
     datagram: &[u8],
     preinit: &natneg::Preinit,
 ) {
+    send_preinit_ack(
+        shared,
+        socket,
+        peer,
+        datagram,
+        preinit.cookie,
+        preinit.client_index,
+        preinit.version,
+        natneg::preinit_state::READY,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_preinit_ack<O: Observer>(
+    shared: &Shared<O>,
+    socket: &tokio::net::UdpSocket,
+    peer: SocketAddr,
+    datagram: &[u8],
+    cookie: u32,
+    client_index: u8,
+    version: Version,
+    state: u8,
+) {
     let observer = &shared.observer;
-    let Some(packet) = natneg::preinit_ack(datagram, natneg::preinit_state::READY) else {
+    let Some(packet) = natneg::preinit_ack(datagram, state) else {
         // Unreachable for a parsed preinit, which `parse` already length-checked.
         observer.peer_event(
             "natneg",
@@ -2744,6 +3266,21 @@ async fn acknowledge_preinit<O: Observer>(
         );
         return;
     };
+    let (label, detail) = match state {
+        natneg::preinit_state::READY => (
+            "READY",
+            "this is what releases the peer into the init phase",
+        ),
+        natneg::preinit_state::WAITING_FOR_CLIENT => (
+            "WAITING_FOR_CLIENT",
+            "parking the peer in preinit wait until its partner arrives",
+        ),
+        natneg::preinit_state::WAITING_FOR_MATCHUP => (
+            "WAITING_FOR_MATCHUP",
+            "parking the peer in preinit wait for matchup",
+        ),
+        _ => ("UNKNOWN", "unexpected preinit state"),
+    };
     send_reply(
         observer,
         socket,
@@ -2751,20 +3288,15 @@ async fn acknowledge_preinit<O: Observer>(
         &packet,
         || {
             format!(
-                "preinit_ack sent for {:#010x}: index {}, state {} (READY), version {}, \
-                 {} bytes; this is what releases the peer into the init phase",
-                preinit.cookie,
-                preinit.client_index,
-                natneg::preinit_state::READY,
-                preinit.version,
+                "preinit_ack sent for {cookie:#010x}: index {client_index}, state {state} \
+                 ({label}), version {version}, {} bytes; {detail}",
                 packet.len(),
             )
         },
         |error| {
             format!(
-                "preinit_ack could not be sent for {:#010x}; the peer will resend its preinit \
-                 and will never send an init until one arrives: {error}",
-                preinit.cookie
+                "preinit_ack could not be sent for {cookie:#010x}; the peer will resend its \
+                 preinit and will never send an init until one arrives: {error}"
             )
         },
     )
@@ -2891,37 +3423,13 @@ fn select_natify_reply_socket(
     peer: SocketAddr,
     port_type: u8,
 ) -> Option<usize> {
-    let here = *socket_addrs.get(socket)?;
-    let find_other = |primary: fn(SocketAddr, SocketAddr) -> bool,
-                      fallback: fn(SocketAddr, SocketAddr) -> bool| {
-        let base =
-            |(idx, addr): &(usize, &SocketAddr)| *idx != socket && addr.is_ipv4() == peer.is_ipv4();
-        socket_addrs
-            .iter()
-            .enumerate()
-            .find(|pair| base(pair) && primary(*pair.1, here))
-            .or_else(|| {
-                socket_addrs
-                    .iter()
-                    .enumerate()
-                    .find(|pair| base(pair) && fallback(*pair.1, here))
-            })
-            .map(|(idx, _)| idx)
+    let probe = match port_type {
+        natneg::port_type::NEGOTIATION_1 => peer_nat_core::ReachabilityProbe::Solicited,
+        natneg::port_type::NEGOTIATION_2 => peer_nat_core::ReachabilityProbe::AlternateIp,
+        natneg::port_type::NEGOTIATION_3 => peer_nat_core::ReachabilityProbe::AlternatePort,
+        _ => return None,
     };
-    match port_type {
-        natneg::port_type::NEGOTIATION_1 => Some(socket),
-        natneg::port_type::NEGOTIATION_2 if !here.ip().is_unspecified() => find_other(
-            |addr, here| {
-                !addr.ip().is_unspecified() && addr.ip() != here.ip() && addr.port() == here.port()
-            },
-            |addr, here| !addr.ip().is_unspecified() && addr.ip() != here.ip(),
-        ),
-        natneg::port_type::NEGOTIATION_3 => find_other(
-            |addr, here| addr.ip() == here.ip() && addr.port() != here.port(),
-            |addr, here| addr.port() != here.port(),
-        ),
-        _ => None,
-    }
+    probe.select_reply_socket(socket_addrs, socket, peer)
 }
 
 /// Answer a NATify `NN_NATIFY_REQUEST` (`NATify.c:DiscoverReachability`) with
@@ -3135,6 +3643,81 @@ async fn fail_without_partner<O: Observer>(
     }
 }
 
+/// Introduce pairs whose [`Readiness::AllRegistrationsOrGrace`] grace window
+/// has elapsed without receiving every secondary probe (`NN_PT_NN2`/`NN_PT_NN3`).
+async fn introduce_grace_ready<O: Observer>(
+    shared: &Shared<O>,
+    sockets: &[tokio::net::UdpSocket],
+    socket_addrs: &[SocketAddr],
+    now: Instant,
+) {
+    let pairs = shared.pending().grace_ready_pairs(now);
+    for pair in pairs {
+        if !shared.is_generation_active(&pair.title, pair.generation_id) {
+            continue;
+        }
+        let missing_one = missing_registrations(&pair.one);
+        let missing_two = missing_registrations(&pair.two);
+        shared.observer.event(
+            "natneg",
+            &format!(
+                "readiness grace fallback for {:#010x} title={:?}: introducing after {} ms \
+                 with available mappings (index {} missing {:?}; index {} missing {:?})",
+                pair.cookie,
+                pair.title,
+                pair.waited.as_millis(),
+                pair.one.client_index,
+                missing_one,
+                pair.two.client_index,
+                missing_two,
+            ),
+        );
+        let scope = match pair.generation_id {
+            Some(id) if shared.scope_provider.is_some() => ScopeCheck::Generation(id),
+            _ => ScopeCheck::None,
+        };
+        introduce(
+            shared,
+            sockets,
+            socket_addrs,
+            &pair.title,
+            pair.cookie,
+            (&pair.one, &pair.two),
+            scope,
+        )
+        .await;
+    }
+}
+
+/// Scope liveness guard checked atomically under the `Pending` mutex before
+/// arming each `CONNECT`.
+enum ScopeCheck<'a> {
+    None,
+    Operation(&'a crate::lifecycle::OperationLease),
+    Generation(crate::lifecycle::ScopeId),
+}
+
+impl ScopeCheck<'_> {
+    fn is_scoped(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn is_active_under_lock(&self, pending: &Pending, title: &str) -> bool {
+        match self {
+            Self::None => true,
+            Self::Operation(op) => pending.is_operation_active(title, op),
+            Self::Generation(id) => pending.is_generation_active(title, Some(*id)),
+        }
+    }
+
+    fn is_handle_active(&self) -> bool {
+        match self {
+            Self::Operation(op) => op.handle().is_active(),
+            Self::None | Self::Generation(_) => true,
+        }
+    }
+}
+
 /// Tell each side how to reach the other.
 async fn introduce<O: Observer>(
     shared: &Shared<O>,
@@ -3143,7 +3726,7 @@ async fn introduce<O: Observer>(
     title: &str,
     cookie: u32,
     (one, two): (&Side, &Side),
-    operation: Option<&crate::lifecycle::OperationLease>,
+    scope: ScopeCheck<'_>,
 ) {
     let observer = &shared.observer;
     observer.event(
@@ -3184,9 +3767,42 @@ async fn introduce<O: Observer>(
             socket: endpoint_socket,
             address: endpoint,
         } = control_endpoint(target, shared.policy.control_endpoint);
-        let (chosen, reason) = connect_address_with_sockets(target, partner, socket_addrs);
-        let (address, port) = match chosen {
-            ConnectAddress::Private(address) => (*address.ip(), address.port()),
+        let now = Instant::now();
+        let partner_gp = partner
+            .use_game_port
+            .then(|| partner.mappings.get(&natneg::port_type::GAME))
+            .flatten()
+            .map(|mapping| (canonical_ip(mapping.address.ip()), mapping.address.port()));
+        let private_pair_candidate = (canonical_ip(target.address.ip())
+            == canonical_ip(partner.address.ip()))
+        .then(|| {
+            peer_nat_core::PrivatePairKey::from_optional(
+                target.address.ip(),
+                usable_local(target),
+                usable_local(partner),
+            )
+        })
+        .flatten();
+        let (known_global_game_port, private_failed) = {
+            let pending = shared.pending();
+            let known_global = partner_gp
+                .is_some_and(|(ip, port)| pending.is_known_global_game_port(ip, port, now));
+            let failed_private = private_pair_candidate
+                .as_ref()
+                .is_some_and(|key| pending.has_recent_failed_private_pair(key, now));
+            (known_global, failed_private)
+        };
+        let (chosen, reason, prediction) = connect_address_resolved(
+            target,
+            partner,
+            socket_addrs,
+            known_global_game_port,
+            private_failed,
+        );
+        let (address, port, armed_private_pair) = match chosen {
+            ConnectAddress::Private(address) => {
+                (*address.ip(), address.port(), private_pair_candidate)
+            }
             ConnectAddress::Public(address) => {
                 let Some(mapped) = ipv4_addr(address.ip()) else {
                     observer.peer_event(
@@ -3196,7 +3812,7 @@ async fn introduce<O: Observer>(
                     );
                     continue;
                 };
-                (mapped, address.port())
+                (mapped, address.port(), None)
             }
         };
         // Which address was chosen and why, every time, and where the packet
@@ -3226,22 +3842,27 @@ async fn introduce<O: Observer>(
         let named = SocketAddrV4::new(address, port);
         let armed = {
             let mut pending = shared.pending();
-            if let Some(op) = operation
-                && !pending.is_operation_active(title, op)
-            {
+            if !scope.is_active_under_lock(&pending, title) {
                 break;
+            }
+            if let Some(pred) = prediction
+                && pred.global_allocator
+                && let Some((ip, gp_port)) = partner_gp
+            {
+                pending.record_global_game_port(ip, gp_port, now);
             }
             pending.arm_connect_impl(
                 title,
                 cookie,
                 SideKey::of(target),
                 named,
+                armed_private_pair,
                 Instant::now(),
-                operation.is_some(),
+                scope.is_scoped(),
             )
         };
         if !armed {
-            if operation.is_some_and(|op| !op.handle().is_active()) {
+            if !scope.is_handle_active() {
                 break;
             }
             observer.peer_event(

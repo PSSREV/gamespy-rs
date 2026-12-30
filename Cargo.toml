@@ -26,6 +26,7 @@ uuid = { version = "1.30", default-features = false, features = ["std"] }
 gamespy-proto = { path = "crates/gamespy-proto", version = "0.2.0" }
 gamespy-runtime = { path = "crates/gamespy-runtime", version = "0.2.0" }
 gamespy-frontend-proto = { path = "crates/gamespy-frontend-proto", version = "0.2.0" }
+peer-nat-core = { path = "../peer_nat_core", version = "0.1.1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

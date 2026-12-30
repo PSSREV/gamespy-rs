@@ -9,7 +9,7 @@ cargo build -p gamespy-server --locked
 gamespy-server --config <private-server.toml>
 ```
 
-No `protoc` or OpenSSL installation is required (`rustls`/`ring` for QUIC, pure-Rust RSA for AuthService). Start from [server.example.toml](https://github.com/fakeshadow/gamespy-rs/blob/main/crates/gamespy-server/server.example.toml) in private storage. All relative paths (`authority_pem`, frontend TLS cert/key, `ready_file`, and hook `response_file` / `response_files`) resolve against the config file.
+No `protoc` or OpenSSL installation is required (`rustls`/`ring` for QUIC, pure-Rust RSA for AuthService). Start from [server.example.toml](https://github.com/fakeshadow/gamespy-rs/blob/main/crates/gamespy-server/server.example.toml) in private storage. All relative paths (`authority_pem`, frontend TLS cert/key, `ready_file`) resolve against the config file.
 
 | Listener | Transport & Port | Role |
 | --- | --- | --- |
@@ -26,20 +26,16 @@ All listeners and TLS inputs must initialize before `ready_file` is written. Rea
 
 All tables below are disabled when omitted (see [server.example.toml](https://github.com/fakeshadow/gamespy-rs/blob/main/crates/gamespy-server/server.example.toml) for examples).
 
-| Table | Repeatable? | Requires `[remote_auth]`? | Keys | Purpose |
-| --- | --- | --- | --- | --- |
-| `[natneg]` | No | No | `binds`, `max_negotiations` (`4096`), `partner_wait_ms` (`30000`, `0` disables) | Multi-socket NATNeg binds and negotiation limits |
-| `[remote_auth]` | No | — | `game_ids` (1–256 unique positive `u32`), `length`, `version`, `server_data_hex` (256 hex chars / 128 bytes) | Opt-in `LoginRemoteAuth` certificate issuance |
-| `[stock_client_bootstrap]` | Yes (`[[…]]`) | Yes | `title_ids`, `response_file` (1 B–64 KiB) | Serve one title-specific bootstrap fixture before normal RemoteAuth issuance |
-| `[stock_client_fixture_sequence]` | Yes (`[[…]]`) | Yes | `title_ids`, `response_files` (1–64 files, each 1 B–64 KiB) | Serve an ordered sequence of fixtures (one per RemoteAuth claim) before normal issuance |
-| `[stock_client_with_game_id]` | No | No | `title_ids` | Admit `WithGameId` AuthService methods/results and unsigned `<timestamp>` |
-| `[stock_client_gp_login]` | Yes (`[[…]]`) | No | `title_ids`, `partner_id` and/or `namespace_id` (`0..=i32::MAX`, at least one required) | Override expected GP `\login\` IDs when they differ from AuthService IDs |
+| Table | Keys | Purpose |
+| --- | --- | --- |
+| `[natneg]` | `binds`, `max_negotiations` (`4096`), `partner_wait_ms` (`30000`, `0` disables) | Multi-socket NATNeg binds and negotiation limits |
+| `[remote_auth]` | `game_ids` (1–256 unique positive `u32`), `length`, `version`, `server_data_hex` (256 hex chars / 128 bytes) | Opt-in `LoginRemoteAuth` certificate issuance |
 
-Shared rules for optional hooks:
-
-- **Disjoint `title_ids`**: `title_ids` cannot repeat across entries of a repeatable table, and `[stock_client_bootstrap]` cannot overlap `[stock_client_fixture_sequence]` (both own the pre-issuance slot). Unlisted titles stay unchanged.
-- **Fixture staging lifecycle**: Configured fixture bytes are operator-supplied, opaque (not required to be UTF-8), and never logged. Each served fixture replaces normal RemoteAuth issuance and consumes the pending RemoteAuth claim while leaving the GP `auth_token` intact. Once fixtures complete, the next claim receives normal signed issuance; after GP login confirms acceptance, later logins start with normal issuance. If a normal issuance is not followed by GP login (restarted/unpatched client), staging resets on the next attempt. State is per-account, in-memory, bounded, and resets after 24 h idle, re-registration, or restart.
-- **Legacy compatibility**: `Registration.token_ttl_seconds`, `Registration.max_tokens`, and `[remote_auth].lifetime_seconds` are accepted and ignored.
+Title-specific AuthService / GP options are declared by each frontend during `Register` rather than in daemon TOML:
+- `Registration.gp_partner_id` / `Registration.gp_namespace_id`: override expected GP `\login\` IDs when distinct from AuthService `partner_code` / `namespace_id`.
+- `Registration.auth_dialects`: opt into non-standard AuthService dialects such as `AuthDialect::WithGameId` (`Standard` is always admitted).
+- `Capability::RemoteAuth`: opt into daemon-to-frontend `Method::RemoteAuth` (pre-issuance decision: `IssueNormal`, opaque `RawXml` up to 64 KiB, or `Refused`) and `Method::AuthEvent` (`RemoteAuthIssued`, `GpLoginConfirmed`) RPC lifecycle calls.
+- Legacy compatibility: `Registration.token_ttl_seconds`, `Registration.max_tokens`, and `[remote_auth].lifetime_seconds` are accepted and ignored.
 
 ## Sessions, HTTP Routing & Rate Limiting
 
@@ -52,7 +48,7 @@ Shared rules for optional hooks:
 
 - **Frontend QUIC (`[frontend_service]`)**: Internal RPC transport for trusted frontends only — keep on loopback or an isolated private network (deliberately omits public QUIC DoS/concurrency caps). Frontend TLS cert/key are mandatory (self-signed OK; clients must verify cert/CA; changes require restart). `Authenticate` is required, **but access-key verification is currently unimplemented (NoOp accepts any key, including empty)**.
   - *TODO*: Replace the NoOp verifier with persistent hashed access keys and admin CRUD.
-- **Reverse proxy (`[http]`)**: Public HTTPS / legacy SSL 3.0 termination, stripping client-supplied forwarding headers, and blocking plaintext `/AuthService/` belong to the reverse proxy ([guide](https://github.com/fakeshadow/gamespy-rs/blob/main/docs/reverse-proxy.md), [nginx.conf.example](https://github.com/fakeshadow/gamespy-rs/blob/main/deploy/nginx.conf.example)). The daemon trusts the first usable IP in `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, or `CF-Connecting-IP`, falling back to the TCP peer.
+- **Reverse proxy (`[http]`)**: Public HTTPS / legacy SSL 3.0 termination, stripping client-supplied forwarding headers, and blocking plaintext `/AuthService/` belong to the reverse proxy ([guide](https://github.com/fakeshadow/gamespy-rs/blob/main/docs/reverse-proxy.md), [nginx.conf.example](https://github.com/fakeshadow/gamespy-rs/blob/main/deploy/nginx.conf.example)). The daemon resolves the client IP from the first usable address in `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, or `CF-Connecting-IP` (canonicalizing `::ffff:a.b.c.d` to IPv4), falling back to the TCP peer. **Both the HTTPS port 443 proxy (AuthService) and the plain-HTTP port 80 proxy (CompetitionService / SAKE / custom HTTP) must strip all six headers and forward the same real client IP** (`X-Forwarded-For` / `X-Real-IP`, overwritten rather than appended) matching the direct GP TCP 29900 peer; if one port proxies without forwarding the client IP (falling back to the proxy's loopback/LAN address) or lets an unsanitized client/ISP header through, `Method::VerifyCredential` rejects the request on IP mismatch (`retained_peer != peer.ip()`). Keep `[http].bind` on loopback or a firewall-isolated private interface rather than sharing it with direct public port 80 traffic, since forwarding headers are trusted unconditionally.
 - **AuthService authority**: Separate operator-owned RSA-1024 key (`authority_pem`; see [authority guide](https://github.com/fakeshadow/gamespy-rs/blob/main/docs/auth-authority.md)); matching client trust is a separate prerequisite.
 
 ## Validation

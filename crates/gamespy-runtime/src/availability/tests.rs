@@ -854,3 +854,83 @@ async fn availability_ip_limiter_drops_over_limit_datagrams() {
     stop.stop();
     task.await.unwrap();
 }
+
+#[test]
+fn route_qr2_allows_nat_rebind_only_with_matching_local_identity() {
+    let original: std::net::SocketAddr = "192.0.2.1:7000".parse().unwrap();
+    let rebound: std::net::SocketAddr = "192.0.2.1:7001".parse().unwrap();
+    let key = [1, 2, 3, 4];
+    let baseline = gamespy_proto::qr2::BaselineKeys {
+        localip0: Some(std::net::Ipv4Addr::new(192, 168, 1, 50)),
+        localport: Some(6500),
+        ..Default::default()
+    };
+    let held: SharedRegistry = Arc::new(Registry {
+        entries: vec![(
+            SessionId::new(original, key),
+            SessionData {
+                preferences: (),
+                source: original,
+                advertised_port: 7777,
+                local_port: Some(6500),
+                natneg: true,
+                baseline,
+                custom: Default::default(),
+            },
+        )],
+        ..Default::default()
+    });
+    let routes = vec![Route {
+        title: "alpha".into(),
+        registry: held,
+        verified: None,
+        scope: None,
+    }];
+    let empty = crate::qr2::Challenges::new();
+    let now = Instant::now();
+    let hb = |keys: &[u8]| {
+        let mut bytes = vec![gamespy_proto::qr2::packet_type::HEARTBEAT, 1, 2, 3, 4];
+        bytes.extend_from_slice(keys);
+        bytes
+    };
+
+    // Same LAN host whose NAT rebound its source port from 7000 -> 7001 routes cleanly.
+    assert_eq!(
+        route_qr2(
+            &routes,
+            rebound,
+            &hb(b"gamename\0alpha\0localip0\x00192.168.1.50\0localport\x006500\0\0"),
+            now,
+            &empty,
+        ),
+        Ok(0)
+    );
+
+    // Different console behind same NAT (different localip0) is still refused.
+    assert_eq!(
+        route_qr2(
+            &routes,
+            rebound,
+            &hb(b"gamename\0alpha\0localip0\x00192.168.1.51\0localport\x006500\0\0"),
+            now,
+            &empty,
+        ),
+        Err(Qr2Refusal::InstanceHeldByAnotherSource("alpha".into()))
+    );
+
+    // Heartbeat without localip0 or an exit from another port is still refused.
+    assert_eq!(
+        route_qr2(&routes, rebound, &hb(b"gamename\0alpha\0\0"), now, &empty),
+        Err(Qr2Refusal::InstanceHeldByAnotherSource("alpha".into()))
+    );
+    assert_eq!(
+        route_qr2(
+            &routes,
+            rebound,
+            &hb(b"gamename\0alpha\0localip0\x00192.168.1.50\0statechanged\x002\0\0"),
+            now,
+            &empty,
+        ),
+        Err(Qr2Refusal::InstanceHeldByAnotherSource("alpha".into()))
+    );
+}

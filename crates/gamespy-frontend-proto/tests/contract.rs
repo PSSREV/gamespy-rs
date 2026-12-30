@@ -13,9 +13,11 @@ fn stable_method_numbers_and_full_width_binary_roundtrip() {
             Method::ActiveHosts as u32,
             Method::Login as u32,
             Method::Profile as u32,
-            Method::Http as u32
+            Method::Http as u32,
+            Method::RemoteAuth as u32,
+            Method::AuthEvent as u32,
         ],
-        [1, 2, 3, 4, 5, 6, 7, 101, 102, 103]
+        [1, 2, 3, 4, 5, 6, 7, 101, 102, 103, 104, 105]
     );
     let registration = Registration {
         game_id: i64::MAX,
@@ -23,6 +25,9 @@ fn stable_method_numbers_and_full_width_binary_roundtrip() {
         token_ttl_seconds: u64::MAX,
         max_tokens: u32::MAX,
         registered_keys: vec!["s11".into(), "PROPERTY_OPTION_1".into()],
+        gp_partner_id: Some(33),
+        gp_namespace_id: Some(40),
+        auth_dialects: vec![AuthDialect::WithGameId as i32],
         ..Default::default()
     };
     assert_eq!(
@@ -141,6 +146,8 @@ fn method_prefix_rejects_unspecified_and_unknown_ids() {
         Method::Login,
         Method::Profile,
         Method::Http,
+        Method::RemoteAuth,
+        Method::AuthEvent,
     ] {
         assert_eq!(
             parse_method_prefix(encode_method_prefix(method)),
@@ -313,6 +320,42 @@ fn response_parse_separates_valid_refusals_from_wire_violations() {
         }
         .parse(),
         Ok(Ok(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))
+    );
+
+    assert_eq!(
+        RemoteAuthResponse::issue_normal().parse(),
+        Ok(Ok(RemoteAuthDecision::IssueNormal))
+    );
+    assert_eq!(
+        RemoteAuthResponse::raw_xml(b"<xml/>".to_vec()).parse(),
+        Ok(Ok(RemoteAuthDecision::RawXml(b"<xml/>".to_vec())))
+    );
+    assert_eq!(
+        RemoteAuthResponse::refused_reason(RefusalReason::Rejected).parse(),
+        Ok(Err(RefusalReason::Rejected))
+    );
+    assert_eq!(
+        RemoteAuthResponse { result: None }.parse(),
+        Err(WireError::MissingResult)
+    );
+    assert_eq!(
+        RemoteAuthResponse::raw_xml(Vec::new()).parse(),
+        Err(WireError::InvalidRemoteAuthRawBytes {
+            actual: 0,
+            max: MAX_REMOTE_AUTH_RAW_BYTES,
+        })
+    );
+    assert_eq!(
+        RemoteAuthResponse::raw_xml(vec![b'x'; MAX_REMOTE_AUTH_RAW_BYTES + 1]).parse(),
+        Err(WireError::InvalidRemoteAuthRawBytes {
+            actual: MAX_REMOTE_AUTH_RAW_BYTES + 1,
+            max: MAX_REMOTE_AUTH_RAW_BYTES,
+        })
+    );
+    assert_eq!(AuthEventResponse::accepted().parse(), Ok(Ok(())));
+    assert_eq!(
+        AuthEventResponse::refused(RefusalCode::Rejected).parse(),
+        Ok(Err(RefusalReason::Rejected))
     );
 }
 

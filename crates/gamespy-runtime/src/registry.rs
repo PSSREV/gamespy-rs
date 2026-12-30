@@ -84,6 +84,26 @@ impl<P> SessionData<P> {
             .or_else(|| baseline_port(&self.baseline))
     }
 
+    /// Whether a heartbeat arriving from a different UDP source port (`peer`)
+    /// carries the same usable LAN endpoint (`localip0`, and `localport` when
+    /// both announce it) as this live session, proving a legitimate NAT
+    /// source-port rebind rather than a different console behind the same NAT.
+    pub fn matches_rebound_host(
+        &self,
+        peer: SocketAddr,
+        local_ip: std::net::Ipv4Addr,
+        local_port: Option<u16>,
+    ) -> bool {
+        use peer_nat_core::CanonicalAddr;
+        self.source.matches_rebound_host(
+            self.baseline.localip0,
+            self.local_port.or(self.baseline.localport),
+            peer,
+            local_ip,
+            local_port,
+        )
+    }
+
     /// Look up any present baseline or registered custom key as a [`qr2::FieldValue`].
     pub fn get(&self, key: &str) -> Option<qr2::FieldValue> {
         self.with_field(key, Clone::clone)

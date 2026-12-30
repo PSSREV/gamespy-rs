@@ -191,6 +191,8 @@ pub enum WireError {
     InvalidHostInstanceLength { actual: usize },
     #[error("invalid credential_id length {actual} (expected 32)")]
     InvalidCredentialIdLength { actual: usize },
+    #[error("invalid remote auth raw XML length {actual} (expected 1..={max})")]
+    InvalidRemoteAuthRawBytes { actual: usize, max: usize },
 }
 
 /// Unified outcome error for frontend RPC calls, separating non-fatal business refusals

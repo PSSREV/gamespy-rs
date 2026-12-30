@@ -74,6 +74,16 @@ pub struct Registration {
     /// and deferred_fields are also implicitly registered.
     #[prost(string, repeated, tag = "17")]
     pub registered_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Optional GP \login\ partnerid override when distinct from partner_code.
+    #[prost(int64, optional, tag = "18")]
+    pub gp_partner_id: ::core::option::Option<i64>,
+    /// Optional GP \login\ namespaceid override when distinct from namespace_id.
+    #[prost(int64, optional, tag = "19")]
+    pub gp_namespace_id: ::core::option::Option<i64>,
+    /// Optional additional AuthService wire dialects admitted for this title.
+    /// Standard dialect is always admitted.
+    #[prost(enumeration = "AuthDialect", repeated, tag = "20")]
+    pub auth_dialects: ::prost::alloc::vec::Vec<i32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RegisterRequest {
@@ -299,6 +309,70 @@ pub mod http_response {
         Refused(super::Refusal),
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RemoteAuthRequest {
+    #[prost(uint32, tag = "1")]
+    pub profile_id: u32,
+    #[prost(string, tag = "2")]
+    pub auth_token: ::prost::alloc::string::String,
+    #[prost(enumeration = "AuthDialect", tag = "3")]
+    pub dialect: i32,
+    #[prost(message, optional, tag = "4")]
+    pub peer: ::core::option::Option<IpAddress>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IssueNormal {}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RemoteAuthResponse {
+    #[prost(oneof = "remote_auth_response::Result", tags = "1, 2, 3")]
+    pub result: ::core::option::Option<remote_auth_response::Result>,
+}
+/// Nested message and enum types in `RemoteAuthResponse`.
+pub mod remote_auth_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        IssueNormal(super::IssueNormal),
+        #[prost(bytes, tag = "2")]
+        RawXml(::prost::alloc::vec::Vec<u8>),
+        #[prost(message, tag = "3")]
+        Refused(super::Refusal),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RemoteAuthIssued {
+    #[prost(uint32, tag = "1")]
+    pub profile_id: u32,
+    #[prost(string, tag = "2")]
+    pub auth_token: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GpLoginConfirmed {
+    #[prost(uint32, tag = "1")]
+    pub profile_id: u32,
+    #[prost(string, optional, tag = "2")]
+    pub auth_token: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AuthEventRequest {
+    #[prost(oneof = "auth_event_request::Event", tags = "1, 2")]
+    pub event: ::core::option::Option<auth_event_request::Event>,
+}
+/// Nested message and enum types in `AuthEventRequest`.
+pub mod auth_event_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "1")]
+        RemoteAuthIssued(super::RemoteAuthIssued),
+        #[prost(message, tag = "2")]
+        GpLoginConfirmed(super::GpLoginConfirmed),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AuthEventResponse {
+    #[prost(message, optional, tag = "1")]
+    pub outcome: ::core::option::Option<Outcome>,
+}
 /// Full original Competition SOAP/DIME body. No private authority key crosses RPC.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct VerifyCredentialRequest {
@@ -374,6 +448,8 @@ pub enum Method {
     Login = 101,
     Profile = 102,
     Http = 103,
+    RemoteAuth = 104,
+    AuthEvent = 105,
 }
 impl Method {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -395,6 +471,8 @@ impl Method {
             Self::Login => "METHOD_LOGIN",
             Self::Profile => "METHOD_PROFILE",
             Self::Http => "METHOD_HTTP",
+            Self::RemoteAuth => "METHOD_REMOTE_AUTH",
+            Self::AuthEvent => "METHOD_AUTH_EVENT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -413,6 +491,8 @@ impl Method {
             "METHOD_LOGIN" => Some(Self::Login),
             "METHOD_PROFILE" => Some(Self::Profile),
             "METHOD_HTTP" => Some(Self::Http),
+            "METHOD_REMOTE_AUTH" => Some(Self::RemoteAuth),
+            "METHOD_AUTH_EVENT" => Some(Self::AuthEvent),
             _ => None,
         }
     }
@@ -424,6 +504,7 @@ pub enum Capability {
     Login = 1,
     Profile = 2,
     Http = 3,
+    RemoteAuth = 4,
 }
 impl Capability {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -436,6 +517,7 @@ impl Capability {
             Self::Login => "CAPABILITY_LOGIN",
             Self::Profile => "CAPABILITY_PROFILE",
             Self::Http => "CAPABILITY_HTTP",
+            Self::RemoteAuth => "CAPABILITY_REMOTE_AUTH",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -445,6 +527,36 @@ impl Capability {
             "CAPABILITY_LOGIN" => Some(Self::Login),
             "CAPABILITY_PROFILE" => Some(Self::Profile),
             "CAPABILITY_HTTP" => Some(Self::Http),
+            "CAPABILITY_REMOTE_AUTH" => Some(Self::RemoteAuth),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuthDialect {
+    Unspecified = 0,
+    Standard = 1,
+    WithGameId = 2,
+}
+impl AuthDialect {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "AUTH_DIALECT_UNSPECIFIED",
+            Self::Standard => "AUTH_DIALECT_STANDARD",
+            Self::WithGameId => "AUTH_DIALECT_WITH_GAME_ID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "AUTH_DIALECT_UNSPECIFIED" => Some(Self::Unspecified),
+            "AUTH_DIALECT_STANDARD" => Some(Self::Standard),
+            "AUTH_DIALECT_WITH_GAME_ID" => Some(Self::WithGameId),
             _ => None,
         }
     }

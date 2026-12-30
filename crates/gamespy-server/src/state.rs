@@ -1,14 +1,14 @@
 use crate::{
     api::{
         Account, Accounts, ActiveAccountsRequest, ActiveAccountsResponse, ActiveHostsRequest,
-        ActiveHostsResponse, Capability, CredentialActiveRequest, CredentialActiveResponse, Host,
-        HostKey, Hosts, HttpRequest, LoginRequest, Message, Method, Outcome, ProfilePeerRequest,
-        ProfilePeerResponse, ProfileRequest, Refusal, RefusalCode, RefusalReason, Registration,
-        Request, Response, TicketRequest, TicketResponse, VerifyCredentialRequest,
-        VerifyCredentialResponse, WireError, active_accounts_response, active_hosts_response,
-        profile_peer_response, ticket_response, verify_credential_response,
+        ActiveHostsResponse, AuthDialect, AuthEventRequest, Capability, CredentialActiveRequest,
+        CredentialActiveResponse, Host, HostKey, Hosts, HttpRequest, LoginRequest, Message, Method,
+        Outcome, ProfilePeerRequest, ProfilePeerResponse, ProfileRequest, Refusal, RefusalCode,
+        RefusalReason, Registration, RemoteAuthDecision, RemoteAuthRequest, Request, Response,
+        TicketRequest, TicketResponse, VerifyCredentialRequest, VerifyCredentialResponse,
+        WireError, active_accounts_response, active_hosts_response, profile_peer_response,
+        ticket_response, verify_credential_response,
     },
-    auth_hooks::{AuthHookFactory, HookRegistration, TitleAuthHooks},
     credentials::{Credentials, ParsedRemoteAuthPolicy},
     rpc::{self, Failure, Peer},
 };
@@ -46,6 +46,13 @@ pub(crate) fn exactly_one<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
 /// dual-stack listeners and IPv4 reverse-proxy headers agree on peer identity.
 pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     ip.to_canonical()
+}
+
+pub(crate) fn is_valid_title_id(title_id: &str) -> bool {
+    (1..=64).contains(&title_id.len())
+        && title_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 pub(crate) fn is_valid_game_name(name: &str) -> bool {
@@ -101,6 +108,8 @@ pub(crate) struct TitleConfig {
     pub product_id: i64,
     pub partner_code: i64,
     pub namespace_id: i64,
+    pub gp_partner_id: i64,
+    pub gp_namespace_id: i64,
     pub secret_key: String,
     pub query_port: NonZeroU16,
     pub max_request_bytes: usize,
@@ -110,6 +119,8 @@ pub(crate) struct TitleConfig {
     pub registered_keys: HashSet<Arc<str>>,
     pub http_hosts: Vec<String>,
     pub http_enabled: bool,
+    pub remote_auth_enabled: bool,
+    pub admits_with_game_id: bool,
     pub detached_session: Option<session::DetachedPolicy>,
 }
 
@@ -117,7 +128,7 @@ impl TryFrom<Registration> for TitleConfig {
     type Error = &'static str;
 
     fn try_from(reg: Registration) -> Result<Self, Self::Error> {
-        if !crate::auth_hooks::is_valid_title_id(&reg.title_id) {
+        if !is_valid_title_id(&reg.title_id) {
             return Err("invalid title_id");
         }
         if !is_valid_game_name(&reg.game_name) {
@@ -127,6 +138,12 @@ impl TryFrom<Registration> for TitleConfig {
             || reg.product_id <= 0
             || reg.namespace_id < 0
             || reg.partner_code < 0
+            || reg
+                .gp_partner_id
+                .is_some_and(|v| !(0..=i64::from(i32::MAX)).contains(&v))
+            || reg
+                .gp_namespace_id
+                .is_some_and(|v| !(0..=i64::from(i32::MAX)).contains(&v))
             || !(1..=32).contains(&reg.secret_key.len())
             || !reg.secret_key.as_bytes().iter().all(u8::is_ascii_graphic)
         {
@@ -140,7 +157,10 @@ impl TryFrom<Registration> for TitleConfig {
                 .filter(|cap| {
                     matches!(
                         cap,
-                        Capability::Login | Capability::Profile | Capability::Http
+                        Capability::Login
+                            | Capability::Profile
+                            | Capability::Http
+                            | Capability::RemoteAuth
                     )
                 })
                 .ok_or("invalid frontend capabilities")?;
@@ -152,6 +172,19 @@ impl TryFrom<Registration> for TitleConfig {
             || !capabilities.contains(&Capability::Profile)
         {
             return Err("invalid frontend capabilities");
+        }
+
+        let mut auth_dialects = HashSet::with_capacity(reg.auth_dialects.len());
+        for raw in reg.auth_dialects {
+            let dialect = AuthDialect::try_from(raw)
+                .ok()
+                .filter(|dialect| {
+                    matches!(dialect, AuthDialect::Standard | AuthDialect::WithGameId)
+                })
+                .ok_or("invalid auth dialects")?;
+            if !auth_dialects.insert(dialect) {
+                return Err("invalid auth dialects");
+            }
         }
 
         if !(MIN_REQUEST_BYTES..=MAX_REQUEST_BYTES).contains(&reg.max_request_bytes)
@@ -208,6 +241,8 @@ impl TryFrom<Registration> for TitleConfig {
             game_name: reg.game_name,
             game_id: reg.game_id,
             product_id: reg.product_id,
+            gp_partner_id: reg.gp_partner_id.unwrap_or(reg.partner_code),
+            gp_namespace_id: reg.gp_namespace_id.unwrap_or(reg.namespace_id),
             partner_code: reg.partner_code,
             namespace_id: reg.namespace_id,
             secret_key: reg.secret_key,
@@ -218,12 +253,21 @@ impl TryFrom<Registration> for TitleConfig {
             registered_keys,
             http_hosts: reg.http_hosts,
             http_enabled: capabilities.contains(&Capability::Http),
+            remote_auth_enabled: capabilities.contains(&Capability::RemoteAuth),
+            admits_with_game_id: auth_dialects.contains(&AuthDialect::WithGameId),
             detached_session,
         })
     }
 }
 
 impl TitleConfig {
+    pub(crate) fn admits_dialect(&self, dialect: gamespy_proto::authservice::AuthDialect) -> bool {
+        match dialect {
+            gamespy_proto::authservice::AuthDialect::Standard => true,
+            gamespy_proto::authservice::AuthDialect::WithGameId => self.admits_with_game_id,
+        }
+    }
+
     pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
         self.title_id == other.title_id
             || self.game_id == other.game_id
@@ -282,19 +326,13 @@ pub struct Title {
     enabled: AtomicBool,
     pub tokens: session::TokenAuthority<Player, Random>,
     pub(crate) credentials: Option<Credentials>,
-    pub(crate) auth_hooks: TitleAuthHooks,
     hosts: Mutex<registry::SessionRegistry<Policy>>,
     owner: lifecycle::ScopeOwner,
     pub peer: Peer,
 }
 
 impl Title {
-    pub(crate) fn new(
-        config: TitleConfig,
-        peer: Peer,
-        credentials: Option<Credentials>,
-        auth_hooks: TitleAuthHooks,
-    ) -> Self {
+    pub(crate) fn new(config: TitleConfig, peer: Peer, credentials: Option<Credentials>) -> Self {
         let owner = lifecycle::ScopeOwner::new();
         let tokens =
             session::TokenAuthority::new_scoped(Random, session::AUTH_TOKEN_TTL, owner.handle());
@@ -302,7 +340,6 @@ impl Title {
             config,
             tokens,
             credentials,
-            auth_hooks,
             peer,
             owner,
             enabled: AtomicBool::new(true),
@@ -434,6 +471,88 @@ impl Title {
             })
             .await?
             .ok())
+    }
+
+    pub async fn remote_auth(
+        &self,
+        profile_id: u32,
+        auth_token: String,
+        dialect: gamespy_proto::authservice::AuthDialect,
+        peer: IpAddr,
+    ) -> Result<Option<RemoteAuthDecision>, Report<Failure>> {
+        if !self.config.remote_auth_enabled {
+            return Ok(Some(RemoteAuthDecision::IssueNormal));
+        }
+        let wire_dialect = match dialect {
+            gamespy_proto::authservice::AuthDialect::Standard => AuthDialect::Standard,
+            gamespy_proto::authservice::AuthDialect::WithGameId => AuthDialect::WithGameId,
+        };
+        match self
+            .invoke_report(RemoteAuthRequest {
+                profile_id,
+                auth_token,
+                dialect: wire_dialect as i32,
+                peer: Some(canonical_ip(peer).into()),
+            })
+            .await?
+        {
+            Ok(decision) => Ok(Some(decision)),
+            Err(_) => {
+                tracing::info!(
+                    service = "frontend",
+                    title = %self.config.title_id,
+                    event = "remote_auth_refused",
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn send_auth_event(&self, event: &'static str, request: AuthEventRequest) {
+        if !self.config.remote_auth_enabled {
+            return;
+        }
+        match self.invoke_report(request).await {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                tracing::info!(
+                    service = "frontend",
+                    title = %self.config.title_id,
+                    event = "auth_event_refused",
+                    auth_event = event,
+                    reason = reason.as_str(),
+                );
+            }
+            Err(report) => {
+                if *report.current_context() != Failure::Capacity {
+                    tracing::warn!(
+                        service = "frontend",
+                        event = "failure",
+                        category = report.current_context().category(),
+                        frontend = %self.config.title_id,
+                        operation = ?Method::AuthEvent,
+                        auth_event = event,
+                        error = %crate::report::flatten(&report),
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn notify_remote_auth_issued(&self, profile_id: u32, auth_token: String) {
+        self.send_auth_event(
+            "remote_auth_issued",
+            AuthEventRequest::remote_auth_issued(profile_id, auth_token),
+        )
+        .await;
+    }
+
+    pub async fn notify_gp_login_confirmed(&self, profile_id: u32, auth_token: Option<&str>) {
+        self.send_auth_event(
+            "gp_login_confirmed",
+            AuthEventRequest::gp_login_confirmed(profile_id, auth_token.map(str::to_owned)),
+        )
+        .await;
     }
 
     pub fn query(
@@ -859,7 +978,6 @@ pub struct TitleTicket<'a> {
     title: &'a Title,
     ticket: session::LoginTicket<'a, Player, Random>,
     auth_token: Option<String>,
-    profile_id: u32,
 }
 
 pub struct ActiveTitleTicket<'a> {
@@ -897,7 +1015,6 @@ impl<'a> gp::Ticket for TitleTicket<'a> {
                 since_last_login_ms = report.since_last_login.map(saturating_millis),
             );
         }
-        self.title.auth_hooks.on_gp_login_confirmed(self.profile_id);
         ActiveTitleTicket {
             title: self.title,
             ticket: Some(active),
@@ -997,13 +1114,11 @@ impl Title {
         &'a self,
         ticket: session::LoginTicket<'a, Player, Random>,
         auth_token: Option<String>,
-        profile_id: u32,
     ) -> TitleTicket<'a> {
         TitleTicket {
             title: self,
             ticket,
             auth_token,
-            profile_id,
         }
     }
 }
@@ -1013,20 +1128,12 @@ impl gp::Backend for Title {
     type Ticket<'a> = TitleTicket<'a>;
 
     fn accepts_login(&self, login: &gamespy_proto::gp::LoginRequest<'_>, game: i64) -> bool {
-        let expected_partner_id = self
-            .auth_hooks
-            .gp_partner_id_override()
-            .unwrap_or(self.config.partner_code);
-        let expected_namespace_id = self
-            .auth_hooks
-            .gp_namespace_id_override()
-            .unwrap_or(self.config.namespace_id);
         self.active()
             && game == self.config.game_id
             && [
                 (login.product_id, self.config.product_id),
-                (login.partner_id, expected_partner_id),
-                (login.namespace_id, expected_namespace_id),
+                (login.partner_id, self.config.gp_partner_id),
+                (login.namespace_id, self.config.gp_namespace_id),
             ]
             .into_iter()
             .all(|(sent, expected)| sent.is_none_or(|value| i64::from(value) == expected))
@@ -1046,12 +1153,11 @@ impl gp::Backend for Title {
         record: Self::Record,
         peer: IpAddr,
     ) -> Result<Self::Ticket<'_>, String> {
-        let profile_id = record.account.0.profile_id;
         let ticket = self
             .tokens
             .issue_login_ticket_for_peer(record, canonical_ip(peer))
             .map_err(|_| "ticket authority closed".to_owned())?;
-        Ok(self.new_ticket(ticket, None, profile_id))
+        Ok(self.new_ticket(ticket, None))
     }
 
     fn issue_login_ticket_for_preauth(
@@ -1061,13 +1167,12 @@ impl gp::Backend for Title {
         auth_token: &str,
     ) -> Result<Self::Ticket<'_>, String> {
         let peer = canonical_ip(peer);
-        let profile_id = record.account.0.profile_id;
         let ticket = self
             .tokens
             .issue_login_ticket_for_preauth(record, peer, auth_token)
             .map_err(|_| "ticket authority closed".to_owned())?;
         self.touch_credential_token(auth_token);
-        Ok(self.new_ticket(ticket, Some(auth_token.to_owned()), profile_id))
+        Ok(self.new_ticket(ticket, Some(auth_token.to_owned())))
     }
 
     fn account_for_profile(&self, _: u32) -> Option<gp::Profile> {
@@ -1095,6 +1200,10 @@ impl gp::Backend for Title {
                 None
             }
         }
+    }
+
+    async fn on_login_delivered(&self, profile_id: u32, auth_token: Option<&str>) {
+        self.notify_gp_login_confirmed(profile_id, auth_token).await;
     }
 
     fn fill_random(&self, bytes: &mut [u8]) -> Result<(), String> {
@@ -1153,6 +1262,21 @@ impl discovery::Backend for Title {
                 Some(_) => discovery::LiveSource::OtherSource,
                 None => discovery::LiveSource::None,
             }
+        })
+    }
+
+    fn matches_rebound_host(
+        &self,
+        id: &registry::SessionId,
+        peer: SocketAddr,
+        local_ip: std::net::Ipv4Addr,
+        local_port: Option<u16>,
+        now: Instant,
+    ) -> bool {
+        self.with_active_hosts(false, |hosts| {
+            hosts
+                .live_entry(id, now)
+                .is_some_and(|data| data.matches_rebound_host(peer, local_ip, local_port))
         })
     }
 
@@ -1241,7 +1365,6 @@ impl discovery::Backend for Title {
 pub struct Registry {
     titles: Mutex<HashMap<String, Arc<Title>>>,
     remote_auth: Option<(Verifier, ParsedRemoteAuthPolicy)>,
-    auth_hook_factories: Vec<Box<dyn AuthHookFactory>>,
 }
 
 impl Registry {
@@ -1249,16 +1372,7 @@ impl Registry {
         Self {
             titles: Mutex::default(),
             remote_auth,
-            auth_hook_factories: Vec::new(),
         }
-    }
-
-    pub(crate) fn with_auth_hook_factories(
-        mut self,
-        factories: Vec<Box<dyn AuthHookFactory>>,
-    ) -> Self {
-        self.auth_hook_factories = factories;
-        self
     }
 
     pub fn snapshot(&self) -> Vec<Arc<Title>> {
@@ -1344,14 +1458,7 @@ impl Registry {
                 Credentials::new(verifier.clone(), policy.clone())
             })
             .transpose()?;
-        let auth_hooks = TitleAuthHooks::from_factories(
-            &self.auth_hook_factories,
-            &HookRegistration {
-                config: &config,
-                has_remote_auth: credentials.is_some(),
-            },
-        );
-        let title = Arc::new(Title::new(config, peer, credentials, auth_hooks));
+        let title = Arc::new(Title::new(config, peer, credentials));
         titles.insert(title.config.title_id.clone(), title.clone());
         tracing::info!(service = "frontend", title = %title.config.title_id, event = "registered");
         Ok(title)
@@ -1479,7 +1586,16 @@ mod tests {
 
         let mut with_http = valid_registration();
         with_http.capabilities.push(Capability::Http as i32);
-        assert!(TitleConfig::try_from(with_http).unwrap().http_enabled);
+        with_http.capabilities.push(Capability::RemoteAuth as i32);
+        with_http.gp_partner_id = Some(33);
+        with_http.gp_namespace_id = Some(40);
+        with_http.auth_dialects = vec![AuthDialect::WithGameId as i32];
+        let parsed_ext = TitleConfig::try_from(with_http).unwrap();
+        assert!(parsed_ext.http_enabled);
+        assert!(parsed_ext.remote_auth_enabled);
+        assert_eq!(parsed_ext.gp_partner_id, 33);
+        assert_eq!(parsed_ext.gp_namespace_id, 40);
+        assert!(parsed_ext.admits_with_game_id);
 
         // Legacy `max_tokens` wire field is accepted regardless of value.
         for legacy_max_tokens in [0, 1, u32::MAX] {
@@ -1488,13 +1604,24 @@ mod tests {
             assert!(TitleConfig::try_from(reg).is_ok());
         }
 
-        let invalid_cases: [fn(&mut Registration); 6] = [
+        let invalid_cases: [fn(&mut Registration); 12] = [
             |r| r.capabilities.push(Capability::Login as i32),
             |r| r.capabilities.push(Capability::Unspecified as i32),
             |r| r.capabilities = vec![Capability::Login as i32],
             |r| r.query_port = 0,
             |r| r.query_port = u32::from(u16::MAX) + 1,
             |r| r.detached_session_ttl_seconds = MAX_DETACHED_SESSION_TTL_SECONDS + 1,
+            |r| r.gp_partner_id = Some(-1),
+            |r| r.gp_partner_id = Some(i64::from(i32::MAX) + 1),
+            |r| r.gp_namespace_id = Some(-1),
+            |r| r.auth_dialects = vec![AuthDialect::Unspecified as i32],
+            |r| r.auth_dialects = vec![99],
+            |r| {
+                r.auth_dialects = vec![
+                    AuthDialect::WithGameId as i32,
+                    AuthDialect::WithGameId as i32,
+                ]
+            },
         ];
         for mutate in invalid_cases {
             let mut reg = valid_registration();

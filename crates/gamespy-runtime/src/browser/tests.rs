@@ -1380,3 +1380,149 @@ async fn no_server_list_server_info_omits_has_keys_flag_and_delivers_full_rules(
     client.shutdown().await.unwrap();
     server_task.await.unwrap();
 }
+
+#[test]
+fn entry_nat_sets_unsolicited_udp_for_natneg_zero_and_falls_back_to_localip1() {
+    // Explicit natneg=0 sets ENTRY_UNSOLICITED_UDP (0x01) and falls back to localip1.
+    let baseline = gamespy_proto::qr2::BaselineKeys {
+        natneg: Some(false),
+        localip0: Some(std::net::Ipv4Addr::UNSPECIFIED),
+        localip1: Some(std::net::Ipv4Addr::new(192, 168, 2, 15)),
+        localport: Some(7777),
+        ..Default::default()
+    };
+    let nat = entry_nat(false, None, &baseline);
+    assert!(nat.unsolicited_udp);
+    assert!(!nat.connect_negotiate);
+    assert_eq!(nat.private_ip, Some([192, 168, 2, 15]));
+    assert_eq!(nat.private_port, Some(7777));
+    assert_eq!(
+        nat.flags(),
+        browser_response::ENTRY_UNSOLICITED_UDP
+            | browser_response::ENTRY_HAS_PRIVATE_IP
+            | browser_response::ENTRY_HAS_PRIVATE_PORT
+    );
+
+    // Omitted natneg sets neither CONNECT_NEGOTIATE nor UNSOLICITED_UDP.
+    let omitted = entry_nat(false, None, &gamespy_proto::qr2::BaselineKeys::default());
+    assert!(!omitted.unsolicited_udp);
+    assert!(!omitted.connect_negotiate);
+    assert_eq!(omitted.flags(), 0);
+}
+
+#[test]
+fn colliding_same_nat_hosts_are_disambiguated_by_source_port() {
+    let source1 = SocketAddr::from(([203, 0, 113, 10], 5476));
+    let source2 = SocketAddr::from(([203, 0, 113, 10], 41002));
+    let registry = Arc::new(Registry {
+        entries: vec![
+            (
+                SessionId::new(source1, [1, 2, 3, 4]),
+                make_session(
+                    source1,
+                    5476,
+                    Some(6500),
+                    &[
+                        ("hostname", "HostOne"),
+                        ("hostport", "5476"),
+                        ("natneg", "1"),
+                        ("localip0", "192.168.1.10"),
+                        ("localport", "6500"),
+                    ],
+                ),
+            ),
+            (
+                SessionId::new(source2, [5, 6, 7, 8]),
+                make_session(
+                    source2,
+                    5476,
+                    Some(6500),
+                    &[
+                        ("hostname", "HostTwo"),
+                        ("hostport", "5476"),
+                        ("natneg", "1"),
+                        ("localip0", "192.168.1.11"),
+                        ("localport", "6500"),
+                    ],
+                ),
+            ),
+        ],
+        listings: AtomicUsize::new(0),
+        indexed: false,
+        events: Mutex::new(Vec::new()),
+    });
+    let shared: SharedRegistry = registry.clone();
+    let request = list_request("kaosmpr", 0x80, Some(8));
+    let (_, _, _, listed) =
+        build_list_reply(&request, "secret", IpAddr::from([198, 51, 100, 5]), &shared)
+            .expect("list reply");
+    assert_eq!(listed, 2);
+    assert!(registry.said("entry trace: address=203.0.113.10 port=5476"));
+    assert!(registry.said("entry trace: address=203.0.113.10 port=41002"));
+
+    // Both ports resolve unambiguously back to their distinct hosts through the
+    // real SessionRegistry::locate_ref / select_located_index path (even when
+    // Host 2 has a fresher last_seen timestamp than Host 1!).
+    let mut real_registry = crate::registry::SessionRegistry::<NoopRegistryPolicy>::new();
+    let t0 = Instant::now();
+    real_registry.heartbeat(registry.entries[0].0, registry.entries[0].1.clone(), t0);
+    real_registry.heartbeat(
+        registry.entries[1].0,
+        registry.entries[1].1.clone(),
+        t0 + Duration::from_secs(1),
+    );
+    let now = t0 + Duration::from_secs(2);
+    let (id1, _) = real_registry
+        .locate_ref([203, 0, 113, 10], Some(5476), 6500, now)
+        .unwrap();
+    let (id2, _) = real_registry
+        .locate_ref([203, 0, 113, 10], Some(41002), 6500, now)
+        .unwrap();
+    assert_eq!(id1.instance_key, [1, 2, 3, 4]);
+    assert_eq!(id2.instance_key, [5, 6, 7, 8]);
+}
+
+#[derive(Default)]
+struct NoopRegistryPolicy;
+
+impl crate::registry::Policy for NoopRegistryPolicy {
+    type Preferences = ();
+    fn heartbeat(&mut self, _: SessionId, _: &mut SessionData<()>, _: Instant) {}
+    fn keepalive(&mut self, _: SessionId, _: &SessionData<()>, _: Instant) {}
+}
+
+#[test]
+fn relay_private_ip_fallback_matches_only_same_public_ip() {
+    let host_public = SocketAddr::from(([203, 0, 113, 20], 41234));
+    let registry = Arc::new(Registry {
+        entries: vec![(
+            SessionId::new(host_public, INSTANCE_KEY),
+            make_session(
+                host_public,
+                7777,
+                Some(6500),
+                &[
+                    ("hostname", "LanHost"),
+                    ("hostport", "7777"),
+                    ("natneg", "1"),
+                    ("localip0", "192.168.1.50"),
+                    ("localport", "6500"),
+                ],
+            ),
+        )],
+        listings: AtomicUsize::new(0),
+        indexed: false,
+        events: Mutex::new(Vec::new()),
+    });
+    let shared: SharedRegistry = registry;
+    let now = Instant::now();
+
+    // Same public IP client naming host's private IP succeeds.
+    let same_nat_peer = SocketAddr::from(([203, 0, 113, 20], 55555));
+    let matched = locate_same_nat_private(&shared, same_nat_peer, [192, 168, 1, 50], 6500, now);
+    assert_eq!(matched.unwrap().0.instance_key, INSTANCE_KEY);
+
+    // Different public IP client naming the same private IP is refused (no cross-NAT reflection).
+    let remote_peer = SocketAddr::from(([198, 51, 100, 99], 55555));
+    assert!(locate_same_nat_private(&shared, remote_peer, [192, 168, 1, 50], 6500, now).is_none());
+}

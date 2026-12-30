@@ -450,6 +450,8 @@ pub fn build_ban_response(result: u32, profile_id: u64, platform_id: u64, banned
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportValue {
     Int(i32),
+    Short(i16),
+    Byte(u8),
     Int64(i64),
     /// Preserve the exact IEEE-754 payload without rounding or accepting it
     /// as an integer stat. A field's game schema decides whether it is usable.
@@ -639,8 +641,9 @@ fn counted_fields(cursor: &mut Cursor<'_>, total: &mut usize) -> Result<Vec<KeyV
 }
 
 fn fields(cursor: &mut Cursor<'_>, count: usize) -> Result<Vec<KeyValue>, Error> {
-    // Each numeric field consumes at least eight bytes; permit string fields
-    // too, but cap allocation by the report's own bounded bytes.
+    // Each field consumes at least five bytes (u16 key + u16 kind + >=1-byte
+    // payload for Byte or empty String); cap allocation by the report's own
+    // bounded bytes.
     if count > MAX_REPORT_BYTES / 4 {
         return Err(Error::InvalidSection);
     }
@@ -654,6 +657,8 @@ fn fields(cursor: &mut Cursor<'_>, count: usize) -> Result<Vec<KeyValue>, Error>
         let kind = cursor.u16()?;
         let value = match kind {
             0 => ReportValue::Int(cursor.u32()? as i32),
+            1 => ReportValue::Short(cursor.u16()? as i16),
+            2 => ReportValue::Byte(cursor.byte()?),
             3 => {
                 let length = cursor.varint()? as usize;
                 let text =

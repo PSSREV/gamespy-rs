@@ -39,10 +39,14 @@ pub(crate) fn select_located_index<P, D: std::borrow::Borrow<SessionData<P>>>(
             .iter()
             .position(|(_, data)| pred(data.borrow(), port))
     };
-    // Pass 1: exact advertised / local / key port match (publicport / hostport / localport).
-    // Pass 2: fallback to UDP source port only when no host explicitly advertised `port`.
-    // Pass 3: default query port fallback (preferring hosts with no explicit port).
-    find(has_explicit_port)
+    // Pass 1: exact advertised/local/key port AND matching UDP source port
+    // (disambiguates when two hosts behind one NAT share hostport and one got
+    // its port preserved by the NAT).
+    // Pass 2: exact advertised / local / key port match (publicport / hostport / localport).
+    // Pass 3: fallback to UDP source port when no host explicitly advertised `port`.
+    // Pass 4: default query port fallback (preferring hosts with no explicit port).
+    find(|data, p| has_explicit_port(data, p) && data.source.port() == p)
+        .or_else(|| find(has_explicit_port))
         .or_else(|| find(|data, p| data.source.port() == p))
         .or_else(|| {
             (port == query_port).then(|| {
@@ -110,6 +114,23 @@ pub trait Backend: Observer + Sync {
             Some(_) => LiveSource::OtherSource,
             None => LiveSource::None,
         }
+    }
+    /// Whether `id` currently belongs to a live session on another source port
+    /// whose announced `localip0` (and `localport` when both specify it)
+    /// matches an incoming heartbeat, proving a legitimate NAT source-port
+    /// rebind by the same host. Override to avoid cloning all listable sessions.
+    fn matches_rebound_host(
+        &self,
+        id: &SessionId,
+        peer: SocketAddr,
+        local_ip: std::net::Ipv4Addr,
+        local_port: Option<u16>,
+        now: Instant,
+    ) -> bool {
+        self.listable(now)
+            .into_iter()
+            .find(|(held, _)| held == id)
+            .is_some_and(|(_, data)| data.matches_rebound_host(peer, local_ip, local_port))
     }
     fn listable(&self, now: Instant) -> Vec<(SessionId, SessionData)>;
     /// The one listable session a browser follow-up names, if it is known.

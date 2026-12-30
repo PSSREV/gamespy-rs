@@ -867,7 +867,13 @@ fn relay_to_host(
     // behaviour that works today. Which of the two matched is recorded.
     let (matched_on, target) = match registry.locate(address, Some(port), now) {
         Some(found) => ("address_and_port", Some(found)),
-        None => ("address_only_fallback", registry.locate(address, None, now)),
+        None => match registry.locate(address, None, now) {
+            Some(found) => ("address_only_fallback", Some(found)),
+            None => (
+                "private_ip_same_nat_fallback",
+                locate_same_nat_private(registry, peer, address, port, now),
+            ),
+        },
     };
     let Some((id, data)) = target else {
         registry.peer_event(
@@ -1004,7 +1010,12 @@ async fn answer_server_info(
         );
         return true;
     };
-    let host_port = data.effective_port();
+    let host_port =
+        if data.effective_port() != Some(port) && data.source.port() == port && port != 0 {
+            Some(port)
+        } else {
+            data.effective_port()
+        };
     let nat = entry_nat(data.natneg, data.local_port, &data.baseline);
 
     // The client asked for this server's *non-advertised* data: the
@@ -1074,6 +1085,39 @@ pub async fn read_request(stream: &mut crate::tcp::Connection) -> Option<Vec<u8>
     Some(buffered)
 }
 
+/// Match a relay request naming a private LAN IPv4 address strictly against
+/// live hosts that share `peer`'s public IP and advertised that private IP in
+/// `localip0` or `localip1`. Never matches across public IPs, so a client cannot
+/// use this path to probe or reflect to another network.
+fn locate_same_nat_private(
+    registry: &SharedRegistry,
+    peer: SocketAddr,
+    address: [u8; 4],
+    port: u16,
+    now: Instant,
+) -> Option<(crate::registry::SessionId, crate::registry::SessionData)> {
+    let target_ip = std::net::Ipv4Addr::from(address);
+    if !target_ip.is_private() && !target_ip.is_link_local() {
+        return None;
+    }
+    let peer_ip = crate::net::canonical_ip(peer.ip());
+    let mut matches: Vec<_> = registry
+        .listable(now)
+        .into_iter()
+        .filter(|(id, data)| {
+            crate::net::canonical_ip(id.peer_ip) == peer_ip
+                && (data.baseline.localip0 == Some(target_ip)
+                    || data.baseline.localip1 == Some(target_ip))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let index = crate::discovery::select_located_index(&matches, Some(port), registry.query_port())
+        .unwrap_or(0);
+    Some(matches.swap_remove(index))
+}
+
 /// Derive GameSpy ServerBrowser entry NAT flags and private endpoint metadata
 /// from a host's typed QR2 baseline data (`sb_internal.h` / `sb_serverbrowsing.c`).
 fn entry_nat(
@@ -1082,16 +1126,43 @@ fn entry_nat(
     baseline: &qr2::BaselineKeys,
 ) -> browser_response::EntryNat {
     let connect_negotiate = natneg || baseline.natneg == Some(true);
-    let private_ip = baseline
-        .localip0
-        .filter(|&ip| crate::net::is_usable_ipv4(ip))
+    let unsolicited_udp = !connect_negotiate && baseline.natneg == Some(false);
+    let private_ip = [baseline.localip0, baseline.localip1]
+        .into_iter()
+        .flatten()
+        .find(|&ip| crate::net::is_usable_ipv4(ip))
         .map(|ip| ip.octets());
     let private_port =
         private_ip.and_then(|_| local_port.or(baseline.localport).filter(|&port| port != 0));
     browser_response::EntryNat {
+        unsolicited_udp,
         connect_negotiate,
         private_ip,
         private_port,
+    }
+}
+
+/// When two or more listed sessions share the exact same `(address, port)`
+/// (for instance, two consoles behind one NAT or ISP CGNAT advertising the same
+/// `hostport`), clients key entries by `(publicip, publicport)` and would
+/// collapse them into one host. Disambiguate colliding entries with their
+/// distinct non-zero observed UDP source ports while leaving single hosts and
+/// non-colliding pairs untouched.
+fn disambiguate_colliding_ports(sessions: &mut [ListedSession]) {
+    use peer_nat_core::DisambiguatePorts;
+    let resolved: Vec<Option<u16>> = sessions
+        .iter()
+        .map(|(address, port, _, data)| {
+            (
+                std::net::Ipv4Addr::from(*address),
+                *port,
+                data.source.port(),
+            )
+        })
+        .disambiguate_colliding_ports()
+        .collect();
+    for ((_, port, _, _), next_port) in sessions.iter_mut().zip(resolved) {
+        *port = next_port;
     }
 }
 
@@ -1194,6 +1265,7 @@ pub fn build_list_reply(
             sessions.truncate(max);
         }
     }
+    disambiguate_colliding_ports(&mut sessions);
 
     // With nothing to list, send the byte-for-byte reply a console already
     // accepted in attempt 5: no keys, no value table, no servers. Otherwise

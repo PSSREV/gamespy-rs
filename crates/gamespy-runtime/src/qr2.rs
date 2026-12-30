@@ -1062,12 +1062,28 @@ fn admit(
     let id = SessionId::new(peer, instance_key);
     let admit_now = Instant::now();
     if registry.live_source(&id, peer, admit_now) == LiveSource::OtherSource {
+        let is_rebind = pending.snapshot.baseline.localip0.is_some_and(|local_ip| {
+            registry.matches_rebound_host(
+                &id,
+                peer,
+                local_ip,
+                pending.snapshot.local_port,
+                admit_now,
+            )
+        });
+        if !is_rebind {
+            registry.peer_event(
+                "qr2",
+                peer,
+                "challenge response refused: another live source socket already owns this instance key",
+            );
+            return;
+        }
         registry.peer_event(
             "qr2",
             peer,
-            "challenge response refused: another live source socket already owns this instance key",
+            "verified host rebound its NAT source port with matching LAN identity; updating source mapping",
         );
-        return;
     }
     let key_count = pending.snapshot.key_count();
     registry.heartbeat(id, pending.snapshot, admit_now);

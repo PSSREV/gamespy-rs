@@ -17,12 +17,20 @@ enum Method {
   METHOD_LOGIN = 101;
   METHOD_PROFILE = 102;
   METHOD_HTTP = 103;
+  METHOD_REMOTE_AUTH = 104;
+  METHOD_AUTH_EVENT = 105;
 }
 enum Capability {
   CAPABILITY_UNSPECIFIED = 0;
   CAPABILITY_LOGIN = 1;
   CAPABILITY_PROFILE = 2;
   CAPABILITY_HTTP = 3;
+  CAPABILITY_REMOTE_AUTH = 4;
+}
+enum AuthDialect {
+  AUTH_DIALECT_UNSPECIFIED = 0;
+  AUTH_DIALECT_STANDARD = 1;
+  AUTH_DIALECT_WITH_GAME_ID = 2;
 }
 enum Assurance {
   ASSURANCE_UNSPECIFIED = 0;
@@ -69,6 +77,13 @@ message Registration {
   // this title alongside standard baseline QR2 keys. Keys in boolean_fields
   // and deferred_fields are also implicitly registered.
   repeated string registered_keys = 17;
+  // Optional GP \login\ partnerid override when distinct from partner_code.
+  optional int64 gp_partner_id = 18;
+  // Optional GP \login\ namespaceid override when distinct from namespace_id.
+  optional int64 gp_namespace_id = 19;
+  // Optional additional AuthService wire dialects admitted for this title.
+  // Standard dialect is always admitted.
+  repeated AuthDialect auth_dialects = 20;
 }
 message RegisterRequest { Registration registration = 1; }
 message RegisterResponse { Outcome outcome = 1; }
@@ -112,6 +127,35 @@ message ProfileRequest { uint32 profile_id = 1; }
 message ProfileResponse { oneof result { Account account = 1; Refusal refused = 2; } }
 message HttpRequest { bytes raw = 1; SocketAddress peer = 2; }
 message HttpResponse { oneof result { bytes raw = 1; Refusal refused = 2; } }
+message RemoteAuthRequest {
+  uint32 profile_id = 1;
+  string auth_token = 2;
+  AuthDialect dialect = 3;
+  IpAddress peer = 4;
+}
+message IssueNormal {}
+message RemoteAuthResponse {
+  oneof result {
+    IssueNormal issue_normal = 1;
+    bytes raw_xml = 2;
+    Refusal refused = 3;
+  }
+}
+message RemoteAuthIssued {
+  uint32 profile_id = 1;
+  string auth_token = 2;
+}
+message GpLoginConfirmed {
+  uint32 profile_id = 1;
+  optional string auth_token = 2;
+}
+message AuthEventRequest {
+  oneof event {
+    RemoteAuthIssued remote_auth_issued = 1;
+    GpLoginConfirmed gp_login_confirmed = 2;
+  }
+}
+message AuthEventResponse { Outcome outcome = 1; }
 
 // Full original Competition SOAP/DIME body. No private authority key crosses RPC.
 message VerifyCredentialRequest {

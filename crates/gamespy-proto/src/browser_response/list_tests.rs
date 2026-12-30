@@ -300,6 +300,7 @@ fn list_payload_with_nat_encodes_flags_and_private_address_in_sdk_order() {
         connect_negotiate: true,
         private_ip: Some([192, 168, 1, 50]),
         private_port: Some(6500),
+        ..EntryNat::default()
     };
     let payload = list_payload_with_nat(
         [203, 0, 113, 10],
@@ -343,9 +344,20 @@ fn list_payload_with_nat_encodes_flags_and_private_address_in_sdk_order() {
             connect_negotiate: true,
             private_ip: None,
             private_port: Some(6500),
+            ..EntryNat::default()
         }
         .flags(),
         ENTRY_CONNECT_NEGOTIATE
+    );
+
+    // Direct-connect flag (`ENTRY_UNSOLICITED_UDP`) sets 0x01 with no extra wire bytes.
+    assert_eq!(
+        EntryNat {
+            unsolicited_udp: true,
+            ..EntryNat::default()
+        }
+        .flags(),
+        ENTRY_UNSOLICITED_UDP
     );
 }
 

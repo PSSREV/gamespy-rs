@@ -81,6 +81,9 @@ pub fn registration(title: &str, id: i64) -> Registration {
         ],
         detached_session_ttl_seconds: 0,
         registered_keys: vec![],
+        gp_partner_id: None,
+        gp_namespace_id: None,
+        auth_dialects: vec![],
     }
 }
 pub fn account() -> Account {

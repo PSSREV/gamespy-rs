@@ -20,6 +20,8 @@ pub const CLOSE_ERROR_CODE: u32 = 1;
 /// Longest account nickname carryable across GP `\uniquenick\` and AuthService
 /// `<uniquenick>` without client-side truncation (`GP_UNIQUENICK_LEN - 1`).
 pub const MAX_ACCOUNT_NICK_BYTES: usize = 20;
+/// Maximum raw XML response size returned by a frontend for `Method::RemoteAuth`.
+pub const MAX_REMOTE_AUTH_RAW_BYTES: usize = 64 * 1024;
 
 /// Encodes a [`Method`] into its 4-byte big-endian wire prefix.
 pub const fn encode_method_prefix(method: Method) -> [u8; METHOD_PREFIX_BYTES] {
@@ -70,6 +72,8 @@ methods! {
     LoginRequest => LoginResponse, Login;
     ProfileRequest => ProfileResponse, Profile;
     HttpRequest => HttpResponse, Http;
+    RemoteAuthRequest => RemoteAuthResponse, RemoteAuth;
+    AuthEventRequest => AuthEventResponse, AuthEvent;
 }
 
 impl Refusal {
@@ -122,6 +126,103 @@ outcome_responses! {
     RegisterResponse,
     DeregisterResponse,
     CredentialActiveResponse,
+    AuthEventResponse,
+}
+
+/// Validated decision returned by a frontend for [`Method::RemoteAuth`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteAuthDecision {
+    IssueNormal,
+    RawXml(Vec<u8>),
+}
+
+impl RemoteAuthResponse {
+    pub fn issue_normal() -> Self {
+        Self {
+            result: Some(remote_auth_response::Result::IssueNormal(IssueNormal {})),
+        }
+    }
+
+    pub fn raw_xml(bytes: Vec<u8>) -> Self {
+        Self {
+            result: Some(remote_auth_response::Result::RawXml(bytes)),
+        }
+    }
+
+    pub fn refused(code: RefusalCode) -> Self {
+        Self {
+            result: Some(remote_auth_response::Result::Refused(Refusal {
+                code: code as i32,
+            })),
+        }
+    }
+
+    pub fn refused_reason(reason: RefusalReason) -> Self {
+        Self {
+            result: Some(remote_auth_response::Result::Refused(reason.into())),
+        }
+    }
+}
+
+impl Response for RemoteAuthResponse {
+    type Output = RemoteAuthDecision;
+
+    fn parse(self) -> Result<Result<Self::Output, RefusalReason>, WireError> {
+        match self.result {
+            Some(remote_auth_response::Result::IssueNormal(_)) => {
+                Ok(Ok(RemoteAuthDecision::IssueNormal))
+            }
+            Some(remote_auth_response::Result::RawXml(bytes)) => {
+                if bytes.is_empty() || bytes.len() > MAX_REMOTE_AUTH_RAW_BYTES {
+                    return Err(WireError::InvalidRemoteAuthRawBytes {
+                        actual: bytes.len(),
+                        max: MAX_REMOTE_AUTH_RAW_BYTES,
+                    });
+                }
+                Ok(Ok(RemoteAuthDecision::RawXml(bytes)))
+            }
+            Some(remote_auth_response::Result::Refused(refusal)) => Ok(Err(refusal.parse()?)),
+            None => Err(WireError::MissingResult),
+        }
+    }
+}
+
+impl AuthEventRequest {
+    pub fn remote_auth_issued(profile_id: u32, auth_token: String) -> Self {
+        Self {
+            event: Some(auth_event_request::Event::RemoteAuthIssued(
+                RemoteAuthIssued {
+                    profile_id,
+                    auth_token,
+                },
+            )),
+        }
+    }
+
+    pub fn gp_login_confirmed(profile_id: u32, auth_token: Option<String>) -> Self {
+        Self {
+            event: Some(auth_event_request::Event::GpLoginConfirmed(
+                GpLoginConfirmed {
+                    profile_id,
+                    auth_token,
+                },
+            )),
+        }
+    }
+}
+
+impl AuthEventResponse {
+    pub fn accepted() -> Self {
+        Self {
+            outcome: Some(Outcome::accepted()),
+        }
+    }
+
+    pub fn refused(code: RefusalCode) -> Self {
+        Self {
+            outcome: Some(Outcome::refused(code)),
+        }
+    }
 }
 
 macro_rules! result_responses {

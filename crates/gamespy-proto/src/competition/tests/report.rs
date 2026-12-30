@@ -307,3 +307,142 @@ fn teamed_report_rejects_malformed_headers_sections_and_duplicate_keys() {
     let trailing_report = build_teamed_report(0, 2, &[], &[0, 1], 0, &[], 1, &trailing);
     assert_eq!(parse_report(&trailing_report), Err(Error::InvalidSection));
 }
+
+#[test]
+fn decodes_short_and_byte_values_and_enforces_truncation_and_checksum() {
+    let mut global_data = Vec::new();
+    // Global key 10: kind 1 (Short = -12345i16, big-endian)
+    global_data.extend_from_slice(&10u16.to_be_bytes());
+    global_data.extend_from_slice(&1u16.to_be_bytes());
+    global_data.extend_from_slice(&(-12_345i16).to_be_bytes());
+    // Global key 11: kind 2 (Byte = 0xff)
+    global_data.extend_from_slice(&11u16.to_be_bytes());
+    global_data.extend_from_slice(&2u16.to_be_bytes());
+    global_data.push(0xff);
+
+    let mut player_data = Vec::new();
+    player_data.extend_from_slice(&4u16.to_be_bytes());
+    // Player key 1: kind 1 (Short = i16::MIN)
+    player_data.extend_from_slice(&1u16.to_be_bytes());
+    player_data.extend_from_slice(&1u16.to_be_bytes());
+    player_data.extend_from_slice(&i16::MIN.to_be_bytes());
+    // Player key 2: kind 1 (Short = 0x0102)
+    player_data.extend_from_slice(&2u16.to_be_bytes());
+    player_data.extend_from_slice(&1u16.to_be_bytes());
+    player_data.extend_from_slice(&0x0102i16.to_be_bytes());
+    // Player key 3: kind 2 (Byte = 0)
+    player_data.extend_from_slice(&3u16.to_be_bytes());
+    player_data.extend_from_slice(&2u16.to_be_bytes());
+    player_data.push(0);
+    // Player key 4: kind 2 (Byte = 42)
+    player_data.extend_from_slice(&4u16.to_be_bytes());
+    player_data.extend_from_slice(&2u16.to_be_bytes());
+    player_data.push(42);
+
+    let mut team_data = Vec::new();
+    team_data.extend_from_slice(&2u16.to_be_bytes());
+    // Team key 20: kind 1 (Short = i16::MAX)
+    team_data.extend_from_slice(&20u16.to_be_bytes());
+    team_data.extend_from_slice(&1u16.to_be_bytes());
+    team_data.extend_from_slice(&i16::MAX.to_be_bytes());
+    // Team key 21: kind 2 (Byte = 0x80)
+    team_data.extend_from_slice(&21u16.to_be_bytes());
+    team_data.extend_from_slice(&2u16.to_be_bytes());
+    team_data.push(0x80);
+
+    let build_with_globals = |game_keys: u16,
+                              globals: &[u8],
+                              player_keys: u16,
+                              pdata: &[u8],
+                              team_keys: u16,
+                              tdata: &[u8]| {
+        let mut bytes = build_teamed_report(1, 1, &[0], &[0], player_keys, pdata, team_keys, tdata);
+        // Splice global_data between results (offset 68 + 20 + 16 + 8 = 112) and player_data.
+        let globals_offset = REPORT_HEADER_BYTES + 20 + 16 + 8;
+        bytes[0x24..0x26].copy_from_slice(&game_keys.to_be_bytes());
+        bytes[0x38..0x3c].copy_from_slice(&(globals.len() as u32).to_be_bytes());
+        bytes.splice(globals_offset..globals_offset, globals.iter().copied());
+        bytes[8..24].fill(0);
+        let checksum = md5::compute(&bytes).0;
+        bytes[8..24].copy_from_slice(&checksum);
+        bytes
+    };
+
+    let report_bytes = build_with_globals(2, &global_data, 4, &player_data, 2, &team_data);
+    let report = parse_report(&report_bytes).unwrap();
+    assert_eq!(
+        report.global_values,
+        vec![
+            KeyValue {
+                key: 10,
+                value: ReportValue::Short(-12_345),
+            },
+            KeyValue {
+                key: 11,
+                value: ReportValue::Byte(0xff),
+            },
+        ]
+    );
+    assert_eq!(
+        report.players[0].values,
+        vec![
+            KeyValue {
+                key: 1,
+                value: ReportValue::Short(i16::MIN),
+            },
+            KeyValue {
+                key: 2,
+                value: ReportValue::Short(0x0102),
+            },
+            KeyValue {
+                key: 3,
+                value: ReportValue::Byte(0),
+            },
+            KeyValue {
+                key: 4,
+                value: ReportValue::Byte(42),
+            },
+        ]
+    );
+    assert_eq!(
+        report.teams[0].values,
+        vec![
+            KeyValue {
+                key: 20,
+                value: ReportValue::Short(i16::MAX),
+            },
+            KeyValue {
+                key: 21,
+                value: ReportValue::Byte(0x80),
+            },
+        ]
+    );
+
+    // Flipping a bit in a Byte value invalidates the MD5 checksum.
+    let mut corrupt = report_bytes.clone();
+    *corrupt.last_mut().unwrap() ^= 0x01;
+    assert_eq!(parse_report(&corrupt), Err(Error::InvalidChecksum));
+
+    // Truncated Short (1 payload byte instead of 2) with valid MD5 -> Truncated.
+    let truncated_short = [0, 1, 0, 1, 0, 1, 0x7f];
+    let short_trunc_report = build_teamed_report(1, 0, &[0], &[], 1, &truncated_short, 0, &[]);
+    assert_eq!(parse_report(&short_trunc_report), Err(Error::Truncated));
+
+    // Truncated Byte (0 payload bytes instead of 1) with valid MD5 -> Truncated.
+    let truncated_byte = [0, 1, 0, 2, 0, 2];
+    let byte_trunc_report = build_teamed_report(1, 0, &[0], &[], 1, &truncated_byte, 0, &[]);
+    assert_eq!(parse_report(&byte_trunc_report), Err(Error::Truncated));
+
+    // Trailing byte after a valid Byte entry -> InvalidSection.
+    let trailing_byte = [0, 1, 0, 2, 0, 2, 0x2a, 0x00];
+    let trailing_report = build_teamed_report(1, 0, &[0], &[], 1, &trailing_byte, 0, &[]);
+    assert_eq!(parse_report(&trailing_report), Err(Error::InvalidSection));
+
+    // Kind 6 remains unknown.
+    let unknown_kind = [0, 1, 0, 1, 0, 6, 0x00];
+    let unknown_report = build_teamed_report(1, 0, &[0], &[], 1, &unknown_kind, 0, &[]);
+    assert_eq!(
+        parse_report(&unknown_report),
+        Err(Error::UnknownValueType(6))
+    );
+}

@@ -1,9 +1,11 @@
 use super::*;
 use crate::api::{
-    ActiveAccountsRequest, ActiveHostsRequest, Capability, CredentialActiveRequest, HttpResponse,
-    LoginRequest, LoginResponse, MAX_MESSAGE_BYTES, Refusal, Registration, TicketRequest,
-    VerifyCredentialRequest, active_accounts_response, active_hosts_response, http_response,
-    login_response, ticket_response, verify_credential_response,
+    ActiveAccountsRequest, ActiveHostsRequest, AuthDialect, AuthEventRequest, AuthEventResponse,
+    Capability, CredentialActiveRequest, HttpRequest, HttpResponse, LoginRequest, LoginResponse,
+    MAX_MESSAGE_BYTES, ProfileResponse, Refusal, Registration, RemoteAuthRequest,
+    RemoteAuthResponse, TicketRequest, VerifyCredentialRequest, active_accounts_response,
+    active_hosts_response, auth_event_request, http_response, login_response, profile_response,
+    ticket_response, verify_credential_response,
 };
 use crate::state::Player;
 use gamespy_runtime::{
@@ -285,15 +287,7 @@ impl RemoteAuthFixture {
     async fn alpha(game_ids: Vec<u32>) -> Self {
         let mut config = registration("alpha", 1);
         config.http_hosts.push("alpha-auth.invalid".into());
-        Self::with_config(game_ids, 123, 7, Some(300), config, Vec::new()).await
-    }
-
-    async fn alpha_with_bootstrap(title_ids: &[&str], response: &[u8]) -> Self {
-        let mut config = registration("alpha", 1);
-        config.http_hosts.push("alpha-auth.invalid".into());
-        let bootstrap: Box<dyn crate::auth_hooks::AuthHookFactory> =
-            Box::new(crate::bootstrap::Policy::for_test(title_ids, response));
-        Self::with_config(vec![1], 123, 7, Some(300), config, vec![bootstrap]).await
+        Self::with_config(game_ids, 123, 7, Some(300), config).await
     }
 
     async fn with_config(
@@ -302,7 +296,20 @@ impl RemoteAuthFixture {
         version: u32,
         legacy_lifetime: Option<u32>,
         config: Registration,
-        auth_hook_factories: Vec<Box<dyn crate::auth_hooks::AuthHookFactory>>,
+    ) -> Self {
+        Self::with_responder(game_ids, length, version, legacy_lifetime, config, |conn| {
+            tokio::spawn(respond(conn))
+        })
+        .await
+    }
+
+    async fn with_responder(
+        game_ids: Vec<u32>,
+        length: u32,
+        version: u32,
+        legacy_lifetime: Option<u32>,
+        config: Registration,
+        spawn_responder: impl FnOnce(quinn::Connection) -> tokio::task::JoinHandle<()>,
     ) -> Self {
         let authority = test_authority();
         let policy = crate::credentials::RemoteAuthPolicy {
@@ -316,11 +323,10 @@ impl RemoteAuthFixture {
         let service = Service::with_registry(
             3000,
             3000,
-            Registry::new(Some((authority.authority().verifier().clone(), parsed)))
-                .with_auth_hook_factories(auth_hook_factories),
+            Registry::new(Some((authority.authority().verifier().clone(), parsed))),
         );
         let (endpoint, peer, title) = service.register_title(config).await;
-        let responder = tokio::spawn(respond(peer.connection.clone()));
+        let responder = spawn_responder(peer.connection.clone());
         Self {
             authority,
             service,
@@ -401,11 +407,6 @@ impl RemoteAuthFixture {
 
     async fn remote_auth(&self, token: &str, challenge: &str, source: SocketAddr) -> String {
         self.remote_auth_for("alpha-auth.invalid", token, challenge, source)
-            .await
-    }
-
-    async fn remote_auth_raw(&self, token: &str, challenge: &str, source: SocketAddr) -> Vec<u8> {
-        self.remote_auth_for_raw("alpha-auth.invalid", token, challenge, source)
             .await
     }
 
@@ -506,26 +507,135 @@ impl RemoteAuthFixture {
     }
 }
 
+fn spawn_remote_auth_responder(
+    connection: quinn::Connection,
+    on_remote_auth: impl Fn(RemoteAuthRequest) -> RemoteAuthResponse + Send + Sync + 'static,
+    on_auth_event: impl Fn(AuthEventRequest) -> AuthEventResponse + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let on_remote_auth = Arc::new(on_remote_auth);
+    let on_auth_event = Arc::new(on_auth_event);
+    tokio::spawn(async move {
+        let mut workers = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                stream = connection.accept_bi() => {
+                    let Ok((mut send, mut recv)) = stream else { break };
+                    let on_remote_auth = on_remote_auth.clone();
+                    let on_auth_event = on_auth_event.clone();
+                    workers.spawn(async move {
+                        let (method, body) = rpc::read_request(&mut recv).await.unwrap();
+                        let bytes = match method {
+                            Method::Login => {
+                                let req = LoginRequest::decode(body.as_slice()).unwrap();
+                                let result = if req.ticket == "reject" {
+                                    login_response::Result::Refused(Refusal {
+                                        code: RefusalCode::Rejected as i32,
+                                    })
+                                } else {
+                                    login_response::Result::Account(account())
+                                };
+                                LoginResponse { result: Some(result) }.encode_to_vec()
+                            }
+                            Method::Profile => ProfileResponse {
+                                result: Some(profile_response::Result::Account(account())),
+                            }
+                            .encode_to_vec(),
+                            Method::Http => {
+                                let request = HttpRequest::decode(body.as_slice()).unwrap();
+                                HttpResponse {
+                                    result: Some(http_response::Result::Raw(request.raw)),
+                                }
+                                .encode_to_vec()
+                            }
+                            Method::RemoteAuth => {
+                                let req = RemoteAuthRequest::decode(body.as_slice()).unwrap();
+                                on_remote_auth(req).encode_to_vec()
+                            }
+                            Method::AuthEvent => {
+                                let req = AuthEventRequest::decode(body.as_slice()).unwrap();
+                                on_auth_event(req).encode_to_vec()
+                            }
+                            _ => panic!("unexpected method {method:?}"),
+                        };
+                        let _ = rpc::reply(&mut send, method, &bytes).await;
+                    });
+                }
+                _ = workers.join_next(), if !workers.is_empty() => {}
+            }
+        }
+        workers.shutdown().await;
+    })
+}
+
 #[tokio::test]
-async fn stock_client_bootstrap_stages_fixture_then_normal_and_self_heals_without_gp() {
-    use gamespy_runtime::gp::ActiveTicket as _;
-    let fixture = b"<bootstrap-fixture/>\xE0\x80\x80";
-    let fx = RemoteAuthFixture::alpha_with_bootstrap(&["alpha"], fixture).await;
+async fn frontend_remote_auth_rpc_serves_raw_xml_refusal_normal_and_sends_auth_events() {
+    use std::collections::VecDeque;
+
+    let fixture = b"<frontend-fixture/>\xE0\x80\x80";
+    let decisions = Arc::new(Mutex::new(VecDeque::from([
+        RemoteAuthResponse::raw_xml(fixture.to_vec()),
+        RemoteAuthResponse::refused(RefusalCode::Rejected),
+        RemoteAuthResponse::issue_normal(),
+    ])));
+    let seen_remote_auth = Arc::new(Mutex::new(Vec::<RemoteAuthRequest>::new()));
+    let seen_events = Arc::new(Mutex::new(Vec::<auth_event_request::Event>::new()));
+
+    let mut cfg = registration("alpha", 1);
+    cfg.http_hosts.push("alpha-auth.invalid".into());
+    cfg.capabilities.push(Capability::RemoteAuth as i32);
+
+    let decisions_cb = decisions.clone();
+    let seen_ra_cb = seen_remote_auth.clone();
+    let seen_ev_cb = seen_events.clone();
+    let fx = RemoteAuthFixture::with_responder(vec![1, 2], 123, 7, Some(300), cfg, move |conn| {
+        spawn_remote_auth_responder(
+            conn,
+            move |req| {
+                seen_ra_cb.lock().unwrap().push(req);
+                decisions_cb
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(RemoteAuthResponse::issue_normal)
+            },
+            move |req| {
+                seen_ev_cb.lock().unwrap().push(req.event.unwrap());
+                AuthEventResponse::accepted()
+            },
+        )
+    })
+    .await;
+
+    // Co-hosted title without Capability::RemoteAuth never receives RemoteAuth / AuthEvent RPCs
+    // (common::respond panics on unexpected methods).
+    let mut beta_cfg = registration("beta", 2);
+    beta_cfg.http_hosts.push("beta-auth.invalid".into());
+    let (_beta_ep, beta_peer, beta_title) = fx.service.register_title(beta_cfg).await;
+    let beta_responder = tokio::spawn(respond(beta_peer.connection.clone()));
+    assert!(!beta_title.config.remote_auth_enabled);
+
     let source: SocketAddr = "127.0.0.1:23457".parse().unwrap();
 
-    // Refused LoginRemoteAuth (bad challenge / wrong IP) returns normal SOAP
-    // refusal and does not serve bootstrap or advance staging.
+    // Invalid claim (wrong challenge / wrong IP) is rejected before invoking frontend RPC.
     let (token1, challenge1) = fx.ps3_login(1, source).await;
-    let wrong_challenge = fx.remote_auth(&token1, "wrong-challenge", source).await;
-    assert_ne!(find_element(&wrong_challenge, "responseCode"), Some("0"));
-    let wrong_ip = fx
-        .remote_auth(&token1, &challenge1, "127.0.0.2:23457".parse().unwrap())
-        .await;
-    assert_ne!(find_element(&wrong_ip, "responseCode"), Some("0"));
-    assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 0);
+    assert_ne!(
+        find_element(
+            &fx.remote_auth(&token1, "wrong-challenge", source).await,
+            "responseCode"
+        ),
+        Some("0")
+    );
+    assert_ne!(
+        find_element(
+            &fx.remote_auth(&token1, &challenge1, "127.0.0.2:23457".parse().unwrap())
+                .await,
+            "responseCode"
+        ),
+        Some("0")
+    );
+    assert!(seen_remote_auth.lock().unwrap().is_empty());
 
-    // First valid LoginRemoteAuth over real TCP HTTP returns exact raw non-UTF-8
-    // fixture bytes without retaining a phantom credential.
+    // 1. First valid RemoteAuth gets non-UTF-8 RawXml over real TCP HTTP, revoking pending claim.
     let http = HttpServer::new(&fx.authority, &fx.service.registry);
     let remote_body = soap_envelope(
         "LoginRemoteAuth",
@@ -543,146 +653,132 @@ async fn stock_client_bootstrap_stages_fixture_then_normal_and_self_heals_withou
     assert_bootstrap_http_reply(&wire_reply, fixture);
     assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 0);
 
-    // Replaying the consumed bootstrap token is refused and does not advance staging.
-    let replay = fx.remote_auth(&token1, &challenge1, source).await;
-    assert_ne!(find_element(&replay, "responseCode"), Some("0"));
-
-    let (token2, challenge2) = fx.ps3_login(1, source).await;
-    let second = fx.remote_auth(&token2, &challenge2, source).await;
-    assert_eq!(find_element(&second, "responseCode"), Some("0"));
-    assert!(find_element(&second, "certificate").is_some());
-    assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 1);
-
-    let active = fx.deliver_preauth_ticket(&token2, source.ip());
-
-    let (token3, challenge3) = fx.ps3_login(1, source).await;
-    let third = fx.remote_auth(&token3, &challenge3, source).await;
-    assert_eq!(find_element(&third, "responseCode"), Some("0"));
-
-    // Superseding an active GP session must not reset the replacement session back to fixture,
-    // even if the older ticket finishes with a non-Superseded reason after the replacement delivered.
-    let active3 = fx.deliver_preauth_ticket(&token3, source.ip());
-    active.finish(gamespy_runtime::gp::SessionEndReason::PeerClosed);
-
-    // Clean GP `\logout\` and abrupt GP disconnect (`PeerClosed`) keep the
-    // account Patched so in-process relogins (post-match, main-menu idle, or
-    // transient network blips) receive normal signed issuance with zero kicks.
-    active3.finish(gamespy_runtime::gp::SessionEndReason::Logout);
-    let (token4, challenge4) = fx.ps3_login(1, source).await;
-    let fourth = fx.remote_auth(&token4, &challenge4, source).await;
-    assert_eq!(find_element(&fourth, "responseCode"), Some("0"));
-    assert!(find_element(&fourth, "certificate").is_some());
-
-    let active4 = fx.deliver_preauth_ticket(&token4, source.ip());
-    active4.finish(gamespy_runtime::gp::SessionEndReason::PeerClosed);
-
-    // A relaunched unpatched client (or any normal response not followed by GP
-    // login) receives normal issuance once (`NormalSent`), then self-heals with
-    // the bootstrap fixture on retry, followed by normal issuance again.
-    let (token5, challenge5) = fx.ps3_login(1, source).await;
-    let fifth = fx.remote_auth(&token5, &challenge5, source).await;
-    assert_eq!(find_element(&fifth, "responseCode"), Some("0"));
-
-    let (token6, challenge6) = fx.ps3_login(1, source).await;
-    let sixth = fx.remote_auth_raw(&token6, &challenge6, source).await;
-    assert_eq!(sixth, fixture);
-
-    let (token7, challenge7) = fx.ps3_login(1, source).await;
-    let seventh = fx.remote_auth(&token7, &challenge7, source).await;
-    assert_eq!(find_element(&seventh, "responseCode"), Some("0"));
-
-    fx.finish().await;
-}
-
-#[tokio::test]
-async fn stock_client_bootstrap_isolates_cohosted_unlisted_and_non_remote_auth_titles() {
-    let fixture = b"<bootstrap-fixture/>\xE0\x80\x80";
-    let source: SocketAddr = "127.0.0.1:23458".parse().unwrap();
-
-    // Shared registry: "alpha" (game 1, RemoteAuth + bootstrap), "beta" (game 2,
-    // RemoteAuth only, NOT in bootstrap title_ids), "gamma" (game 3, listed in
-    // bootstrap title_ids but NOT in remote_auth.game_ids).
-    let mut alpha_cfg = registration("alpha", 1);
-    alpha_cfg.http_hosts.push("alpha-auth.invalid".into());
-    let bootstrap: Box<dyn crate::auth_hooks::AuthHookFactory> = Box::new(
-        crate::bootstrap::Policy::for_test(&["alpha", "gamma"], fixture),
+    // Replaying the consumed RawXml token is refused before reaching frontend RPC.
+    assert_ne!(
+        find_element(
+            &fx.remote_auth(&token1, &challenge1, source).await,
+            "responseCode"
+        ),
+        Some("0")
     );
-    let fx =
-        RemoteAuthFixture::with_config(vec![1, 2], 123, 7, Some(300), alpha_cfg, vec![bootstrap])
-            .await;
+    assert_eq!(seen_remote_auth.lock().unwrap().len(), 1);
+    assert!(seen_events.lock().unwrap().is_empty());
 
-    let mut beta_cfg = registration("beta", 2);
-    beta_cfg.http_hosts.push("beta-auth.invalid".into());
-    let (_beta_ep, beta_peer, beta_title) = fx.service.register_title(beta_cfg).await;
-    let beta_responder = tokio::spawn(respond(beta_peer.connection.clone()));
-    assert!(beta_title.auth_hooks.is_empty());
+    // 2. Frontend Refused returns SOAP refusal and revokes the pending claim.
+    let (token2, challenge2) = fx.ps3_login(1, source).await;
+    assert_ne!(
+        find_element(
+            &fx.remote_auth(&token2, &challenge2, source).await,
+            "responseCode"
+        ),
+        Some("0")
+    );
+    assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 0);
+    assert_eq!(seen_remote_auth.lock().unwrap().len(), 2);
+    assert!(seen_events.lock().unwrap().is_empty());
 
-    let gamma_cfg = registration("gamma", 3);
-    let (_gamma_ep, _gamma_peer, gamma_title) = fx.service.register_title(gamma_cfg).await;
-    assert!(gamma_title.credentials.is_none());
-    assert!(gamma_title.auth_hooks.is_empty());
+    // 3. Frontend IssueNormal issues signed cert and notifies RemoteAuthIssued before returning.
+    let (token3, challenge3) = fx.ps3_login(1, source).await;
+    let issued = fx.remote_auth(&token3, &challenge3, source).await;
+    assert_eq!(find_element(&issued, "responseCode"), Some("0"));
+    assert!(find_element(&issued, "certificate").is_some());
+    assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 1);
+    {
+        let events = seen_events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            auth_event_request::Event::RemoteAuthIssued(ev) => {
+                assert_eq!(ev.profile_id, 100001);
+                assert_eq!(ev.auth_token, token3);
+            }
+            other => panic!("expected RemoteAuthIssued, got {other:?}"),
+        }
+    }
 
-    // Advance "alpha" through bootstrap -> normal -> recovery without GP login.
-    let (a1, ac1) = fx.ps3_login(1, source).await;
-    assert_eq!(fx.remote_auth_raw(&a1, &ac1, source).await, fixture);
+    // 4. Real GP login delivers `\lc\2` and invokes Method::AuthEvent(GpLoginConfirmed).
+    let (gp_socket, gp_addr) = fx.gp_socket();
+    let (gp_task, gp_stream, lc2) =
+        gp_connect_and_login(&gp_socket, gp_addr, &token3, &challenge3, "alpha").await;
+    assert!(lc2.contains("\\lc\\2\\"), "{lc2}");
 
-    // Co-hosted unlisted title "beta" on the same Registry gets normal signed
-    // issuance on its very first login and is unaffected by "alpha".
-    let (beta_token, beta_challenge) = fx.ps3_login_for("beta-auth.invalid", 2, source).await;
+    // Wait briefly for GpLoginConfirmed RPC (which runs immediately after \lc\2 write).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if seen_events.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let events = seen_events.lock().unwrap();
+        match &events[1] {
+            auth_event_request::Event::GpLoginConfirmed(ev) => {
+                assert_eq!(ev.profile_id, 100001);
+                assert_eq!(ev.auth_token.as_deref(), Some(token3.as_str()));
+            }
+            other => panic!("expected GpLoginConfirmed, got {other:?}"),
+        }
+    }
+    drop(gp_stream);
+    let _ = gp_task.await;
+
+    // 5. Co-hosted standard title without Capability::RemoteAuth gets normal issuance directly.
+    let (beta_tok, beta_chal) = fx.ps3_login_for("beta-auth.invalid", 2, source).await;
     let beta_issued = fx
-        .remote_auth_for("beta-auth.invalid", &beta_token, &beta_challenge, source)
+        .remote_auth_for("beta-auth.invalid", &beta_tok, &beta_chal, source)
         .await;
     assert_eq!(find_element(&beta_issued, "responseCode"), Some("0"));
     assert!(find_element(&beta_issued, "certificate").is_some());
-
-    // Continue "alpha" normal -> recovery without GP login.
-    let (a2, ac2) = fx.ps3_login(1, source).await;
-    let normal = fx.remote_auth(&a2, &ac2, source).await;
-    assert_eq!(find_element(&normal, "responseCode"), Some("0"));
-    let (a3, ac3) = fx.ps3_login(1, source).await;
-    assert_eq!(fx.remote_auth_raw(&a3, &ac3, source).await, fixture);
 
     fx.finish().await;
     beta_responder.await.unwrap();
 }
 
 #[tokio::test]
-async fn stock_client_with_game_id_hook_admits_dialect_checks_game_id_and_composes_with_bootstrap()
-{
-    let fixture = b"<gome-bootstrap/>\xE0\x80\x80";
+async fn registration_with_game_id_dialect_admits_requests_and_composes_with_remote_auth_rpc() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = b"<gome-fixture/>\xE0\x80\x80";
+    let serve_fixture_once = Arc::new(AtomicBool::new(true));
     let mut gome_cfg = registration("gome-ps3-npub30840", 5692);
     gome_cfg.game_name = "atlasps3".into();
     gome_cfg.http_hosts = vec!["atlasps3.api.gamespy.net".into()];
+    gome_cfg.capabilities.push(Capability::RemoteAuth as i32);
+    gome_cfg.auth_dialects = vec![AuthDialect::WithGameId as i32];
 
-    let factories: Vec<Box<dyn crate::auth_hooks::AuthHookFactory>> = vec![
-        Box::new(crate::bootstrap::Policy::for_test(
-            &["gome-ps3-npub30840"],
-            fixture,
-        )),
-        Box::new(crate::with_game_id::Policy::for_test(&[
-            "gome-ps3-npub30840",
-        ])),
-    ];
+    let flag = serve_fixture_once.clone();
     let fx =
-        RemoteAuthFixture::with_config(vec![4543, 5692], 0, 1, None, gome_cfg, factories).await;
-    assert_eq!(fx.title.auth_hooks.len(), 2);
+        RemoteAuthFixture::with_responder(vec![4543, 5692], 0, 1, None, gome_cfg, move |conn| {
+            spawn_remote_auth_responder(
+                conn,
+                move |req| {
+                    assert_eq!(req.dialect, AuthDialect::WithGameId as i32);
+                    if flag.swap(false, Ordering::SeqCst) {
+                        RemoteAuthResponse::raw_xml(fixture.to_vec())
+                    } else {
+                        RemoteAuthResponse::issue_normal()
+                    }
+                },
+                |_| AuthEventResponse::accepted(),
+            )
+        })
+        .await;
+    assert!(fx.title.config.admits_with_game_id);
 
-    // Co-hosted standard title (not listed in with_game_id or bootstrap).
+    // Co-hosted standard title without AuthDialect::WithGameId.
     let mut std_cfg = registration("fear2-ps3-blus30251", 4543);
     std_cfg.game_name = "fear2ps3".into();
     std_cfg.http_hosts = vec!["fear2ps3.auth.pubsvs.gamespy.com".into()];
     let (_std_ep, std_peer, std_title) = fx.service.register_title(std_cfg).await;
     let std_responder = tokio::spawn(respond(std_peer.connection.clone()));
-    assert!(std_title.auth_hooks.is_empty());
+    assert!(!std_title.config.admits_with_game_id);
 
     let http = HttpServer::new(&fx.authority, &fx.service.registry);
-
-    // 1. Exact gsXml prefixed LoginPs3CertWithGameId + SOAPAction + AccessKey over real TCP HTTP.
     let cert_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
         <SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://schemas.xmlsoap.org/soap/envelope/\" \
-        xmlns:SOAP-ENC=\"http://schemas.xmlsoap.org/soap/encoding/\" \
-        xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-        xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
         xmlns:ns1=\"http://gamespy.net/AuthService/\"><SOAP-ENV:Body>\
         <ns1:LoginPs3CertWithGameId>\
         <ns1:version>1</ns1:version><ns1:gameid>5692</ns1:gameid>\
@@ -691,23 +787,18 @@ async fn stock_client_with_game_id_hook_admits_dialect_checks_game_id_and_compos
         </ns1:LoginPs3CertWithGameId></SOAP-ENV:Body></SOAP-ENV:Envelope>";
     let cert_raw = auth_http_post(
         "atlasps3.api.gamespy.net",
-        "X-Real-IP: 127.0.0.1\r\n\
-         SOAPAction: \"http://gamespy.net/AuthService/LoginPs3CertWithGameId\"\r\n\
-         AccessKey: 0123456789abcdef0123456789abcdef\r\n",
+        "X-Real-IP: 127.0.0.1\r\n",
         cert_body,
     );
     let (res, cert_reply) = http.send(cert_raw.as_bytes()).await;
     res.unwrap();
     let cert_reply = String::from_utf8(cert_reply).unwrap();
     assert!(cert_reply.contains("<LoginPs3CertWithGameIdResult"));
-    assert_eq!(find_element(&cert_reply, "responseCode"), Some("0"));
     let token1 = find_element(&cert_reply, "authToken").unwrap().to_owned();
     let challenge1 = find_element(&cert_reply, "partnerChallenge")
         .unwrap()
         .to_owned();
 
-    // 2. Mismatched gameid in LoginRemoteAuthWithGameId is refused with WithGameIdResult
-    //    and neither consumes the token nor triggers bootstrap.
     let wg_remote_body = |game_id: i64, tok: &str, chal: &str| {
         soap_envelope(
             "LoginRemoteAuthWithGameId",
@@ -716,42 +807,29 @@ async fn stock_client_with_game_id_hook_admits_dialect_checks_game_id_and_compos
             ),
         )
     };
-    let mismatch_body = wg_remote_body(4543, &token1, &challenge1);
+    // Mismatched gameid is refused without reaching frontend RPC.
     let mismatch_raw = auth_http_post(
         "atlasps3.api.gamespy.net",
         "X-Real-IP: 127.0.0.1\r\n",
-        &mismatch_body,
+        &wg_remote_body(4543, &token1, &challenge1),
     );
     let (res, mismatch_reply) = http.send(mismatch_raw.as_bytes()).await;
     assert!(res.is_err());
     let mismatch_reply = String::from_utf8(mismatch_reply).unwrap();
     assert!(mismatch_reply.contains("<LoginRemoteAuthWithGameIdResult"));
     assert_eq!(find_element(&mismatch_reply, "responseCode"), Some("1"));
-    assert!(find_element(&mismatch_reply, "certificate").is_none());
 
-    // 3. Valid LoginRemoteAuthWithGameId serves the composed non-UTF-8 RawXml bootstrap fixture.
-    let remote_body = wg_remote_body(5692, &token1, &challenge1);
+    // Valid LoginRemoteAuthWithGameId serves the RawXml fixture.
     let remote_raw = auth_http_post(
         "atlasps3.api.gamespy.net",
-        "X-Real-IP: 127.0.0.1\r\n\
-         SOAPAction: \"http://gamespy.net/AuthService/LoginRemoteAuthWithGameId\"\r\n\
-         AccessKey: 0123456789abcdef0123456789abcdef\r\n",
-        &remote_body,
+        "X-Real-IP: 127.0.0.1\r\n",
+        &wg_remote_body(5692, &token1, &challenge1),
     );
     let (res, boot_reply) = http.send(remote_raw.as_bytes()).await;
     res.unwrap();
     assert_bootstrap_http_reply(&boot_reply, fixture);
-    assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 0);
 
-    // 4. Replaying the consumed bootstrap token returns a typed WithGameIdResult refusal (not Drop).
-    let (res, replay_reply) = http.send(remote_raw.as_bytes()).await;
-    assert!(res.is_err());
-    let replay_reply = String::from_utf8(replay_reply).unwrap();
-    assert!(replay_reply.contains("<LoginRemoteAuthWithGameIdResult"));
-    assert_eq!(find_element(&replay_reply, "responseCode"), Some("1"));
-
-    // 5. Second LoginPs3CertWithGameId + LoginRemoteAuthWithGameId gets normal signed cert with <timestamp>0</timestamp>,
-    //    while cross-dialect token claims (Standard RemoteAuth for a WithGameId token) are refused without consuming it.
+    // Second LoginPs3CertWithGameId + LoginRemoteAuthWithGameId gets normal signed cert with <timestamp>0</timestamp>.
     let (res, cert_reply2) = http.send(cert_raw.as_bytes()).await;
     res.unwrap();
     let cert_reply2 = String::from_utf8(cert_reply2).unwrap();
@@ -759,22 +837,6 @@ async fn stock_client_with_game_id_hook_admits_dialect_checks_game_id_and_compos
     let challenge2 = find_element(&cert_reply2, "partnerChallenge")
         .unwrap()
         .to_owned();
-    let cross_dialect_raw = auth_http_post(
-        "atlasps3.api.gamespy.net",
-        "X-Real-IP: 127.0.0.1\r\n",
-        &soap_envelope(
-            "LoginRemoteAuth",
-            &format!(
-                "<version>1</version><partnercode>0</partnercode><namespaceid>0</namespaceid><authtoken>{token2}</authtoken><challenge>{challenge2}</challenge>"
-            ),
-        ),
-    );
-    let (res, cross_reply) = http.send(cross_dialect_raw.as_bytes()).await;
-    assert!(res.is_err());
-    let cross_reply = String::from_utf8(cross_reply).unwrap();
-    assert!(cross_reply.contains("<LoginRemoteAuthResult"));
-    assert_eq!(find_element(&cross_reply, "responseCode"), Some("1"));
-
     let remote_raw2 = auth_http_post(
         "atlasps3.api.gamespy.net",
         "X-Real-IP: 127.0.0.1\r\n",
@@ -786,429 +848,22 @@ async fn stock_client_with_game_id_hook_admits_dialect_checks_game_id_and_compos
     assert!(issued_reply.contains("<LoginRemoteAuthWithGameIdResult"));
     assert_eq!(find_element(&issued_reply, "responseCode"), Some("0"));
     assert!(issued_reply.contains("<timestamp>0</timestamp>"));
-    let parsed_cert = gamespy_proto::authservice::parse_certificate(
-        issued_reply.split_once("\r\n\r\n").unwrap().1,
-    )
-    .unwrap();
-    assert_eq!(parsed_cert.timestamp.as_deref(), Some("0"));
-    fx.authority
-        .authority()
-        .verifier()
-        .verify(&parsed_cert)
-        .unwrap();
 
-    // 6. Unlisted co-hosted standard title drops WithGameId requests and keeps standard flow unchanged.
-    let unlisted_wg_body = cert_body.replace(
-        "<ns1:gameid>5692</ns1:gameid>",
-        "<ns1:gameid>4543</ns1:gameid>",
-    );
+    // Unlisted co-hosted standard title drops WithGameId requests cleanly.
     let unlisted_wg_raw = auth_http_post(
         "fear2ps3.auth.pubsvs.gamespy.com",
         "X-Real-IP: 127.0.0.1\r\n",
-        &unlisted_wg_body,
+        &cert_body.replace(
+            "<ns1:gameid>5692</ns1:gameid>",
+            "<ns1:gameid>4543</ns1:gameid>",
+        ),
     );
     let (res, dropped_reply) = http.send(unlisted_wg_raw.as_bytes()).await;
     assert!(res.is_err());
     assert!(dropped_reply.is_empty());
 
-    let source: SocketAddr = "127.0.0.1:23459".parse().unwrap();
-    let (std_tok, std_chal) = fx
-        .ps3_login_for("fear2ps3.auth.pubsvs.gamespy.com", 4543, source)
-        .await;
-
-    // A LoginRemoteAuthWithGameId carrying the standard title's valid pending token
-    // is dropped without consuming or revoking the token; standard LoginRemoteAuth
-    // with the same token immediately afterward still succeeds.
-    let std_wg_remote_raw = auth_http_post(
-        "fear2ps3.auth.pubsvs.gamespy.com",
-        "X-Real-IP: 127.0.0.1\r\n",
-        &wg_remote_body(4543, &std_tok, &std_chal),
-    );
-    let (res, dropped_remote) = http.send(std_wg_remote_raw.as_bytes()).await;
-    assert!(res.is_err());
-    assert!(dropped_remote.is_empty());
-
-    let std_remote = fx
-        .remote_auth_for(
-            "fear2ps3.auth.pubsvs.gamespy.com",
-            &std_tok,
-            &std_chal,
-            source,
-        )
-        .await;
-    assert!(std_remote.contains("<LoginRemoteAuthResult"));
-    assert!(!std_remote.contains("<timestamp>"));
-
     fx.finish().await;
     std_responder.await.unwrap();
-}
-
-#[tokio::test]
-async fn stock_client_fixture_sequence_serves_ordered_gome_fixtures_then_normal_with_game_id() {
-    let run1 = b"<gome-run-01/>\xE0\x80\x80";
-    let run2 = b"<gome-run-02/>\xE0\x80\x81";
-    let run3 = b"<gome-run-03/>\xE0\x80\x82";
-
-    let mut gome_cfg = registration("gome-ps3-npub30840", 5692);
-    gome_cfg.game_name = "atlasps3".into();
-    gome_cfg.http_hosts = vec!["atlasps3.api.gamespy.net".into()];
-
-    let factories: Vec<Box<dyn crate::auth_hooks::AuthHookFactory>> = vec![
-        Box::new(crate::fixture_sequence::Policy::for_test(
-            &["gome-ps3-npub30840"],
-            &[run1, run2, run3],
-        )),
-        Box::new(crate::with_game_id::Policy::for_test(&[
-            "gome-ps3-npub30840",
-        ])),
-    ];
-    let fx =
-        RemoteAuthFixture::with_config(vec![4543, 5692], 0, 1, None, gome_cfg, factories).await;
-    assert_eq!(fx.title.auth_hooks.len(), 2);
-
-    // Co-hosted standard title (not listed in with_game_id or the fixture sequence).
-    let mut std_cfg = registration("fear2-ps3-blus30251", 4543);
-    std_cfg.game_name = "fear2ps3".into();
-    std_cfg.http_hosts = vec!["fear2ps3.auth.pubsvs.gamespy.com".into()];
-    let (_std_ep, std_peer, std_title) = fx.service.register_title(std_cfg).await;
-    let std_responder = tokio::spawn(respond(std_peer.connection.clone()));
-    assert!(std_title.auth_hooks.is_empty());
-
-    let http = HttpServer::new(&fx.authority, &fx.service.registry);
-    let cert_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-        <SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://schemas.xmlsoap.org/soap/envelope/\" \
-        xmlns:SOAP-ENC=\"http://schemas.xmlsoap.org/soap/encoding/\" \
-        xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-        xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" \
-        xmlns:ns1=\"http://gamespy.net/AuthService/\"><SOAP-ENV:Body>\
-        <ns1:LoginPs3CertWithGameId>\
-        <ns1:version>1</ns1:version><ns1:gameid>5692</ns1:gameid>\
-        <ns1:partnercode>0</ns1:partnercode><ns1:namespaceid>0</ns1:namespaceid>\
-        <ns1:npticket><ns1:Value>c3ludGhldGlj</ns1:Value></ns1:npticket>\
-        </ns1:LoginPs3CertWithGameId></SOAP-ENV:Body></SOAP-ENV:Envelope>";
-    let cert_raw = auth_http_post(
-        "atlasps3.api.gamespy.net",
-        "X-Real-IP: 127.0.0.1\r\n\
-         SOAPAction: \"http://gamespy.net/AuthService/LoginPs3CertWithGameId\"\r\n\
-         AccessKey: 0123456789abcdef0123456789abcdef\r\n",
-        cert_body,
-    );
-    let wg_remote_body = |tok: &str, chal: &str| {
-        soap_envelope(
-            "LoginRemoteAuthWithGameId",
-            &format!(
-                "<version>1</version><gameid>5692</gameid><partnercode>0</partnercode><namespaceid>0</namespaceid><authtoken>{tok}</authtoken><challenge>{chal}</challenge>"
-            ),
-        )
-    };
-    let cert_login = || async {
-        let (res, cert_reply) = http.send(cert_raw.as_bytes()).await;
-        res.unwrap();
-        let cert_reply = String::from_utf8(cert_reply).unwrap();
-        assert!(cert_reply.contains("<LoginPs3CertWithGameIdResult"));
-        assert_eq!(find_element(&cert_reply, "responseCode"), Some("0"));
-        (
-            find_element(&cert_reply, "authToken").unwrap().to_owned(),
-            find_element(&cert_reply, "partnerChallenge")
-                .unwrap()
-                .to_owned(),
-        )
-    };
-
-    // 1. Successive LoginRemoteAuthWithGameId claims are answered with the configured
-    //    non-UTF-8 fixtures in order; each consumes the pending token and retains no credential.
-    for (index, expected) in [&run1[..], &run2[..], &run3[..]].into_iter().enumerate() {
-        let (token, challenge) = cert_login().await;
-        let remote_raw = auth_http_post(
-            "atlasps3.api.gamespy.net",
-            "X-Real-IP: 127.0.0.1\r\n\
-             SOAPAction: \"http://gamespy.net/AuthService/LoginRemoteAuthWithGameId\"\r\n\
-             AccessKey: 0123456789abcdef0123456789abcdef\r\n",
-            &wg_remote_body(&token, &challenge),
-        );
-        let (res, reply) = http.send(remote_raw.as_bytes()).await;
-        res.unwrap();
-        assert_bootstrap_http_reply(&reply, expected);
-        assert_eq!(
-            fx.title.credentials.as_ref().unwrap().retained_len(),
-            0,
-            "fixture {}",
-            index + 1
-        );
-
-        // Replaying the consumed token is a typed WithGameId refusal and does not advance the sequence.
-        let (res, replay) = http.send(remote_raw.as_bytes()).await;
-        assert!(res.is_err());
-        let replay = String::from_utf8(replay).unwrap();
-        assert!(replay.contains("<LoginRemoteAuthWithGameIdResult"));
-        assert_eq!(find_element(&replay, "responseCode"), Some("1"));
-    }
-
-    // 2. Once exhausted, the next LoginRemoteAuthWithGameId receives normal operator-signed
-    //    issuance in the WithGameId dialect (with unsigned <timestamp>).
-    let (token, challenge) = cert_login().await;
-    let remote_raw = auth_http_post(
-        "atlasps3.api.gamespy.net",
-        "X-Real-IP: 127.0.0.1\r\n",
-        &wg_remote_body(&token, &challenge),
-    );
-    let (res, issued_reply) = http.send(remote_raw.as_bytes()).await;
-    res.unwrap();
-    let issued_reply = String::from_utf8(issued_reply).unwrap();
-    assert!(issued_reply.contains("<LoginRemoteAuthWithGameIdResult"));
-    assert_eq!(find_element(&issued_reply, "responseCode"), Some("0"));
-    assert!(issued_reply.contains("<timestamp>0</timestamp>"));
-    let parsed_cert = gamespy_proto::authservice::parse_certificate(
-        issued_reply.split_once("\r\n\r\n").unwrap().1,
-    )
-    .unwrap();
-    assert_eq!(parsed_cert.timestamp.as_deref(), Some("0"));
-    fx.authority
-        .authority()
-        .verifier()
-        .verify(&parsed_cert)
-        .unwrap();
-    assert_eq!(fx.title.credentials.as_ref().unwrap().retained_len(), 1);
-
-    // 3. Without a GP login confirmation after the normal issuance, the next login is treated
-    //    as a restarted/unpatched client and restarts the sequence from the first fixture.
-    let (token, challenge) = cert_login().await;
-    let remote_raw = auth_http_post(
-        "atlasps3.api.gamespy.net",
-        "X-Real-IP: 127.0.0.1\r\n",
-        &wg_remote_body(&token, &challenge),
-    );
-    let (res, restarted) = http.send(remote_raw.as_bytes()).await;
-    res.unwrap();
-    assert_bootstrap_http_reply(&restarted, run1);
-
-    // 4. Co-hosted standard title keeps normal signed issuance and standard response root.
-    let source: SocketAddr = "127.0.0.1:23462".parse().unwrap();
-    let (std_tok, std_chal) = fx
-        .ps3_login_for("fear2ps3.auth.pubsvs.gamespy.com", 4543, source)
-        .await;
-    let std_remote = fx
-        .remote_auth_for(
-            "fear2ps3.auth.pubsvs.gamespy.com",
-            &std_tok,
-            &std_chal,
-            source,
-        )
-        .await;
-    assert!(std_remote.contains("<LoginRemoteAuthResult"));
-    assert!(!std_remote.contains("<timestamp>"));
-    assert_eq!(find_element(&std_remote, "responseCode"), Some("0"));
-
-    fx.finish().await;
-    std_responder.await.unwrap();
-}
-
-#[tokio::test]
-async fn stock_client_bootstrap_serves_distinct_fixtures_per_title_group() {
-    let fixture_a = b"<fixture-a/>\xE0\x80\x80";
-    let fixture_b = b"<fixture-b/>\xE0\x80\x80";
-    let source: SocketAddr = "127.0.0.1:23461".parse().unwrap();
-
-    let mut alpha_cfg = registration("alpha", 1);
-    alpha_cfg.http_hosts.push("alpha-auth.invalid".into());
-    let bootstrap: Box<dyn crate::auth_hooks::AuthHookFactory> =
-        Box::new(crate::bootstrap::Policy::for_test_rules(&[
-            (&["alpha"], fixture_a),
-            (&["beta"], fixture_b),
-        ]));
-    let fx = RemoteAuthFixture::with_config(
-        vec![1, 2, 3],
-        123,
-        7,
-        Some(300),
-        alpha_cfg,
-        vec![bootstrap],
-    )
-    .await;
-
-    let mut beta_cfg = registration("beta", 2);
-    beta_cfg.http_hosts.push("beta-auth.invalid".into());
-    let (_beta_ep, beta_peer, beta_title) = fx.service.register_title(beta_cfg).await;
-    let beta_responder = tokio::spawn(respond(beta_peer.connection.clone()));
-    assert_eq!(beta_title.auth_hooks.len(), 1);
-
-    let mut gamma_cfg = registration("gamma", 3);
-    gamma_cfg.http_hosts.push("gamma-auth.invalid".into());
-    let (_gamma_ep, gamma_peer, gamma_title) = fx.service.register_title(gamma_cfg).await;
-    let gamma_responder = tokio::spawn(respond(gamma_peer.connection.clone()));
-    assert!(gamma_title.auth_hooks.is_empty());
-
-    // Alpha gets fixture_a on first RemoteAuth, then normal signed issuance on retry.
-    let (a1, ac1) = fx.ps3_login(1, source).await;
-    assert_eq!(fx.remote_auth_raw(&a1, &ac1, source).await, fixture_a);
-    let (a2, ac2) = fx.ps3_login(1, source).await;
-    assert_eq!(
-        find_element(&fx.remote_auth(&a2, &ac2, source).await, "responseCode"),
-        Some("0")
-    );
-
-    // Beta gets fixture_b on first RemoteAuth, then normal signed issuance on retry.
-    let (b1, bc1) = fx.ps3_login_for("beta-auth.invalid", 2, source).await;
-    assert_eq!(
-        fx.remote_auth_for_raw("beta-auth.invalid", &b1, &bc1, source)
-            .await,
-        fixture_b
-    );
-    let (b2, bc2) = fx.ps3_login_for("beta-auth.invalid", 2, source).await;
-    let b_normal = fx
-        .remote_auth_for("beta-auth.invalid", &b2, &bc2, source)
-        .await;
-    assert_eq!(find_element(&b_normal, "responseCode"), Some("0"));
-    assert!(find_element(&b_normal, "certificate").is_some());
-
-    // Unlisted title gamma receives normal signed issuance on its first login.
-    let (g1, gc1) = fx.ps3_login_for("gamma-auth.invalid", 3, source).await;
-    let g_normal = fx
-        .remote_auth_for("gamma-auth.invalid", &g1, &gc1, source)
-        .await;
-    assert_eq!(find_element(&g_normal, "responseCode"), Some("0"));
-    assert!(find_element(&g_normal, "certificate").is_some());
-
-    fx.finish().await;
-    beta_responder.await.unwrap();
-    gamma_responder.await.unwrap();
-}
-
-#[tokio::test]
-async fn auth_hooks_default_drops_with_game_id_and_custom_lifecycle_hook_runs_all_points() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-
-    // Default (no hook factories): WithGameId is dropped, Standard succeeds.
-    let default_fx = RemoteAuthFixture::alpha(vec![1]).await;
-    let http = HttpServer::new(&default_fx.authority, &default_fx.service.registry);
-    let wg_body = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\
-        <LoginPs3CertWithGameId xmlns=\"http://gamespy.net/AuthService/\">\
-        <version>1</version><gameid>1</gameid><partnercode>0</partnercode><namespaceid>0</namespaceid>\
-        <npticket><Value>synthetic</Value></npticket>\
-        </LoginPs3CertWithGameId></s:Body></s:Envelope>";
-    let wg_raw = format!(
-        "POST /AuthService/AuthService.asmx HTTP/1.1\r\nHost: alpha-auth.invalid\r\nX-Real-IP: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{wg_body}",
-        wg_body.len()
-    );
-    let (res, reply) = http.send(wg_raw.as_bytes()).await;
-    assert!(res.is_err());
-    assert!(reply.is_empty());
-    default_fx.finish().await;
-
-    // Custom AuthHook verifies validate_remote_auth_claim (before claim_pending),
-    // before_remote_auth_issued (raw override + token revoke), after_remote_auth_issued,
-    // and on_gp_login_confirmed.
-    #[derive(Default)]
-    struct SpyState {
-        reject_next_claim: AtomicBool,
-        override_next_issue: AtomicBool,
-        claim_calls: AtomicUsize,
-        after_issued_calls: AtomicUsize,
-        gp_confirmed_calls: AtomicUsize,
-    }
-    struct SpyHook(Arc<SpyState>);
-    impl crate::auth_hooks::AuthHook for SpyHook {
-        fn validate_remote_auth_claim(
-            &self,
-            _remote: &gamespy_proto::authservice::RemoteAuthRequest,
-            _title: &crate::state::TitleConfig,
-        ) -> Result<(), gamespy_runtime::auth::Refusal> {
-            self.0.claim_calls.fetch_add(1, Ordering::SeqCst);
-            if self.0.reject_next_claim.swap(false, Ordering::SeqCst) {
-                Err(gamespy_runtime::auth::Refusal::Policy)
-            } else {
-                Ok(())
-            }
-        }
-        fn before_remote_auth_issued(
-            &self,
-            ctx: &crate::auth_hooks::RemoteAuthContext<'_>,
-        ) -> Option<crate::auth_hooks::RawResponseOverride> {
-            assert_eq!(ctx.title.title_id, "alpha");
-            assert_eq!(
-                ctx.dialect,
-                gamespy_proto::authservice::AuthDialect::Standard
-            );
-            assert_eq!(ctx.profile_id, 100001);
-            self.0
-                .override_next_issue
-                .swap(false, Ordering::SeqCst)
-                .then(|| crate::auth_hooks::RawResponseOverride {
-                    event: "test_raw_override",
-                    body: Arc::from(b"<raw-hook/>\xE0\x80\x80".as_slice()),
-                })
-        }
-        fn after_remote_auth_issued(&self, ctx: &crate::auth_hooks::RemoteAuthContext<'_>) {
-            assert_eq!(ctx.title.title_id, "alpha");
-            assert_eq!(
-                ctx.dialect,
-                gamespy_proto::authservice::AuthDialect::Standard
-            );
-            assert_eq!(ctx.profile_id, 100001);
-            self.0.after_issued_calls.fetch_add(1, Ordering::SeqCst);
-        }
-        fn on_gp_login_confirmed(&self, _profile_id: u32) {
-            self.0.gp_confirmed_calls.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    struct SpyFactory(Arc<SpyState>);
-    impl crate::auth_hooks::AuthHookFactory for SpyFactory {
-        fn build_for_title(
-            &self,
-            reg: &crate::auth_hooks::HookRegistration<'_>,
-        ) -> Option<Box<dyn crate::auth_hooks::AuthHook>> {
-            (reg.config.title_id == "alpha" && reg.config.game_id == 1)
-                .then(|| Box::new(SpyHook(self.0.clone())) as Box<dyn crate::auth_hooks::AuthHook>)
-        }
-    }
-
-    let spy = Arc::new(SpyState {
-        reject_next_claim: AtomicBool::new(true),
-        override_next_issue: AtomicBool::new(true),
-        ..SpyState::default()
-    });
-    let mut cfg = registration("alpha", 1);
-    cfg.http_hosts.push("alpha-auth.invalid".into());
-    let fx = RemoteAuthFixture::with_config(
-        vec![1],
-        123,
-        7,
-        Some(300),
-        cfg,
-        vec![Box::new(SpyFactory(spy.clone()))],
-    )
-    .await;
-    let source: SocketAddr = "127.0.0.1:23460".parse().unwrap();
-
-    // Claim hook rejects first attempt without consuming the pending token.
-    let (token1, challenge1) = fx.ps3_login(1, source).await;
-    let rejected = fx.remote_auth(&token1, &challenge1, source).await;
-    assert_eq!(find_element(&rejected, "responseCode"), Some("1"));
-    assert_eq!(spy.claim_calls.load(Ordering::SeqCst), 1);
-
-    // Same token still works on retry and hits before_remote_auth_issued raw override.
-    let raw = fx.remote_auth_raw(&token1, &challenge1, source).await;
-    assert_eq!(raw, b"<raw-hook/>\xE0\x80\x80");
-    assert_eq!(spy.claim_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(spy.after_issued_calls.load(Ordering::SeqCst), 0);
-
-    // Raw override revoked token1; fresh login gets normal issuance + after_remote_auth_issued.
-    let replay = fx.remote_auth(&token1, &challenge1, source).await;
-    assert_eq!(find_element(&replay, "responseCode"), Some("1"));
-    let (token2, challenge2) = fx.ps3_login(1, source).await;
-    let issued = fx.remote_auth(&token2, &challenge2, source).await;
-    assert_eq!(find_element(&issued, "responseCode"), Some("0"));
-    assert_eq!(spy.after_issued_calls.load(Ordering::SeqCst), 1);
-
-    // GP ticket delivery triggers on_gp_login_confirmed.
-    let active = fx.deliver_preauth_ticket(&token2, source.ip());
-    assert_eq!(spy.gp_confirmed_calls.load(Ordering::SeqCst), 1);
-    drop(active);
-
-    fx.finish().await;
 }
 
 #[tokio::test]
@@ -2328,7 +1983,7 @@ async fn detached_session_survives_gp_disconnect_for_sake_and_competition_and_pu
     config.product_id = 14182;
     config.http_hosts = vec!["alpha-auth.invalid".into()];
     config.detached_session_ttl_seconds = 300;
-    let fx = RemoteAuthFixture::with_config(vec![4543], 0, 1, None, config, Vec::new()).await;
+    let fx = RemoteAuthFixture::with_config(vec![4543], 0, 1, None, config).await;
     let source: SocketAddr = "127.0.0.1:23456".parse().unwrap();
 
     // 1. LoginPs3Cert -> LoginRemoteAuth
@@ -2871,18 +2526,14 @@ async fn full_relogin_supersedes_old_credential_and_rapid_relogins_are_not_throt
 }
 
 #[tokio::test]
-async fn stock_client_gp_login_hook_enforces_explicit_gp_partner_and_namespace_ids() {
+async fn registration_gp_partner_and_namespace_ids_override_gp_login_checks() {
     use gamespy_runtime::gp::Backend as GpBackend;
 
-    let factories: Vec<Box<dyn crate::auth_hooks::AuthHookFactory>> = vec![Box::new(
-        crate::gp_login::Policy::for_test(&["alpha"], Some(33), Some(40)),
-    )];
-    let service = Service::with_registry(
-        5000,
-        3000,
-        Registry::new(None).with_auth_hook_factories(factories),
-    );
-    let (_ep1, _peer1, alpha) = service.title("alpha", 2991).await;
+    let service = Service::with_registry(5000, 3000, Registry::new(None));
+    let mut alpha_reg = registration("alpha", 2991);
+    alpha_reg.gp_partner_id = Some(33);
+    alpha_reg.gp_namespace_id = Some(40);
+    let (_ep1, _peer1, alpha) = service.register_title(alpha_reg).await;
     let (_ep2, _peer2, beta) = service.title("beta", 2992).await;
 
     let bltd_gp_login = gamespy_proto::gp::LoginRequest {

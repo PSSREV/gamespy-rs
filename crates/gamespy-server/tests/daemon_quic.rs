@@ -84,6 +84,9 @@ impl Daemon {
     }
 }
 fn configure(certs: &Certificates) {
+    configure_with(certs, "");
+}
+fn configure_with(certs: &Certificates, extra_toml: &str) {
     std::fs::write(certs.dir.path().join("authority.pem"), test_authority_pem()).unwrap();
     std::fs::write(
         certs.dir.path().join("registry.json"),
@@ -92,7 +95,8 @@ fn configure(certs: &Certificates) {
     .unwrap();
     std::fs::write(
         certs.dir.path().join("server.toml"),
-        r#"
+        format!(
+            r#"
 authority_pem = "authority.pem"
 bind = "127.0.0.1"
 ready_file = "ready.json"
@@ -103,7 +107,9 @@ bind = "127.0.0.1:0"
 [frontend_service.tls]
 certificate_chain_pem = "cert.pem"
 private_key_pem = "key.pem"
-"#,
+{extra_toml}
+"#
+        ),
     )
     .unwrap();
 }
@@ -666,4 +672,469 @@ async fn daemon_global_200_rps_rate_limit_shares_budget_across_services() {
     flooder.await.unwrap();
     drop(daemon);
     responder.await.unwrap();
+}
+
+fn dime_record(flags: u8, type_t: u8, id: &[u8], kind: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = vec![flags, type_t, 0, 0];
+    out.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(kind.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    for chunk in [id, kind, data] {
+        out.extend_from_slice(chunk);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+fn gsc_certificate_xml(cert: &gamespy_proto::authservice::LoginCertificate) -> String {
+    format!(
+        "<gsc:certificate>\
+         <gsc:length>{}</gsc:length>\
+         <gsc:version>{}</gsc:version>\
+         <gsc:partnercode>{}</gsc:partnercode>\
+         <gsc:namespaceid>{}</gsc:namespaceid>\
+         <gsc:userid>{}</gsc:userid>\
+         <gsc:profileid>{}</gsc:profileid>\
+         <gsc:expiretime>{}</gsc:expiretime>\
+         <gsc:profilenick>{}</gsc:profilenick>\
+         <gsc:uniquenick>{}</gsc:uniquenick>\
+         <gsc:cdkeyhash>{}</gsc:cdkeyhash>\
+         <gsc:peerkeymodulus>{}</gsc:peerkeymodulus>\
+         <gsc:peerkeyexponent>{}</gsc:peerkeyexponent>\
+         <gsc:serverdata>{}</gsc:serverdata>\
+         <gsc:signature>{}</gsc:signature>\
+         </gsc:certificate>",
+        cert.length,
+        cert.version,
+        cert.partner_code,
+        cert.namespace_id,
+        cert.user_id,
+        cert.profile_id,
+        cert.expire_time,
+        cert.profile_nick,
+        cert.unique_nick,
+        cert.cdkey_hash,
+        cert.peer_key_modulus,
+        cert.peer_key_exponent,
+        cert.server_data,
+        cert.signature,
+    )
+}
+
+fn gsc_envelope(op_body: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         xmlns:gsc=\"{}\"><SOAP-ENV:Body>{op_body}</SOAP-ENV:Body></SOAP-ENV:Envelope>",
+        gamespy_proto::competition::NAMESPACE,
+    )
+}
+
+fn sample_short_byte_report() -> Vec<u8> {
+    let mut player_data = Vec::new();
+    player_data.extend_from_slice(&2u16.to_be_bytes());
+    // Key 1: kind 1 (Short = -7i16, big-endian 0xff 0xf9)
+    player_data.extend_from_slice(&1u16.to_be_bytes());
+    player_data.extend_from_slice(&1u16.to_be_bytes());
+    player_data.extend_from_slice(&(-7i16).to_be_bytes());
+    // Key 2: kind 2 (Byte = 0xfe)
+    player_data.extend_from_slice(&2u16.to_be_bytes());
+    player_data.extend_from_slice(&2u16.to_be_bytes());
+    player_data.push(0xfe);
+
+    let mut bytes = vec![0u8; gamespy_proto::competition::REPORT_HEADER_BYTES];
+    bytes[0..4].copy_from_slice(&2u32.to_be_bytes());
+    bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
+    bytes[0x1c..0x20].copy_from_slice(&1u32.to_be_bytes());
+    bytes[0x20..0x22].copy_from_slice(&1u16.to_be_bytes());
+    bytes[0x26..0x28].copy_from_slice(&2u16.to_be_bytes());
+    for (idx, len) in [20usize, 16, 4, 0, player_data.len(), 0]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 0x2c + idx * 4;
+        bytes[at..at + 4].copy_from_slice(&(len as u32).to_be_bytes());
+    }
+    let mut conn_id = [0u8; 16];
+    conn_id[15] = 1;
+    bytes.extend_from_slice(&conn_id);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&[0xaa; 16]);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&player_data);
+    let checksum = md5::compute(&bytes).0;
+    bytes[8..24].copy_from_slice(&checksum);
+    bytes
+}
+
+async fn post_competition(
+    address: SocketAddr,
+    host: &str,
+    content_type: &str,
+    soap_action: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut raw = format!(
+        "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nSOAPAction: \"{soap_action}\"\r\n{extra_headers}Content-Length: {}\r\n\r\n",
+        gamespy_proto::competition::PATH,
+        body.len(),
+    )
+    .into_bytes();
+    raw.extend_from_slice(body);
+    http(address, &raw).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_gsc_competition_soap_dime_routing_host_enforcement_and_verify_credential() {
+    use std::fmt::Write as _;
+    let _ports = GAME_PORTS.lock().await;
+    let certs = Certificates::new();
+    let server_data_hex = "00".repeat(128);
+    configure_with(
+        &certs,
+        &format!(
+            "[remote_auth]\ngame_ids = [1]\nlength = 123\nversion = 1\nserver_data_hex = \"{server_data_hex}\"\n"
+        ),
+    );
+    let daemon = Daemon::start(&certs).await;
+
+    let (_alpha_ep, alpha_peer) = daemon.peer(&certs).await;
+    authenticate(&alpha_peer, "").await;
+    let mut alpha_reg = registration("alpha", 1);
+    alpha_reg.http_hosts.push("alpha.comp.invalid".into());
+    register(&alpha_peer, alpha_reg).await;
+
+    let (_beta_ep, beta_peer) = daemon.peer(&certs).await;
+    authenticate(&beta_peer, "").await;
+    let mut beta_reg = registration("beta", 2);
+    beta_reg.http_hosts = vec!["beta.comp.invalid".into()];
+    register(&beta_peer, beta_reg).await;
+
+    let beta_conn = beta_peer.connection.clone();
+    let beta_responder = tokio::spawn(async move {
+        if let Ok((_, mut recv)) = beta_conn.accept_bi().await {
+            let (method, _) = gamespy_server::rpc::read_request(&mut recv).await.unwrap();
+            panic!("beta must not receive misrouted Competition traffic (got {method:?})");
+        }
+    });
+
+    let alpha_conn = alpha_peer.connection.clone();
+    let verify_peer = Peer::new(alpha_peer.connection.clone(), Duration::from_secs(5));
+    let alpha_responder = tokio::spawn(async move {
+        let mut workers = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                stream = alpha_conn.accept_bi() => {
+                    let Ok((mut send, mut recv)) = stream else { break };
+                    let verify_peer = Peer::new(verify_peer.connection.clone(), Duration::from_secs(5));
+                    workers.spawn(async move {
+                        let (method, body) = gamespy_server::rpc::read_request(&mut recv).await.unwrap();
+                        let bytes = match method {
+                            Method::Login => LoginResponse {
+                                result: Some(login_response::Result::Account(account())),
+                            }
+                            .encode_to_vec(),
+                            Method::Profile => ProfileResponse {
+                                result: Some(profile_response::Result::Account(account())),
+                            }
+                            .encode_to_vec(),
+                            Method::Http => {
+                                let req = HttpRequest::decode(body.as_slice()).unwrap();
+                                let parsed = gamespy_proto::http::parse_raw_request(&req.raw).unwrap();
+                                assert_eq!(parsed.target, gamespy_proto::competition::PATH);
+                                let comp = gamespy_proto::competition::parse_request(
+                                    parsed.content_type,
+                                    parsed.body,
+                                )
+                                .unwrap();
+                                assert_eq!(comp.game_id, Some(1));
+                                if comp.operation == gamespy_proto::competition::Operation::SubmitReport {
+                                    let report = gamespy_proto::competition::parse_report(
+                                        comp.report.unwrap(),
+                                    )
+                                    .unwrap();
+                                    assert_eq!(
+                                        report.players[0].values,
+                                        vec![
+                                            gamespy_proto::competition::KeyValue {
+                                                key: 1,
+                                                value: gamespy_proto::competition::ReportValue::Short(-7),
+                                            },
+                                            gamespy_proto::competition::KeyValue {
+                                                key: 2,
+                                                value: gamespy_proto::competition::ReportValue::Byte(0xfe),
+                                            },
+                                        ]
+                                    );
+                                }
+                                let verified = verify_peer
+                                    .call(VerifyCredentialRequest {
+                                        request_body: parsed.body.to_vec(),
+                                        content_type: parsed.content_type.map(str::to_owned),
+                                        peer: req.peer,
+                                    })
+                                    .await
+                                    .unwrap();
+                                let reply = match verified.result.unwrap() {
+                                    verify_credential_response::Result::Principal(principal) => {
+                                        assert!(principal.valid());
+                                        assert_eq!(principal.account, Some(account()));
+                                        assert_eq!(principal.game_id, 1);
+                                        gamespy_proto::http::response(
+                                            200,
+                                            "OK",
+                                            "text/plain",
+                                            &format!(
+                                                "verified:{}:{}",
+                                                comp.operation.name(),
+                                                principal.account.unwrap().profile_id
+                                            ),
+                                            false,
+                                        )
+                                    }
+                                    verify_credential_response::Result::Refused(refusal) => {
+                                        gamespy_proto::http::response(
+                                            403,
+                                            "Forbidden",
+                                            "text/plain",
+                                            &format!("refused:{}", refusal.code),
+                                            false,
+                                        )
+                                    }
+                                };
+                                HttpResponse {
+                                    result: Some(http_response::Result::Raw(reply)),
+                                }
+                                .encode_to_vec()
+                            }
+                            _ => panic!("unexpected method: {method:?}"),
+                        };
+                        let _ = gamespy_server::rpc::reply(&mut send, method, &bytes).await;
+                    });
+                }
+                _ = workers.join_next(), if !workers.is_empty() => {}
+            }
+        }
+        workers.shutdown().await;
+    });
+
+    // 1. AuthService LoginPs3Cert + LoginRemoteAuth (forwarded as 127.0.0.1) + live GP session.
+    let http_addr = daemon.address("http");
+    let login_body = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><LoginPs3Cert xmlns="http://gamespy.net/AuthService/"><version>1</version><gameid>1</gameid><partnercode>0</partnercode><namespaceid>0</namespaceid><npticket><Value>c3ludGhldGlj</Value></npticket></LoginPs3Cert></s:Body></s:Envelope>"#;
+    let login_raw = format!(
+        "POST /AuthService/AuthService.asmx HTTP/1.1\r\nHost: alpha.invalid\r\nX-Forwarded-For: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{login_body}",
+        login_body.len()
+    );
+    let login_reply = String::from_utf8(http(http_addr, login_raw.as_bytes()).await).unwrap();
+    let token = gamespy_proto::http::find_element(&login_reply, "authToken")
+        .unwrap()
+        .to_owned();
+    let challenge = gamespy_proto::http::find_element(&login_reply, "partnerChallenge")
+        .unwrap()
+        .to_owned();
+
+    let remote_body = format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><LoginRemoteAuth xmlns="http://gamespy.net/AuthService/"><version>1</version><partnercode>0</partnercode><namespaceid>0</namespaceid><authtoken>{token}</authtoken><challenge>{challenge}</challenge></LoginRemoteAuth></s:Body></s:Envelope>"#
+    );
+    let remote_raw = format!(
+        "POST /AuthService/AuthService.asmx HTTP/1.1\r\nHost: alpha.invalid\r\nX-Forwarded-For: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{remote_body}",
+        remote_body.len()
+    );
+    let remote_reply = String::from_utf8(http(http_addr, remote_raw.as_bytes()).await).unwrap();
+    assert_eq!(
+        gamespy_proto::http::find_element(&remote_reply, "responseCode"),
+        Some("0")
+    );
+    let remote_xml = remote_reply.split_once("\r\n\r\n").unwrap().1;
+    let cert = gamespy_proto::authservice::parse_certificate(remote_xml).unwrap();
+    let gsc_cert = gsc_certificate_xml(&cert);
+    let peer_priv_hex = gamespy_proto::http::find_element(remote_xml, "peerkeyprivate").unwrap();
+    let peer_priv = base16ct::mixed::decode_vec(peer_priv_hex).unwrap();
+    let mut proof = String::with_capacity(32);
+    for byte in md5::compute(&peer_priv).0 {
+        write!(&mut proof, "{byte:02x}").unwrap();
+    }
+
+    let (_gp, _logged_in, _) = gp_login(daemon.address("gp"), &token, &challenge, "gsc").await;
+
+    // 2. gsc:-prefixed text/xml SOAP operations (CreateSession, CreateMatchlessSession, SetReportIntention).
+    let create_xml = gsc_envelope(&format!(
+        "<gsc:CreateSession>{gsc_cert}<gsc:proof>{proof}</gsc:proof><gsc:gameid>1</gsc:gameid><gsc:platformid>1</gsc:platformid></gsc:CreateSession>"
+    ));
+    let matchless_xml = gsc_envelope(&format!(
+        "<gsc:CreateMatchlessSession>{gsc_cert}<gsc:proof>{proof}</gsc:proof><gsc:gameid>1</gsc:gameid><gsc:platformid>1</gsc:platformid></gsc:CreateMatchlessSession>"
+    ));
+    let intention_xml = gsc_envelope(&format!(
+        "<gsc:SetReportIntention>{gsc_cert}<gsc:proof>{proof}</gsc:proof><gsc:csid>11111111-2222-3333-4455-66778899aabb</gsc:csid><gsc:ccid></gsc:ccid><gsc:gameid>1</gsc:gameid><gsc:authoritative>1</gsc:authoritative></gsc:SetReportIntention>"
+    ));
+    for (op, xml) in [
+        ("CreateSession", &create_xml),
+        ("CreateMatchlessSession", &matchless_xml),
+        ("SetReportIntention", &intention_xml),
+    ] {
+        let reply = post_competition(
+            http_addr,
+            "alpha.comp.invalid",
+            "text/xml; charset=utf-8",
+            &format!("{}{op}", gamespy_proto::competition::NAMESPACE),
+            "X-Forwarded-For: 127.0.0.1\r\n",
+            xml.as_bytes(),
+        )
+        .await;
+        let text = String::from_utf8(reply).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n")
+                && text.ends_with(&format!("verified:{op}:100001")),
+            "{op}: {text}"
+        );
+    }
+
+    // 3. gsc:-prefixed application/dime SubmitReport with binary Short/Byte SC v2 report.
+    let submit_xml = gsc_envelope(&format!(
+        "<gsc:SubmitReport>{gsc_cert}<gsc:proof>{proof}</gsc:proof><gsc:csid>11111111-2222-3333-4455-66778899aabb</gsc:csid><gsc:ccid>01020304-0506-0708-090a-0b0c0d0e0f10</gsc:ccid><gsc:gameid>1</gsc:gameid><gsc:authoritative>1</gsc:authoritative></gsc:SubmitReport>"
+    ));
+    let report_bin = sample_short_byte_report();
+    let mut submit_dime = dime_record(
+        0x0c,
+        0x20,
+        b"cid:id0",
+        b"http://schemas.xmlsoap.org/soap/envelope/",
+        submit_xml.as_bytes(),
+    );
+    submit_dime.extend_from_slice(&dime_record(
+        0x0a,
+        0x10,
+        b"report",
+        b"application/bin",
+        &report_bin,
+    ));
+    let submit_reply = String::from_utf8(
+        post_competition(
+            http_addr,
+            "alpha.comp.invalid",
+            "application/dime",
+            &format!("{}SubmitReport", gamespy_proto::competition::NAMESPACE),
+            "X-Forwarded-For: 127.0.0.1\r\n",
+            &submit_dime,
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(
+        submit_reply.starts_with("HTTP/1.1 200 OK\r\n")
+            && submit_reply.ends_with("verified:SubmitReport:100001"),
+        "{submit_reply}"
+    );
+
+    // Explicit port in Host header still agrees with http_hosts.
+    let with_port = String::from_utf8(
+        post_competition(
+            http_addr,
+            "alpha.comp.invalid:80",
+            "text/xml; charset=utf-8",
+            &format!("{}CreateSession", gamespy_proto::competition::NAMESPACE),
+            "X-Forwarded-For: 127.0.0.1\r\n",
+            create_xml.as_bytes(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(with_port.starts_with("HTTP/1.1 200 OK\r\n"), "{with_port}");
+
+    // 4. Host agreement enforcement rejects unlisted hosts and hosts claimed by another title
+    //    for both text/xml and application/dime without forwarding.
+    for bad_host in ["unlisted.comp.invalid", "beta.comp.invalid"] {
+        for (ct, action, payload) in [
+            (
+                "text/xml; charset=utf-8",
+                "CreateSession",
+                create_xml.as_bytes(),
+            ),
+            ("application/dime", "SubmitReport", submit_dime.as_slice()),
+        ] {
+            let reply = post_competition(
+                http_addr,
+                bad_host,
+                ct,
+                &format!("{}{action}", gamespy_proto::competition::NAMESPACE),
+                "X-Forwarded-For: 127.0.0.1\r\n",
+                payload,
+            )
+            .await;
+            assert!(
+                reply.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+                "host={bad_host} action={action}: {}",
+                String::from_utf8_lossy(&reply)
+            );
+        }
+    }
+
+    // 5. Proxy IP consistency across HTTPS 443 (AuthService) and HTTP 80 (CompetitionService):
+    //    mismatched X-Forwarded-For fails VerifyCredential, while canonical IPv4-mapped IPv6 succeeds.
+    for (ct, action, payload) in [
+        (
+            "text/xml; charset=utf-8",
+            "CreateSession",
+            create_xml.as_bytes(),
+        ),
+        ("application/dime", "SubmitReport", submit_dime.as_slice()),
+    ] {
+        let mismatch = String::from_utf8(
+            post_competition(
+                http_addr,
+                "alpha.comp.invalid",
+                ct,
+                &format!("{}{action}", gamespy_proto::competition::NAMESPACE),
+                "X-Forwarded-For: 203.0.113.99\r\n",
+                payload,
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            mismatch.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                && mismatch.ends_with(&format!("refused:{}", RefusalCode::Rejected as i32)),
+            "action={action}: {mismatch}"
+        );
+    }
+    let mapped_v6 = String::from_utf8(
+        post_competition(
+            http_addr,
+            "alpha.comp.invalid",
+            "text/xml; charset=utf-8",
+            &format!("{}CreateSession", gamespy_proto::competition::NAMESPACE),
+            "X-Forwarded-For: ::ffff:127.0.0.1\r\n",
+            create_xml.as_bytes(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(
+        mapped_v6.starts_with("HTTP/1.1 200 OK\r\n")
+            && mapped_v6.ends_with("verified:CreateSession:100001"),
+        "{mapped_v6}"
+    );
+
+    assert!(
+        alpha_peer
+            .call(DeregisterRequest {})
+            .await
+            .unwrap()
+            .outcome
+            .unwrap()
+            .is_accepted()
+    );
+    assert!(
+        beta_peer
+            .call(DeregisterRequest {})
+            .await
+            .unwrap()
+            .outcome
+            .unwrap()
+            .is_accepted()
+    );
+    drop(daemon);
+    alpha_responder.await.unwrap();
+    beta_responder.await.unwrap();
 }

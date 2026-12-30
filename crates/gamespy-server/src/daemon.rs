@@ -1,9 +1,8 @@
 use crate::{
-    api::ALPN,
-    auth_hooks, bootstrap, fixture_sequence, frontend_service, gp_login,
+    api::{ALPN, RemoteAuthDecision},
+    frontend_service,
     rate_limit::IpRateLimiter,
     state::{Player, Registry, Title, canonical_socket_addr, exactly_one, strip_host_port},
-    with_game_id,
 };
 use gamespy_proto::{authservice, ports};
 use gamespy_runtime::{auth, browser, discovery, gp, listener::StopSignal};
@@ -65,18 +64,6 @@ pub struct Config {
     pub natneg: NatNegConfig,
     #[serde(default)]
     pub remote_auth: Option<RemoteAuthPolicy>,
-    /// Optional title-gated first-login bootstrap response for stock clients.
-    #[serde(default)]
-    pub stock_client_bootstrap: Option<bootstrap::Config>,
-    /// Optional title-gated ordered bootstrap fixture sequence for stock clients.
-    #[serde(default)]
-    pub stock_client_fixture_sequence: Option<fixture_sequence::Config>,
-    /// Optional title-gated `WithGameId` AuthService dialect admission.
-    #[serde(default)]
-    pub stock_client_with_game_id: Option<with_game_id::Config>,
-    /// Optional title-gated GP login identifier overrides (`partnerid`/`namespaceid`).
-    #[serde(default)]
-    pub stock_client_gp_login: Option<gp_login::Config>,
     #[serde(default)]
     pub ready_file: Option<PathBuf>,
 }
@@ -103,14 +90,6 @@ impl Config {
         if let Some(policy) = &config.remote_auth {
             policy.validate()?;
         }
-        auth_hooks::prepare_configs(
-            base,
-            config.remote_auth.is_some(),
-            config.stock_client_bootstrap.as_mut(),
-            config.stock_client_fixture_sequence.as_mut(),
-            config.stock_client_with_game_id.as_ref(),
-            config.stock_client_gp_login.as_ref(),
-        )?;
         if config.natneg.max_negotiations == Some(0) {
             bail!("invalid natneg max_negotiations");
         }
@@ -253,12 +232,6 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
         .map(RemoteAuthPolicy::parse)
         .transpose()
         .context("parse remote_auth policy")?;
-    let auth_hook_factories = auth_hooks::load_factories(
-        config.stock_client_bootstrap.as_ref(),
-        config.stock_client_fixture_sequence.as_ref(),
-        config.stock_client_with_game_id.as_ref(),
-        config.stock_client_gp_login.as_ref(),
-    )?;
     let frontend_tls = config
         .frontend_service
         .server_config()
@@ -309,12 +282,10 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
     if nat_addrs.len() > 1 {
         ready["natneg_binds"] = serde_json::json!(nat_addrs);
     }
-    let registry = Arc::new(
-        Registry::new(
-            remote_auth_policy.map(|policy| (authority.authority().verifier().clone(), policy)),
-        )
-        .with_auth_hook_factories(auth_hook_factories),
-    );
+    let registry =
+        Arc::new(Registry::new(remote_auth_policy.map(|policy| {
+            (authority.authority().verifier().clone(), policy)
+        })));
     let relay = browser::Relay::from_qr2_socket(&available).context("create browser relay")?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -370,11 +341,39 @@ async fn run_async(config: Config) -> rootcause::Result<()> {
     .with_relay(relay.clone())
     .with_ip_limiter(ip_check.clone());
 
+    let distinct_endpoints: std::collections::HashSet<SocketAddr> =
+        nat_addrs.iter().copied().collect();
+    let distinct_concrete_ips: std::collections::HashSet<IpAddr> = nat_addrs
+        .iter()
+        .map(SocketAddr::ip)
+        .filter(|addr| !addr.is_unspecified())
+        .collect();
+    let distinct_ports: std::collections::HashSet<u16> =
+        nat_addrs.iter().map(SocketAddr::port).collect();
+    if distinct_endpoints.len() < 3 || distinct_concrete_ips.len() < 2 || distinct_ports.len() < 2 {
+        tracing::warn!(
+            service = "natneg",
+            binds = ?nat_addrs,
+            distinct_endpoints = distinct_endpoints.len(),
+            distinct_concrete_ips = distinct_concrete_ips.len(),
+            distinct_ports = distinct_ports.len(),
+            symmetric_prediction_active = distinct_endpoints.len() >= 3,
+            ert_ip_restriction_active = distinct_concrete_ips.len() >= 2,
+            ert_port_restriction_active = distinct_ports.len() >= 2,
+            "natneg multi-endpoint capabilities are degraded: bind 3 distinct endpoints \
+             (covering natneg1/2/3 DNS, with >=2 concrete IPs and an alternate port) for \
+             full symmetric NAT port prediction and NATify ERT reachability tests"
+        );
+    }
+
     let natneg_policy = gamespy_runtime::natneg::Policy {
         versions: gamespy_runtime::natneg::BOTH_VERSIONS,
-        readiness: gamespy_runtime::natneg::Readiness::AllRegistrations,
+        readiness: gamespy_runtime::natneg::Readiness::AllRegistrationsOrGrace(
+            gamespy_runtime::natneg::DEFAULT_READINESS_GRACE,
+        ),
         control_endpoint: gamespy_runtime::natneg::ControlEndpoint::NegotiationMapping,
         rebinding: gamespy_runtime::natneg::Rebinding::Follow,
+        sync_preinit: true,
         partner_wait: match config.natneg.partner_wait_ms {
             Some(0) => None,
             Some(ms) => Some(Duration::from_millis(ms)),
@@ -919,17 +918,17 @@ fn dialect_admitted(
         return true;
     }
     if let Some(title) = title {
-        return title.auth_hooks.admits_dialect(dialect);
+        return title.config.admits_dialect(dialect);
     }
     // RemoteAuth requests in dialects carrying `<gameid>` may fail token
-    // lookup (e.g. replayed or expired token). Consult the game's opted-in
-    // hooks for dialect admission only (never ownership) so opted-in titles
-    // still receive a typed refusal rather than a silent connection drop.
+    // lookup (e.g. replayed or expired token). Consult the game's registration
+    // for dialect admission only (never ownership) so opted-in titles still
+    // receive a typed refusal rather than a silent connection drop.
     match auth_req {
         authservice::AuthRequest::RemoteAuth(remote) => remote
             .game_id
             .and_then(|game_id| registry.by_game(game_id))
-            .is_some_and(|candidate| candidate.auth_hooks.admits_dialect(dialect)),
+            .is_some_and(|candidate| candidate.config.admits_dialect(dialect)),
         authservice::AuthRequest::CertLogin(_) => false,
     }
 }
@@ -988,8 +987,11 @@ async fn handle_auth_with_title(
                     Some(report!("unknown auth title for remote auth").into_dynamic()),
                 );
             };
-            // Keep a scope lease inside the blocking RSA worker so registration teardown
-            // waits until credential preparation/retention finishes.
+            let authservice::AuthRequest::RemoteAuth(ref remote) = auth_req else {
+                unreachable!();
+            };
+            // Keep a scope lease across both the optional frontend RPC decision
+            // and blocking RSA issuance so registration teardown waits cleanly.
             let Ok(lease) = title.scope().admit() else {
                 return AuthOutcome::refused(
                     authority,
@@ -1001,23 +1003,88 @@ async fn handle_auth_with_title(
                     )),
                 );
             };
+            let claimed = match claim_remote_auth(registry, &title, remote, meta) {
+                Ok(claimed) => claimed,
+                Err(report) => {
+                    return AuthOutcome::refused(
+                        authority,
+                        Ok(&auth_req),
+                        meta.keep_alive,
+                        Some(report),
+                    );
+                }
+            };
+            if title.config.remote_auth_enabled {
+                match title
+                    .remote_auth(
+                        claimed.account.profile_id,
+                        claimed.token.clone(),
+                        remote.dialect,
+                        claimed.peer,
+                    )
+                    .await
+                {
+                    Ok(Some(RemoteAuthDecision::RawXml(body))) => {
+                        if let Some(credentials) = &title.credentials {
+                            credentials.revoke_token(&claimed.token);
+                        }
+                        tracing::info!(
+                            service = "auth",
+                            title = %title.config.title_id,
+                            event = "frontend_remote_auth_raw_xml",
+                            bytes = body.len(),
+                        );
+                        return AuthOutcome {
+                            reply: AuthReply::RawXml(body),
+                            auth_error: None,
+                        };
+                    }
+                    Ok(Some(RemoteAuthDecision::IssueNormal)) => {}
+                    Ok(None) => {
+                        if let Some(credentials) = &title.credentials {
+                            credentials.revoke_token(&claimed.token);
+                        }
+                        return AuthOutcome::refused(
+                            authority,
+                            Ok(&auth_req),
+                            meta.keep_alive,
+                            Some(title_report(&title, "frontend refused remote auth")),
+                        );
+                    }
+                    Err(report) => {
+                        if let Some(credentials) = &title.credentials {
+                            credentials.revoke_token(&claimed.token);
+                        }
+                        return AuthOutcome::refused(
+                            authority,
+                            Ok(&auth_req),
+                            meta.keep_alive,
+                            Some(report.into_dynamic()),
+                        );
+                    }
+                }
+            }
+            let profile_id = claimed.account.profile_id;
+            let auth_token = claimed.token.clone();
             let authority = authority.clone();
-            let registry = registry.clone();
-            let host = meta.host.map(str::to_owned);
-            let (keep_alive, bytes, peer) = (meta.keep_alive, meta.bytes, meta.peer);
+            let keep_alive = meta.keep_alive;
+            let notify_title = title.clone();
             match tokio::task::spawn_blocking(move || {
-                let _lease = lease;
-                let meta = AuthHttpMeta {
-                    host: host.as_deref(),
-                    keep_alive,
-                    bytes,
-                    peer,
-                };
-                handle_remote_auth_blocking(&authority, &registry, &title, &auth_req, meta)
+                let (outcome, issued) = issue_normal_remote_auth_blocking(
+                    &authority, &title, &auth_req, claimed, keep_alive,
+                );
+                (outcome, issued, lease)
             })
             .await
             {
-                Ok(outcome) => outcome,
+                Ok((outcome, issued, _lease)) => {
+                    if issued && notify_title.config.remote_auth_enabled {
+                        notify_title
+                            .notify_remote_auth_issued(profile_id, auth_token)
+                            .await;
+                    }
+                    outcome
+                }
                 Err(join_error) => AuthOutcome::dropped(
                     "AuthService: remote auth worker failed",
                     report!(join_error)
@@ -1030,19 +1097,18 @@ async fn handle_auth_with_title(
     }
 }
 
-struct ClaimedRemoteAuth<'a> {
-    credentials: &'a crate::credentials::Credentials,
-    token: &'a str,
+struct ClaimedRemoteAuth {
+    token: String,
     account: crate::api::Account,
     peer: IpAddr,
 }
 
-fn claim_remote_auth<'a>(
+fn claim_remote_auth(
     registry: &Registry,
-    title: &'a Title,
-    remote: &'a authservice::RemoteAuthRequest,
+    title: &Title,
+    remote: &authservice::RemoteAuthRequest,
     meta: AuthHttpMeta<'_>,
-) -> Result<ClaimedRemoteAuth<'a>, Report> {
+) -> Result<ClaimedRemoteAuth, Report> {
     let expected_game_id = remote
         .dialect
         .remote_auth_requires_game_id()
@@ -1073,12 +1139,6 @@ fn claim_remote_auth<'a>(
     {
         return Err(title_report(title, "remote auth challenge mismatch"));
     }
-    title
-        .auth_hooks
-        .validate_remote_auth_claim(remote, &title.config)
-        .map_err(|refusal| {
-            title_refusal_report(title, "remote auth claim hook rejected", refusal)
-        })?;
     let Some(credentials) = title.credentials.as_ref() else {
         return Err(title_report(title, "remote auth disabled for title"));
     };
@@ -1088,62 +1148,23 @@ fn claim_remote_auth<'a>(
             title_refusal_report(title, "prepare remote auth credential failed", refusal)
         })?;
     Ok(ClaimedRemoteAuth {
-        credentials,
-        token,
+        token: token.to_owned(),
         account: record.account.0,
         peer: claimed_peer,
     })
 }
 
-fn handle_remote_auth_blocking(
+fn issue_normal_remote_auth_blocking(
     authority: &auth::Runtime,
-    registry: &Registry,
     title: &Title,
     auth_req: &authservice::AuthRequest,
-    meta: AuthHttpMeta<'_>,
-) -> AuthOutcome {
-    let authservice::AuthRequest::RemoteAuth(remote) = auth_req else {
-        return AuthOutcome::refused(
-            authority,
-            Ok(auth_req),
-            meta.keep_alive,
-            Some(title_report(title, "unexpected non-remote auth request")),
-        );
-    };
-    let claimed = match claim_remote_auth(registry, title, remote, meta) {
-        Ok(claimed) => claimed,
-        Err(report) => {
-            return AuthOutcome::refused(authority, Ok(auth_req), meta.keep_alive, Some(report));
-        }
-    };
-    // Optional per-title pre-issuance hook: short-circuit after full
-    // token/challenge/IP validation and before RSA peer-key generation,
-    // signing, or credential retention. Purge the pending RemoteAuth claim so
-    // it cannot be replayed while leaving the `TokenAuthority` `auth_token`
-    // intact in case a terminal fixture proceeds directly to GP login.
-    let dialect = remote.dialect;
-    let pre_ctx = auth_hooks::RemoteAuthContext {
-        title: &title.config,
-        dialect,
-        profile_id: claimed.account.profile_id,
-    };
-    if let Some(override_resp) = title.auth_hooks.before_remote_auth_issued(&pre_ctx) {
-        claimed.credentials.revoke_token(claimed.token);
-        tracing::info!(
-            service = "auth",
-            title = %title.config.title_id,
-            event = override_resp.event,
-            bytes = override_resp.body.len(),
-        );
-        return AuthOutcome {
-            reply: AuthReply::RawXml(override_resp.body.to_vec()),
-            auth_error: None,
-        };
-    }
-
+    claimed: ClaimedRemoteAuth,
+    keep_alive: bool,
+) -> (AuthOutcome, bool) {
     let claimed = RefCell::new(Some(claimed));
     let prepared = RefCell::new(None);
     let failure: RefCell<Option<Report>> = RefCell::new(None);
+    let issued = RefCell::new(false);
     let fail = |msg: &'static str, refusal: auth::Refusal| {
         *failure.borrow_mut() = Some(title_report(title, msg));
         refusal
@@ -1154,7 +1175,7 @@ fn handle_remote_auth_blocking(
     };
     let handled = authority.handle_parsed_request(
         Ok(auth_req),
-        meta.keep_alive,
+        keep_alive,
         |_| Err(auth::Refusal::Policy),
         |_| {
             let Some(claimed) = claimed.borrow_mut().take() else {
@@ -1163,9 +1184,14 @@ fn handle_remote_auth_blocking(
                     auth::Refusal::Persistence,
                 ));
             };
-            let prepared_login = claimed
-                .credentials
-                .prepare_claimed(&title.config, claimed.token, claimed.account, claimed.peer)
+            let Some(credentials) = title.credentials.as_ref() else {
+                return Err(fail(
+                    "remote auth disabled for title",
+                    auth::Refusal::Policy,
+                ));
+            };
+            let prepared_login = credentials
+                .prepare_claimed(&title.config, &claimed.token, claimed.account, claimed.peer)
                 .map_err(|refusal| {
                     record_refusal("prepare remote auth credential failed", refusal)
                 })?;
@@ -1189,7 +1215,6 @@ fn handle_remote_auth_blocking(
                     auth::Refusal::Persistence,
                 ));
             };
-            let profile_id = account.profile_id;
             let Some(credentials) = title.credentials.as_ref() else {
                 return Err(fail(
                     "remote auth disabled during retain",
@@ -1202,20 +1227,17 @@ fn handle_remote_auth_blocking(
                     record_refusal("retain remote auth credential failed", refusal)
                 })?;
             credentials.prune(&title.tokens);
-            title
-                .auth_hooks
-                .after_remote_auth_issued(&auth_hooks::RemoteAuthContext {
-                    title: &title.config,
-                    dialect,
-                    profile_id,
-                });
+            *issued.borrow_mut() = true;
             Ok(())
         },
     );
-    AuthOutcome {
-        reply: AuthReply::Handled(handled),
-        auth_error: failure.into_inner(),
-    }
+    (
+        AuthOutcome {
+            reply: AuthReply::Handled(handled),
+            auth_error: failure.into_inner(),
+        },
+        issued.into_inner(),
+    )
 }
 
 async fn until_stopped<T>(stop: &StopSignal, work: impl Future<Output = T>) -> Option<T> {
@@ -1948,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn config_load_parses_stock_client_bootstrap_and_requires_remote_auth() {
+    fn config_load_rejects_removed_stock_client_tables() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
         let base = "authority_pem = \"authority.pem\"\nbind = \"127.0.0.1\"\n\
@@ -1956,210 +1978,14 @@ mod tests {
                     [frontend_service]\nbind = \"127.0.0.1:31000\"\n\
                     [frontend_service.tls]\ncertificate_chain_pem = \"cert.pem\"\n\
                     private_key_pem = \"key.pem\"\n";
-        let remote = format!(
-            "[remote_auth]\ngame_ids = [1]\nlength = 0\nversion = 1\nserver_data_hex = \"{}\"\n",
-            "00".repeat(128)
-        );
-        let bootstrap =
-            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"fixture.xml\"\n";
-        std::fs::write(&path, format!("{base}{remote}{bootstrap}")).unwrap();
-        let loaded = Config::load(&path).unwrap();
-        let config = loaded.stock_client_bootstrap.unwrap();
-        assert_eq!(config.rules().len(), 1);
-        assert_eq!(config.rules()[0].title_ids, vec!["alpha".to_owned()]);
-        assert_eq!(
-            config.rules()[0].response_file,
-            dir.path().join("fixture.xml")
-        );
-        std::fs::write(dir.path().join("fixture.xml"), b"<fixture/>\xE0\x80\x80").unwrap();
-        let policy = bootstrap::Policy::load(&config).unwrap();
-        assert!(policy.allows_title("alpha"));
-        assert!(!policy.allows_title("beta"));
-
-        // Multiple [[stock_client_bootstrap]] entries resolve per-group paths
-        // and load distinct fixtures under one Policy.
-        let multi_bootstrap = "\
-            [[stock_client_bootstrap]]\n\
-            title_ids = [\"alpha\", \"alpha-eu\"]\n\
-            response_file = \"a.xml\"\n\
-            [[stock_client_bootstrap]]\n\
-            title_ids = [\"beta\"]\n\
-            response_file = \"b.xml\"\n";
-        std::fs::write(&path, format!("{base}{remote}{multi_bootstrap}")).unwrap();
-        let loaded_multi = Config::load(&path).unwrap();
-        let multi_cfg = loaded_multi.stock_client_bootstrap.unwrap();
-        assert_eq!(multi_cfg.rules().len(), 2);
-        assert_eq!(multi_cfg.rules()[0].response_file, dir.path().join("a.xml"));
-        assert_eq!(multi_cfg.rules()[1].response_file, dir.path().join("b.xml"));
-        std::fs::write(dir.path().join("a.xml"), b"<a/>").unwrap();
-        std::fs::write(dir.path().join("b.xml"), b"<b/>\xE0\x80\x80").unwrap();
-        let multi_policy = bootstrap::Policy::load(&multi_cfg).unwrap();
-        assert_eq!(
-            multi_policy
-                .state_for_title("alpha-eu")
-                .unwrap()
-                .take_bootstrap_response(1)
-                .as_deref(),
-            Some(b"<a/>".as_slice())
-        );
-        assert_eq!(
-            multi_policy
-                .state_for_title("beta")
-                .unwrap()
-                .take_bootstrap_response(1)
-                .as_deref(),
-            Some(b"<b/>\xE0\x80\x80".as_slice())
-        );
-        let factories = auth_hooks::load_factories(Some(&multi_cfg), None, None, None).unwrap();
-        assert_eq!(factories.len(), 1);
-
-        // Bootstrap without remote_auth, with duplicate/overlapping title IDs,
-        // empty array, unknown fields, or an empty response_file path is invalid.
-        std::fs::write(&path, format!("{base}{bootstrap}")).unwrap();
-        assert!(Config::load(&path).is_err());
-        for bad_bootstrap in [
-            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\", \"alpha\"]\nresponse_file = \"fixture.xml\"\n",
-            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"\"\n",
-            "stock_client_bootstrap = []\n",
-            "[[stock_client_bootstrap]]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\n\
-             [[stock_client_bootstrap]]\ntitle_ids = [\"alpha\", \"beta\"]\nresponse_file = \"b.xml\"\n",
-            "[[stock_client_bootstrap]]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\nextra = true\n",
+        for removed in [
+            "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\n",
+            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"a.xml\"]\n",
+            "[stock_client_with_game_id]\ntitle_ids = [\"alpha\"]\n",
+            "[stock_client_gp_login]\ntitle_ids = [\"alpha\"]\npartner_id = 33\n",
         ] {
-            std::fs::write(&path, format!("{base}{remote}{bad_bootstrap}")).unwrap();
-            assert!(Config::load(&path).is_err(), "{bad_bootstrap}");
-        }
-
-        // [stock_client_with_game_id] is independent of [remote_auth] and validates title_ids.
-        let with_game_id = "[stock_client_with_game_id]\ntitle_ids = [\"gome-ps3-npub30840\"]\n";
-        std::fs::write(&path, format!("{base}{with_game_id}")).unwrap();
-        let loaded = Config::load(&path).unwrap();
-        let wg = loaded.stock_client_with_game_id.unwrap();
-        assert_eq!(wg.title_ids, vec!["gome-ps3-npub30840".to_owned()]);
-        let wg_policy = with_game_id::Policy::load(&wg).unwrap();
-        assert!(wg_policy.allows_title("gome-ps3-npub30840"));
-        assert!(!wg_policy.allows_title("alpha"));
-
-        for bad in [
-            "[stock_client_with_game_id]\ntitle_ids = []\n",
-            "[stock_client_with_game_id]\ntitle_ids = [\"a\", \"a\"]\n",
-            "[stock_client_with_game_id]\ntitle_ids = [\"bad title\"]\n",
-            "[stock_client_with_game_id]\ntitle_ids = [\"ok\"]\nextra = true\n",
-        ] {
-            std::fs::write(&path, format!("{base}{bad}")).unwrap();
-            assert!(Config::load(&path).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn config_load_parses_stock_client_fixture_sequence_and_validates_composition() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("server.toml");
-        let base = "authority_pem = \"authority.pem\"\nbind = \"127.0.0.1\"\n\
-                    [http]\nbind = \"127.0.0.1:8080\"\n\
-                    [frontend_service]\nbind = \"127.0.0.1:31000\"\n\
-                    [frontend_service.tls]\ncertificate_chain_pem = \"cert.pem\"\n\
-                    private_key_pem = \"key.pem\"\n";
-        let remote = format!(
-            "[remote_auth]\ngame_ids = [5692]\nlength = 0\nversion = 1\nserver_data_hex = \"{}\"\n",
-            "00".repeat(128)
-        );
-
-        // Single [stock_client_fixture_sequence] table: ordered files resolved relative to config.
-        let sequence = "[stock_client_fixture_sequence]\ntitle_ids = [\"gome-ps3-npub30840\"]\n\
-                        response_files = [\"run01.xml\", \"run02.xml\"]\n";
-        std::fs::write(&path, format!("{base}{remote}{sequence}")).unwrap();
-        let loaded = Config::load(&path).unwrap();
-        let config = loaded.stock_client_fixture_sequence.unwrap();
-        assert_eq!(config.rules().len(), 1);
-        assert_eq!(
-            config.rules()[0].title_ids,
-            vec!["gome-ps3-npub30840".to_owned()]
-        );
-        assert_eq!(
-            config.rules()[0].response_files,
-            vec![dir.path().join("run01.xml"), dir.path().join("run02.xml")]
-        );
-        std::fs::write(dir.path().join("run01.xml"), b"<run-1/>\xE0\x80\x80").unwrap();
-        std::fs::write(dir.path().join("run02.xml"), b"<run-2/>").unwrap();
-        let policy = fixture_sequence::Policy::load(&config).unwrap();
-        assert!(policy.allows_title("gome-ps3-npub30840"));
-        assert!(!policy.allows_title("alpha"));
-        let state = policy.state_for_title("gome-ps3-npub30840").unwrap();
-        assert_eq!(
-            state.take_fixture_response(1).as_deref(),
-            Some(b"<run-1/>\xE0\x80\x80".as_slice())
-        );
-        assert_eq!(
-            state.take_fixture_response(1).as_deref(),
-            Some(b"<run-2/>".as_slice())
-        );
-        assert_eq!(state.take_fixture_response(1), None);
-
-        // Multiple [[stock_client_fixture_sequence]] entries load distinct ordered
-        // sequences and compose with [[stock_client_bootstrap]] and with_game_id.
-        let composed = "\
-            [[stock_client_fixture_sequence]]\n\
-            title_ids = [\"gome-ps3-npub30840\"]\n\
-            response_files = [\"g1.xml\", \"g2.xml\"]\n\
-            [[stock_client_fixture_sequence]]\n\
-            title_ids = [\"beta\"]\n\
-            response_files = [\"b1.xml\"]\n\
-            [[stock_client_bootstrap]]\n\
-            title_ids = [\"alpha\"]\n\
-            response_file = \"a.xml\"\n\
-            [stock_client_with_game_id]\n\
-            title_ids = [\"gome-ps3-npub30840\"]\n";
-        std::fs::write(&path, format!("{base}{remote}{composed}")).unwrap();
-        let loaded = Config::load(&path).unwrap();
-        let sequence_cfg = loaded.stock_client_fixture_sequence.unwrap();
-        assert_eq!(sequence_cfg.rules().len(), 2);
-        assert_eq!(sequence_cfg.rules()[0].response_files.len(), 2);
-        assert_eq!(
-            sequence_cfg.rules()[0].response_files[0],
-            dir.path().join("g1.xml")
-        );
-        assert_eq!(
-            sequence_cfg.rules()[1].response_files[0],
-            dir.path().join("b1.xml")
-        );
-        std::fs::write(dir.path().join("g1.xml"), b"<g1/>").unwrap();
-        std::fs::write(dir.path().join("g2.xml"), b"<g2/>").unwrap();
-        std::fs::write(dir.path().join("b1.xml"), b"<b1/>").unwrap();
-        std::fs::write(dir.path().join("a.xml"), b"<a/>").unwrap();
-        let factories = auth_hooks::load_factories(
-            loaded.stock_client_bootstrap.as_ref(),
-            Some(&sequence_cfg),
-            loaded.stock_client_with_game_id.as_ref(),
-            loaded.stock_client_gp_login.as_ref(),
-        )
-        .unwrap();
-        assert_eq!(factories.len(), 3);
-
-        // Sequence requires remote_auth.
-        std::fs::write(&path, format!("{base}{sequence}")).unwrap();
-        assert!(Config::load(&path).is_err());
-
-        // title_ids may not overlap [stock_client_bootstrap] (same lifecycle slot).
-        let overlap = "[stock_client_bootstrap]\ntitle_ids = [\"alpha\"]\nresponse_file = \"a.xml\"\n\
-                       [[stock_client_fixture_sequence]]\n\
-                       title_ids = [\"beta\"]\nresponse_files = [\"b1.xml\"]\n\
-                       [[stock_client_fixture_sequence]]\n\
-                       title_ids = [\"alpha\", \"gamma\"]\nresponse_files = [\"g1.xml\"]\n";
-        std::fs::write(&path, format!("{base}{remote}{overlap}")).unwrap();
-        assert!(Config::load(&path).is_err());
-
-        for bad in [
-            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = []\n",
-            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\", \"alpha\"]\nresponse_files = [\"a.xml\"]\n",
-            "[stock_client_fixture_sequence]\ntitle_ids = [\"bad title\"]\nresponse_files = [\"a.xml\"]\n",
-            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"\"]\n",
-            "stock_client_fixture_sequence = []\n",
-            "[[stock_client_fixture_sequence]]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"a.xml\"]\n\
-             [[stock_client_fixture_sequence]]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"b.xml\"]\n",
-            "[stock_client_fixture_sequence]\ntitle_ids = [\"alpha\"]\nresponse_files = [\"a.xml\"]\nextra = true\n",
-        ] {
-            std::fs::write(&path, format!("{base}{remote}{bad}")).unwrap();
-            assert!(Config::load(&path).is_err(), "{bad}");
+            std::fs::write(&path, format!("{base}{removed}")).unwrap();
+            assert!(Config::load(&path).is_err(), "{removed}");
         }
     }
 
@@ -2194,9 +2020,26 @@ mod tests {
                 b"GET / HTTP/1.1\r\nX-Forwarded-For: 198.51.100.7, 10.0.0.1\r\n\r\n".as_slice(),
                 "198.51.100.7:0",
             ),
+            (
+                b"GET / HTTP/1.1\r\nForwarded: \r\nX-Real-IP: 198.51.100.8\r\n\r\n".as_slice(),
+                "198.51.100.8:0",
+            ),
+            (
+                b"GET / HTTP/1.1\r\nX-Forwarded-For: ::ffff:198.51.100.9\r\n\r\n".as_slice(),
+                "[::ffff:198.51.100.9]:0",
+            ),
         ] {
             assert_eq!(forwarded_client(raw), Some(expected.parse().unwrap()));
         }
+        // IPv4-mapped IPv6 forwarded addresses canonicalize to plain IPv4 so
+        // dual-stack port 443 / port 80 proxies match direct IPv4 GP peers.
+        let mapped =
+            forwarded_client(b"GET / HTTP/1.1\r\nX-Forwarded-For: ::ffff:198.51.100.9\r\n\r\n")
+                .unwrap();
+        assert_eq!(
+            canonical_socket_addr(mapped).ip(),
+            "198.51.100.9".parse::<IpAddr>().unwrap()
+        );
         for invalid in [
             b"GET / HTTP/1.1\r\nForwarded: for=\"\"203.0.113.5\"\"\r\n\r\n".as_slice(),
             b"GET / HTTP/1.1\r\nForwarded: for=\"[2001:db8::1\"\r\n\r\n".as_slice(),
@@ -2232,10 +2075,6 @@ mod tests {
             authority_pem: authority_path,
             natneg: NatNegConfig::default(),
             remote_auth: None,
-            stock_client_bootstrap: None,
-            stock_client_fixture_sequence: None,
-            stock_client_with_game_id: None,
-            stock_client_gp_login: None,
             ready_file: None,
         };
         let report = run(config).expect_err("invalid TLS config must fail daemon::run");
@@ -2394,59 +2233,6 @@ mod tests {
             )
             .await;
         assert!(other_reply.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
-    }
-
-    #[test]
-    fn config_load_parses_stock_client_gp_login() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("server.toml");
-        let base = "authority_pem = \"authority.pem\"\nbind = \"127.0.0.1\"\n\
-                    [http]\nbind = \"127.0.0.1:8080\"\n\
-                    [frontend_service]\nbind = \"127.0.0.1:31000\"\n\
-                    [frontend_service.tls]\ncertificate_chain_pem = \"cert.pem\"\n\
-                    private_key_pem = \"key.pem\"\n";
-
-        std::fs::write(&path, base).unwrap();
-        let default_cfg = Config::load(&path).unwrap();
-        assert!(default_cfg.stock_client_gp_login.is_none());
-
-        let with_gp = format!(
-            "{base}\
-             [stock_client_gp_login]\n\
-             title_ids = [\"bltd-ps3-npub30224\"]\n\
-             partner_id = 33\n\
-             namespace_id = 40\n"
-        );
-        std::fs::write(&path, &with_gp).unwrap();
-        let loaded = Config::load(&path).unwrap();
-        let gp_cfg = loaded.stock_client_gp_login.as_ref().unwrap();
-        assert_eq!(gp_cfg.rules().len(), 1);
-        assert_eq!(gp_cfg.rules()[0].partner_id, Some(33));
-        assert_eq!(gp_cfg.rules()[0].namespace_id, Some(40));
-        let factories = auth_hooks::load_factories(None, None, None, Some(gp_cfg)).unwrap();
-        assert_eq!(factories.len(), 1);
-
-        let multi_gp = format!(
-            "{base}\
-             [[stock_client_gp_login]]\n\
-             title_ids = [\"bltd-ps3-npub30224\"]\n\
-             partner_id = 33\n\
-             namespace_id = 40\n\
-             [[stock_client_gp_login]]\n\
-             title_ids = [\"other-title\"]\n\
-             partner_id = 7\n"
-        );
-        std::fs::write(&path, &multi_gp).unwrap();
-        let multi = Config::load(&path).unwrap();
-        let multi_cfg = multi.stock_client_gp_login.as_ref().unwrap();
-        assert_eq!(multi_cfg.rules().len(), 2);
-        assert_eq!(multi_cfg.rules()[1].partner_id, Some(7));
-        assert_eq!(multi_cfg.rules()[1].namespace_id, None);
-
-        let invalid =
-            format!("{base}[stock_client_gp_login]\ntitle_ids = [\"bltd-ps3-npub30224\"]\n");
-        std::fs::write(&path, &invalid).unwrap();
-        assert!(Config::load(&path).is_err());
     }
 
     #[test]
